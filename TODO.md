@@ -19,15 +19,16 @@
 - [x] Додати `rust-toolchain.toml` (стабільний канал), `rustfmt.toml`, доповнити `.gitignore`
 - [x] Створити Cargo workspace з порожніми крейтами: `core`, `isapi`, `hikconnect`, `stream`, `render`, `app`, `tools/probe` (пакети з префіксом `hikview-`, бо `core` збігається з вбудованим крейтом)
 - [x] Налаштувати `clippy` і `rustfmt` як обов'язкові перевірки (`scripts/check.sh`, хук `.githooks/pre-commit`)
-- [ ] Перевірити актуальний стан крейтів і зафіксувати версії:
-  - [ ] `ffmpeg-next` / `ffmpeg-sys-next` (остання версія, підтримувана версія FFmpeg, активність)
-  - [ ] `winit`, `wgpu`, `egui`, `egui-wgpu` (сумісні між собою версії)
-  - [ ] `reqwest`, `quick-xml`, `serde`, `serde_json`, `toml`, `tokio`, `tracing`, `keyring`
-  - [ ] крейт аудіовиводу (кандидат `cpal`) для звуку live
-- [ ] Вирішити, чи потрібен запасний варіант на `gstreamer-rs`, і записати рішення
+- [~] Перевірити актуальний стан крейтів і зафіксувати версії (вибрані версії в `[workspace.dependencies]` кореневого `Cargo.toml`; у `Cargo.lock` потраплять, коли крейти їх підключать):
+  - [x] `ffmpeg-next` / `ffmpeg-sys-next` (остання версія, підтримувана версія FFmpeg, активність): 9.1, FFmpeg 3.4–9.1, режим підтримки, останні коміти 2026-12
+  - [x] `winit`, `wgpu`, `egui`, `egui-wgpu` (сумісні між собою версії): egui 0.38, wgpu 30, winit 0.30
+  - [x] `reqwest`, `quick-xml`, `serde`, `serde_json`, `toml`, `tokio`, `tracing`, `keyring`
+  - [x] крейт аудіовиводу (кандидат `cpal`) для звуку live: `cpal` 0.18
+- [x] Вирішити, чи потрібен запасний варіант на `gstreamer-rs`, і записати рішення: ні; запасний шлях — `ffmpeg-sys-next` напряму (2026-12-14)
 - [ ] Встановити FFmpeg dev-бібліотеки: на Linux-машині, де пишеться код (RPM Fusion `ffmpeg-devel`, `clang-devel`), і на Intel Mac (`brew install ffmpeg pkg-config`)
 - [ ] Інструкція `docs/macos-dev.md`: підготовка Intel Mac, збірка, запуск прикладів і `scripts/check.sh`, що надсилати у звіті
 - [ ] Перевірити на Intel Mac: модель і версію macOS, підтримку HEVC у VideoToolbox, актуальність Homebrew для Intel
+- [~] Спосіб отримати FFmpeg на Intel Mac: у Homebrew FFmpeg 9.1 немає готових пакетів для Intel macOS (перевірено 2026-12-14). Рішення: власна мінімальна збірка `scripts/build-ffmpeg.sh`
 - [ ] Зібрати тестовий приклад `ffmpeg-next`, який лише відкриває файл і друкує інформацію про потік
 - [ ] Зібрати тестовий приклад `wgpu` + `winit` (кольоровий трикутник або заливка вікна)
 - [ ] Зафіксувати в `docs/` вибрану основну ОС розробки і список обладнання для тестів (реєстратори, моделі, прошивки)
