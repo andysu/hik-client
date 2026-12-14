@@ -21,6 +21,8 @@ hikview-probe: RTSP → декодування → метрики
   --timeout-ms N      таймаут підключення і читання, мс (за замовчуванням 5000)
   --probesize N       байтів для аналізу потоку (за замовчуванням 65536)
   --analyzeduration N тривалість аналізу потоку, мкс (за замовчуванням 500000)
+  --nobuffer          fflags=nobuffer: не буферизувати пакети аналізу потоку (перший
+                      ключовий кадр при цьому губиться, перший кадр — на GOP пізніше)
   --interval N        період проміжної статистики, с (за замовчуванням 1; 0 — вимкнути)
   --ffmpeg-log LEVEL  журнал FFmpeg: quiet, error, warning, info (за замовчуванням warning)
   -h, --help          ця довідка";
@@ -45,6 +47,8 @@ pub struct Args {
     pub timeout: Duration,
     pub probesize: u64,
     pub analyzeduration: u64,
+    /// Передати FFmpeg `fflags=nobuffer`.
+    pub nobuffer: bool,
     pub interval: Option<Duration>,
     pub ffmpeg_log: FfmpegLog,
 }
@@ -70,6 +74,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     let mut probesize: u64 = 65_536;
     let mut analyzeduration: u64 = 500_000;
     let mut interval: u64 = 1;
+    let mut nobuffer = false;
     let mut ffmpeg_log = FfmpegLog::Warning;
 
     let mut it = args.into_iter();
@@ -97,6 +102,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             "--analyzeduration" => {
                 analyzeduration = number(&value("--analyzeduration")?, "--analyzeduration")?
             }
+            "--nobuffer" => nobuffer = true,
             "--interval" => interval = number(&value("--interval")?, "--interval")?,
             "--ffmpeg-log" => {
                 ffmpeg_log = match value("--ffmpeg-log")?.as_str() {
@@ -116,7 +122,16 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     let source = match (url, host) {
         (Some(_), Some(_)) => return Err("вкажіть або URL, або --host, але не обидва".into()),
         (Some(url), None) => url,
-        (None, Some(host)) => rtsp::live_url(&host, port, user.as_deref(), channel, kind),
+        (None, Some(host)) => {
+            // Одна двокрапка — це `адреса:порт`, а не IPv6.
+            if host.matches(':').count() == 1 {
+                return Err("порт вкажіть через --port, а не в --host".into());
+            }
+            if !(1..=999).contains(&channel) {
+                return Err("--channel має бути від 1 до 999".into());
+            }
+            rtsp::live_url(&host, port, user.as_deref(), channel, kind)
+        }
         (None, None) => return Err("вкажіть URL або --host".into()),
     };
     if source.contains("://") && rtsp::mask_url(&source) != source {
@@ -142,6 +157,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         timeout: Duration::from_millis(timeout_ms),
         probesize,
         analyzeduration,
+        nobuffer,
         interval: (interval > 0).then(|| Duration::from_secs(interval)),
         ffmpeg_log,
     }))
@@ -206,9 +222,14 @@ mod tests {
 
     #[test]
     fn rejects_password_in_url() {
-        let err = run(&["rtsp://admin:secret@10.0.0.1/x"]).unwrap_err();
-        assert!(err.contains("HIK_PASS"));
-        assert!(!err.contains("secret"));
+        for url in [
+            "rtsp://admin:secret@10.0.0.1/x",
+            "rtsp://admin:se/cret@10.0.0.1/x",
+        ] {
+            let err = run(&[url]).unwrap_err();
+            assert!(err.contains("HIK_PASS"));
+            assert!(!err.contains("cret"));
+        }
     }
 
     #[test]
@@ -220,6 +241,10 @@ mod tests {
         assert!(run(&["rtsp://h/x", "--bogus"]).is_err());
         assert!(run(&["rtsp://h/x", "--stream", "hd"]).is_err());
         assert!(run(&["rtsp://h/x", "--transport", "http"]).is_err());
+        assert!(run(&["--host", "10.0.0.1:8554"]).is_err());
+        assert!(run(&["--host", "10.0.0.1", "--channel", "0"]).is_err());
+        assert!(run(&["--host", "10.0.0.1", "--channel", "1000"]).is_err());
+        assert!(run(&["--host", "fe80::1"]).is_ok());
     }
 
     #[test]

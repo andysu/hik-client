@@ -83,12 +83,31 @@ fn percent_encode(value: &str) -> String {
 }
 
 /// Межі частини `user[:password]` в URL виду `scheme://user[:password]@host/...`.
+///
+/// Користувачі часто вводять пароль без кодування, тому пароль може містити `/`, `?`, `#`
+/// і `@`. Якщо після імені користувача (без цих символів) стоїть `:`, а далі в URL є `@`,
+/// усе до останнього `@` вважається обліковими даними. Для URL з `@` у шляху це дає
+/// хибне спрацювання, але в безпечний бік: зайве маскування або відмова.
 fn userinfo_range(url: &str) -> Option<(usize, usize)> {
     let start = url.find("://")? + 3;
     let rest = &url[start..];
+    if let Some(colon) = rest.find(':') {
+        let user = &rest[..colon];
+        if !user.contains(['/', '?', '#', '@'])
+            && let Some(at) = rest.rfind('@')
+            && at > colon
+        {
+            return Some((start, start + at));
+        }
+    }
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let at = rest[..authority_end].rfind('@')?;
     Some((start, start + at))
+}
+
+/// Чи вказано в URL користувача (з паролем або без).
+pub fn has_user(url: &str) -> bool {
+    userinfo_range(url).is_some_and(|(start, end)| end > start)
 }
 
 /// Підставляє пароль у `scheme://user@host/...`, якщо в URL є користувач без пароля.
@@ -195,5 +214,25 @@ mod tests {
         );
         assert_eq!(mask_url("rtsp://user@10.0.0.1/x"), "rtsp://user@10.0.0.1/x");
         assert_eq!(mask_url("/tmp/a.mp4"), "/tmp/a.mp4");
+    }
+
+    #[test]
+    fn masks_unencoded_password_with_reserved_chars() {
+        for pass in ["se/cret", "se?cret", "se#cret", "se@cret", "a:b/c"] {
+            let url = format!("rtsp://admin:{pass}@10.0.0.1:554/Streaming/Channels/101");
+            assert_eq!(
+                mask_url(&url),
+                "rtsp://admin:***@10.0.0.1:554/Streaming/Channels/101",
+                "{pass}"
+            );
+        }
+    }
+
+    #[test]
+    fn detects_user() {
+        assert!(has_user("rtsp://admin@10.0.0.1/x"));
+        assert!(has_user("rtsp://admin:p@10.0.0.1/x"));
+        assert!(!has_user("rtsp://10.0.0.1/x"));
+        assert!(!has_user("/tmp/a.mp4"));
     }
 }

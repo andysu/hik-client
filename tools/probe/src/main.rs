@@ -102,14 +102,24 @@ fn open_options(args: &Args) -> ffmpeg::Dictionary<'static> {
     let mut opts = ffmpeg::Dictionary::new();
     opts.set("probesize", &args.probesize.to_string());
     opts.set("analyzeduration", &args.analyzeduration.to_string());
-    if args.source.starts_with("rtsp://") {
+    if is_rtsp(&args.source) {
         opts.set("rtsp_transport", args.transport);
         // Таймаут операцій сокета, мкс.
         opts.set("timeout", &args.timeout.as_micros().to_string());
-        opts.set("fflags", "nobuffer");
+        // Без буфера FFmpeg викидає пакети, прочитані під час аналізу потоку
+        // (libavformat/demux.c), разом із першим ключовим кадром.
+        if args.nobuffer {
+            opts.set("fflags", "nobuffer");
+        }
         opts.set("max_delay", "0");
     }
     opts
+}
+
+/// Мережеве RTSP-джерело (live або архів), без урахування регістру схеми.
+fn is_rtsp(source: &str) -> bool {
+    let lower = source.get(..8).unwrap_or(source).to_ascii_lowercase();
+    lower.starts_with("rtsp://") || lower.starts_with("rtsps://")
 }
 
 fn run(args: &Args) -> Result<(), Failure> {
@@ -117,7 +127,14 @@ fn run(args: &Args) -> Result<(), Failure> {
     set_ffmpeg_log(args.ffmpeg_log);
 
     let source = match std::env::var("HIK_PASS") {
-        Ok(password) if !password.is_empty() => rtsp::with_password(&args.source, &password),
+        Ok(password) if !password.is_empty() => {
+            if is_rtsp(&args.source) && !rtsp::has_user(&args.source) {
+                eprintln!(
+                    "увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL); пароль не використовується"
+                );
+            }
+            rtsp::with_password(&args.source, &password)
+        }
         _ => args.source.clone(),
     };
     println!("джерело: {}", rtsp::mask_url(&source));
@@ -189,7 +206,8 @@ fn run(args: &Args) -> Result<(), Failure> {
     let mut total = Counters::default();
     let mut audio_packets = 0u64;
     let mut seen_key = false;
-    let mut first_frame: Option<Duration> = None;
+    // Час від старту до першого кадру і момент його появи (для к/с без очікування ключового кадру).
+    let mut first_frame: Option<(Duration, Instant)> = None;
     let mut decode_times = Durations::default();
     let mut gop = Gop::default();
     let mut last_size = None;
@@ -222,6 +240,10 @@ fn run(args: &Args) -> Result<(), Failure> {
             Ok(()) => {}
             Err(ffmpeg::Error::Eof) => {
                 end_reason = "кінець потоку";
+                // Live-джерело не має кінця: EOF означає, що реєстратор закрив з'єднання.
+                if is_rtsp(&args.source) {
+                    stream_error = Some("реєстратор закрив з'єднання (кінець потоку)".to_string());
+                }
                 break;
             }
             Err(ffmpeg::Error::InvalidData) => {
@@ -268,7 +290,16 @@ fn run(args: &Args) -> Result<(), Failure> {
             continue;
         }
         let mut produced = false;
-        while decoder.receive_frame(&mut frame).is_ok() {
+        loop {
+            match decoder.receive_frame(&mut frame) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
+                Err(ffmpeg::Error::Eof) => break,
+                Err(_) => {
+                    total.decode_errors += 1;
+                    break;
+                }
+            }
             produced = true;
             total.frames += 1;
             let key = frame.is_key();
@@ -277,8 +308,10 @@ fn run(args: &Args) -> Result<(), Failure> {
             }
             gop.frame(key);
             last_size = Some((frame.width(), frame.height(), frame.format()));
-            first_frame.get_or_insert_with(|| started.elapsed());
+            first_frame.get_or_insert_with(|| (started.elapsed(), Instant::now()));
         }
+        // Пакети без кадру на виході (затримка декодера) у вибірку не потрапляють;
+        // для потоків Hikvision без B-кадрів при 1 потоці декодера кадр виходить з кожного пакета.
         if produced {
             decode_times.push(t.elapsed());
         }
@@ -301,16 +334,16 @@ fn run(args: &Args) -> Result<(), Failure> {
     println!("підсумок ({end_reason}, {elapsed:.1?}):");
     println!("  підключення: {open_time:?}");
     match first_frame {
-        Some(t) => println!("  перший кадр через: {t:?} від старту"),
+        Some((t, _)) => println!("  перший кадр через: {t:?} від старту"),
         None => println!("  перший кадр: не отримано"),
     }
     if let Some((w, h, format)) = last_size {
         println!("  кадр: {w}x{h}, {format:?}");
     }
     println!(
-        "  кадрів: {}, {:.1} к/с; ключових: {}{}",
+        "  кадрів: {}, {:.1} к/с від першого кадру; ключових: {}{}",
         total.frames,
-        rate(total.frames, elapsed),
+        first_frame.map_or(0.0, |(_, at)| rate(total.frames, at.elapsed())),
         total.keyframes,
         gop.average()
             .map(|g| format!(", GOP у середньому {g:.1} кадрів"))
