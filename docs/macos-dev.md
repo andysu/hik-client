@@ -115,9 +115,12 @@ for n in 1 4 8 16; do echo "== sub x$n"; target/release/hikview-probe --host IP 
 ```bash
 for n in 1 4 8 16; do echo "== sub x$n hw"; target/release/hikview-probe --host IP --user USER --channels 1-5 --stream sub --streams $n --seconds 30 --interval 0 --ffmpeg-log error --hwaccel videotoolbox 2>&1 | grep -E 'разом|кадрів:|процес|пам|апарат|помилка|увага'; done
 ```
-Основний потік каналу 1, програмне і VideoToolbox:
+Основний потік каналу 1, програмне і VideoToolbox (дві окремі команди: zsh, стандартна оболонка macOS, не розбиває змінну з опціями на слова):
 ```bash
-for hw in "" "--hwaccel videotoolbox"; do echo "== main $hw"; target/release/hikview-probe --host IP --user USER --channel 1 --stream main --seconds 30 --interval 0 --ffmpeg-log error $hw 2>&1 | grep -E 'кадрів:|процес|пам|апарат|помилка|увага'; done
+target/release/hikview-probe --host IP --user USER --channel 1 --stream main --seconds 30 --interval 0 --ffmpeg-log error 2>&1 | grep -E 'кадрів:|процес|пам|помилка|увага'
+```
+```bash
+target/release/hikview-probe --host IP --user USER --channel 1 --stream main --seconds 30 --interval 0 --ffmpeg-log error --hwaccel videotoolbox 2>&1 | grep -E 'кадрів:|процес|пам|апарат|помилка|увага'
 ```
 Поки йдуть заміри з VideoToolbox, у другому вікні терміналу перевірте, чи не декодує окремий системний процес (його CPU probe не бачить):
 ```bash

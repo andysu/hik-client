@@ -96,6 +96,14 @@ fn run(args: &Args) -> Result<(), Failure> {
         );
     }
     let single = args.streams == 1;
+    if args.streams < args.sources.len() {
+        eprintln!(
+            "увага: --streams {} менше за кількість джерел ({}), використано лише перші {}",
+            args.streams,
+            args.sources.len(),
+            args.streams
+        );
+    }
     if single {
         println!("джерело: {}", rtsp::mask_url(&args.sources[0]));
     } else {
@@ -134,9 +142,9 @@ fn run(args: &Args) -> Result<(), Failure> {
         let handle = thread::Builder::new()
             .name(format!("probe-{}", i + 1))
             .spawn(move || {
-                let result = worker::measure(&source, &args, &prefix, single, &live);
-                live.done.store(true, Ordering::Relaxed);
-                result
+                // `done` ставиться і при паніці в заміри, інакше головний потік чекав би вічно.
+                let _done = DoneOnDrop(Arc::clone(&live));
+                worker::measure(&source, &args, &prefix, single, &live)
             })
             .map_err(|e| Failure::new(EXIT_STREAM, format!("потік заміру не запущено: {e}")))?;
         handles.push(handle);
@@ -179,7 +187,8 @@ fn run(args: &Args) -> Result<(), Failure> {
         }
     }
     let usage_end = res::sample();
-    let wall = run_started.elapsed();
+    let end_at = Instant::now();
+    let wall = end_at - run_started;
 
     let results: Vec<Result<Report, Failure>> = handles
         .into_iter()
@@ -193,15 +202,18 @@ fn run(args: &Args) -> Result<(), Failure> {
         })
         .collect();
 
-    println!();
     if single {
+        // Якщо не вдалося навіть підключитися, підсумку і ресурсів немає: лише помилка.
         if let Ok(report) = &results[0] {
+            println!();
             print_report(report, args);
+            monitor.print(&usage_end, end_at, wall);
         }
     } else {
+        println!();
         print_reports(&results, &labels, args);
+        monitor.print(&usage_end, end_at, wall);
     }
-    monitor.print(&usage_end, wall);
 
     // Код завершення: перша помилка (підключення або потоку).
     let failed: Vec<(u8, String)> = results
@@ -240,11 +252,24 @@ fn sum(lives: &[Arc<Live>]) -> Counters {
     })
 }
 
-/// Ресурси процесу за весь запуск і в усталеному режимі (усі потоки вже декодують).
+/// Позначає потік заміру завершеним при виході з нього, зокрема через паніку.
+struct DoneOnDrop(Arc<Live>);
+
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Ресурси процесу за весь запуск і в усталеному режимі: від моменту, коли декодують
+/// усі потоки, до завершення першого з них.
 struct Monitor {
     start: res::Usage,
-    /// Початок усталеного режиму: момент і ресурси.
-    steady: Option<(Instant, res::Usage)>,
+    /// Початок усталеного режиму: момент, ресурси і скільки потоків уже завершилось тоді
+    /// (ті, що не підключились).
+    steady: Option<(Instant, res::Usage, usize)>,
+    /// Кінець усталеного режиму: перший потік, що декодував, завершився.
+    steady_end: Option<(Instant, res::Usage)>,
     max_threads: u64,
 }
 
@@ -253,31 +278,48 @@ impl Monitor {
         Self {
             start,
             steady: None,
+            steady_end: None,
             max_threads: start.threads.unwrap_or(0),
         }
     }
 
     fn tick(&mut self, lives: &[Arc<Live>]) {
-        if self.steady.is_none()
-            && lives.iter().any(|l| l.decoding.load(Ordering::Relaxed))
-            && lives
-                .iter()
-                .all(|l| l.decoding.load(Ordering::Relaxed) || l.done.load(Ordering::Relaxed))
-        {
-            self.steady = Some((Instant::now(), res::sample()));
+        let done = lives
+            .iter()
+            .filter(|l| l.done.load(Ordering::Relaxed))
+            .count();
+        match self.steady {
+            None if lives.iter().any(|l| l.decoding.load(Ordering::Relaxed))
+                && lives.iter().all(|l| {
+                    l.decoding.load(Ordering::Relaxed) || l.done.load(Ordering::Relaxed)
+                }) =>
+            {
+                self.steady = Some((Instant::now(), res::sample(), done));
+            }
+            Some((_, _, done_at_start)) if self.steady_end.is_none() && done > done_at_start => {
+                self.steady_end = Some((Instant::now(), res::sample()));
+            }
+            _ => {}
         }
         // Потоки ОС рахуються на кожному такті: короткі запуски теж мають показати максимум.
         let now = res::sample();
         self.max_threads = self.max_threads.max(now.threads.unwrap_or(0));
     }
 
-    fn print(&self, end: &res::Usage, wall: Duration) {
+    fn print(&self, end: &res::Usage, end_at: Instant, wall: Duration) {
         let cores = thread::available_parallelism().map_or(0, |n| n.get());
-        let (cpu, window) = match self.steady {
-            Some((at, usage)) if at.elapsed() >= SAMPLE => (
-                res::cpu_percent(&usage, end, at.elapsed()),
-                format!("усталений режим {:.0} с", at.elapsed().as_secs_f64()),
-            ),
+        let (steady_end_at, steady_end) = self
+            .steady_end
+            .as_ref()
+            .map_or((end_at, end), |(at, usage)| (*at, usage));
+        let (cpu, window) = match &self.steady {
+            Some((at, usage, _)) if steady_end_at.duration_since(*at) >= SAMPLE => {
+                let span = steady_end_at.duration_since(*at);
+                (
+                    res::cpu_percent(usage, steady_end, span),
+                    format!("усталений режим {:.0} с", span.as_secs_f64()),
+                )
+            }
             _ => (
                 res::cpu_percent(&self.start, end, wall),
                 format!("весь запуск {:.0} с", wall.as_secs_f64()),
