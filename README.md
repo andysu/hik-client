@@ -286,8 +286,17 @@ git config core.hooksPath .githooks
 | ОС | Підхід (початковий) |
 |---|---|
 | Windows | Готові shared-збірки FFmpeg (`.dll`) поруч із exe, залежність через `FFMPEG_DIR` або vcpkg |
-| Linux | Системні dev-пакети (`libavcodec`, `libavformat` тощо), для поширення AppImage або статична збірка |
-| macOS | Homebrew на розробці, власна збірка для поширення, підпис і нотаризація |
+| Linux | Власна мінімальна збірка (`scripts/build-ffmpeg.sh`) або системні dev-пакети, для поширення AppImage |
+| macOS | Власна мінімальна збірка (`scripts/build-ffmpeg.sh`): у Homebrew немає готових пакетів FFmpeg для Intel Mac. Для поширення — підпис і нотаризація |
+
+Локальна копія FFmpeg 9.1 (shared, LGPL, лише потрібні клієнту компоненти) збирається в `third_party/ffmpeg/`:
+```bash
+./scripts/build-ffmpeg.sh
+```
+```bash
+source third_party/ffmpeg/env.sh
+```
+На macOS потрібні Xcode Command Line Tools, на Linux gcc і make. `nasm` скрипт за потреби збирає сам. Для компіляції `ffmpeg-next` (bindgen) потрібен libclang: на macOS він у Command Line Tools, на Fedora — пакет `clang-libs`.
 
 Рішення про спосіб поширення (динамічна чи статична збірка) приймається у Фазі 13 з огляду на ліцензію FFmpeg (LGPL).
 

@@ -25,10 +25,10 @@
   - [x] `reqwest`, `quick-xml`, `serde`, `serde_json`, `toml`, `tokio`, `tracing`, `keyring`
   - [x] крейт аудіовиводу (кандидат `cpal`) для звуку live: `cpal` 0.18
 - [x] Вирішити, чи потрібен запасний варіант на `gstreamer-rs`, і записати рішення: ні; запасний шлях — `ffmpeg-sys-next` напряму (2026-12-14)
-- [ ] Встановити FFmpeg dev-бібліотеки: на Linux-машині, де пишеться код (RPM Fusion `ffmpeg-devel`, `clang-devel`), і на Intel Mac (`brew install ffmpeg pkg-config`)
+- [~] Встановити FFmpeg dev-бібліотеки через `scripts/build-ffmpeg.sh`: на Linux зібрано і перевірено 2026-12-14 (`ffmpeg-next` 9.1 компілюється, декодери H.264/H.265/аудіо на місці); на Intel Mac — запуск скрипта користувачем
 - [ ] Інструкція `docs/macos-dev.md`: підготовка Intel Mac, збірка, запуск прикладів і `scripts/check.sh`, що надсилати у звіті
 - [ ] Перевірити на Intel Mac: модель і версію macOS, підтримку HEVC у VideoToolbox, актуальність Homebrew для Intel
-- [~] Спосіб отримати FFmpeg на Intel Mac: у Homebrew FFmpeg 9.1 немає готових пакетів для Intel macOS (перевірено 2026-12-14). Рішення: власна мінімальна збірка `scripts/build-ffmpeg.sh`
+- [x] Спосіб отримати FFmpeg на Intel Mac: у Homebrew FFmpeg 9.1 немає готових пакетів для Intel macOS (перевірено 2026-12-14). Рішення: власна мінімальна збірка `scripts/build-ffmpeg.sh` (FFmpeg 9.1 LGPL shared, nasm 3.02, SHA-256 закріплені, підпис FFmpeg перевірено)
 - [ ] Зібрати тестовий приклад `ffmpeg-next`, який лише відкриває файл і друкує інформацію про потік
 - [ ] Зібрати тестовий приклад `wgpu` + `winit` (кольоровий трикутник або заливка вікна)
 - [ ] Зафіксувати в `docs/` вибрану основну ОС розробки і список обладнання для тестів (реєстратори, моделі, прошивки)
