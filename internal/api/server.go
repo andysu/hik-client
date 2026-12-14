@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -67,6 +69,27 @@ func NewServer(s *store.Store, m MediaStreamer) *Server {
 // Handler returns the root HTTP handler.
 func (s *Server) Handler() http.Handler {
 	return s.mux
+}
+
+// MountStatic serves the built Web UI from dir with index.html fallback for non-API routes.
+func (s *Server) MountStatic(dir string) {
+	if dir == "" {
+		return
+	}
+	fs := http.FileServer(http.Dir(dir))
+	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			writeError(w, http.StatusNotFound, "endpoint not found")
+			return
+		}
+		clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
+		target := filepath.Join(dir, clean)
+		if info, err := os.Stat(target); err == nil && !info.IsDir() {
+			fs.ServeHTTP(w, r)
+			return
+		}
+		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+	})
 }
 
 func (s *Server) routes() {

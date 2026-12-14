@@ -1,0 +1,77 @@
+import type { Channel, Device, DeviceInfo, DeviceInput } from './types';
+
+async function request<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+    ...init,
+  });
+
+  if (res.status === 204) {
+    return undefined as T;
+  }
+
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) {
+    const msg = data?.error || `HTTP ${res.status}`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export const api = {
+  health: () => request<{ status: string }>('/api/health'),
+  listDevices: () => request<Device[]>('/api/devices'),
+  createDevice: (input: DeviceInput) =>
+    request<Device>('/api/devices', {
+      method: 'POST',
+      body: JSON.stringify(input),
+    }),
+  updateDevice: (id: number, input: DeviceInput) =>
+    request<Device>(`/api/devices/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(input),
+    }),
+  deleteDevice: (id: number) =>
+    request<void>(`/api/devices/${id}`, {
+      method: 'DELETE',
+    }),
+  listChannels: (deviceId: number) =>
+    request<Channel[]>(`/api/devices/${deviceId}/channels`),
+  getDeviceInfo: (deviceId: number) =>
+    request<DeviceInfo>(`/api/devices/${deviceId}/info`),
+  syncChannels: (deviceId: number) =>
+    request<Channel[]>(`/api/devices/${deviceId}/sync`, {
+      method: 'POST',
+    }),
+};
+
+export function buildWebRTCURL(deviceId: number, channelNo: number, stream: 'main' | 'sub'): string {
+  const params = new URLSearchParams({
+    device_id: String(deviceId),
+    channel: String(channelNo),
+    stream,
+  });
+  return `/api/streams/webrtc?${params.toString()}`;
+}
+
+export function buildMSEWebSocketURL(
+  deviceId: number,
+  channelNo: number,
+  stream: 'main' | 'sub',
+  codecs: string,
+): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const params = new URLSearchParams({
+    device_id: String(deviceId),
+    channel: String(channelNo),
+    stream,
+  });
+  if (codecs) {
+    params.set('codecs', codecs);
+  }
+  return `${proto}//${window.location.host}/api/streams/mse?${params.toString()}`;
+}

@@ -35,6 +35,9 @@ func main() {
 	defer mediaMgr.Close()
 
 	apiSrv := api.NewServer(st, mediaMgr)
+	if cfg.StaticDir != "" {
+		apiSrv.MountStatic(cfg.StaticDir)
+	}
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv.Handler(),

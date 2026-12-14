@@ -23,14 +23,21 @@
 ## Структура проекту та призначення файлів
 
 - `cmd/server/main.go` — точка входу Go-сервера, ініціалізація SQLite, запуск HTTP API та graceful shutdown.
-- `internal/config/config.go` — завантаження конфігурації зі змінних середовища (`HIK_LISTEN_ADDR`, `HIK_DB_PATH`).
+- `internal/config/config.go` — завантаження конфігурації зі змінних середовища (`HIK_LISTEN_ADDR`, `HIK_DB_PATH`, `HIK_STATIC_DIR`).
 - `internal/model/device.go` — доменні моделі `Device`, `DeviceInput`, `Channel` та валідація параметрів.
 - `internal/store/sqlite.go` — SQLite-сховище (`modernc.org/sqlite`), міграції таблиць `devices` і `channels`, CRUD-операції.
 - `internal/isapi/digest.go` — HTTP Digest Auth (MD5 / SHA-256) та Basic Auth для ISAPI-запитів.
 - `internal/isapi/client.go` — ISAPI-клієнт (`deviceInfo`, аналогові/IP канали, пошук архіву, завантаження кліпів, PTZ).
 - `internal/media/rtsp_url.go` — формування Hikvision RTSP URL для Live (`main`/`sub`) і Playback та підстановка облікових даних.
 - `internal/media/manager.go` — медіа-менеджер на базі пакетів `go2rtc` (`pkg/rtsp`, `pkg/webrtc`, `pkg/mp4`): спільні RTSP-сесії, WebRTC SDP exchange, WebSocket MSE/fMP4 та HTTP MP4 експорт.
-- `internal/api/server.go` — REST/WebSocket API (`/api/health`, `/api/devices/*`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`).
+- `internal/api/server.go` — REST/WebSocket API (`/api/health`, `/api/devices/*`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`).
+- `frontend/` — Web UI на базі Svelte 5 + TypeScript + Vite:
+  - `frontend/vite.config.ts` — налаштування Vite та проксі `/api` (включно з WebSocket) на Go-бекенд.
+  - `frontend/src/lib/types.ts`, `frontend/src/lib/api.ts` — типізовані моделі та HTTP/WebSocket API-клієнт.
+  - `frontend/src/lib/components/DevicesView.svelte` — керування пристроями, ISAPI-перевірка та таблиця каналів.
+  - `frontend/src/lib/components/VideoTile.svelte` — WebRTC / MSE відеоплеєр із перемиканням Main/Sub, звуком і fullscreen.
+  - `frontend/src/lib/components/LiveView.svelte` — мультиекранна сітка (1 / 4 / 9 / 16) та панель каналів.
+  - `frontend/src/App.svelte` — головна навігація між Live View та Пристроями.
 - `go.mod` / `go.sum` — залежності Go-модуля.
 - `README.md` — документація проекту, опис стеку, структури та інструкцій.
 - `TODO.md` — єдиний план розробки та статус виконання фаз.
@@ -38,15 +45,23 @@
 
 ## Встановлення та запуск
 
-Вимоги: **Go 1.22+** (CGo не потрібен).
+Вимоги: **Go 1.22+** (CGo не потрібен), **Node.js 20+** та **npm** (для Web UI).
 
 Змінні середовища:
 - `HIK_LISTEN_ADDR` — адреса HTTP-сервера (за замовчуванням `:8080`).
 - `HIK_DB_PATH` — шлях до файлу SQLite БД (за замовчуванням `hik-client.db`).
+- `HIK_STATIC_DIR` — шлях до зібраного фронтенду (за замовчуванням `frontend/dist`, якщо існує).
 
-Локальний запуск бекенду:
+Збірка Web UI та запуск єдиного сервера:
+```bash
+cd frontend && npm install && npm run build && cd ..
+go run ./cmd/server
+```
+
+Режим розробки (бекенд + Vite hot-reload в окремих терміналах):
 ```bash
 go run ./cmd/server
+cd frontend && npm run dev
 ```
 
 ## Тестування та верифікація
@@ -56,7 +71,12 @@ go run ./cmd/server
 go test -v ./...
 ```
 
-Перевірка збірки:
+Перевірка типів і збірки фронтенду:
+```bash
+cd frontend && npm run check && npm run build
+```
+
+Перевірка збірки Go:
 ```bash
 go build ./...
 ```
