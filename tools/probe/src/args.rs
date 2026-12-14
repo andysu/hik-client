@@ -8,14 +8,17 @@ pub const USAGE: &str = "\
 hikview-probe: RTSP → декодування → метрики
 
 Використання:
-  hikview-probe <URL або файл> [опції]
-  hikview-probe --host IP [--port 554] [--user USER] [--channel 1] [--stream sub|main] [опції]
+  hikview-probe <URL або файл> [<URL або файл>...] [опції]
+  hikview-probe --host IP [--port 554] [--user USER] [--channel 1 | --channels 1-4,7]
+                [--stream sub|main] [опції]
 
 Пароль передається змінною середовища HIK_PASS (у URL вказуйте лише користувача).
 
 Опції:
   --seconds N         тривалість заміру, с (за замовчуванням 10; 0 — без обмеження)
   --frames N          зупинитися після N декодованих кадрів (0 — без обмеження)
+  --streams N         паралельних потоків заміру (за замовчуванням — кількість джерел);
+                      джерела (URL або канали) розподіляються по колу
   --threads N         потоків декодера (за замовчуванням 1)
   --hwaccel NAME      апаратне декодування: auto або пристрій FFmpeg (videotoolbox,
                       vaapi, d3d11va, cuda...); за помилки — відкат на програмне
@@ -40,8 +43,10 @@ pub enum FfmpegLog {
 
 #[derive(Debug, Clone)]
 pub struct Args {
-    /// URL або шлях без пароля (пароль додається з HIK_PASS під час відкриття).
-    pub source: String,
+    /// URL або шляхи без пароля (пароль додається з HIK_PASS під час відкриття).
+    pub sources: Vec<String>,
+    /// Кількість паралельних потоків заміру; потік `i` бере `sources[i % sources.len()]`.
+    pub streams: usize,
     pub duration: Option<Duration>,
     pub max_frames: Option<u64>,
     pub threads: usize,
@@ -66,8 +71,10 @@ pub enum Parsed {
 }
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
-    let mut url = None;
+    let mut urls = Vec::new();
     let mut host = None;
+    let mut channels: Option<Vec<u32>> = None;
+    let mut streams: Option<usize> = None;
     let mut port: u16 = 554;
     let mut user = None;
     let mut channel: u32 = 1;
@@ -95,6 +102,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             "--port" => port = number(&value("--port")?, "--port")?,
             "--user" => user = Some(value("--user")?),
             "--channel" => channel = number(&value("--channel")?, "--channel")?,
+            "--channels" => channels = Some(channel_list(&value("--channels")?)?),
+            "--streams" => streams = Some(number(&value("--streams")?, "--streams")?),
             "--stream" => kind = value("--stream")?.parse()?,
             "--seconds" => seconds = number(&value("--seconds")?, "--seconds")?,
             "--frames" => frames = number(&value("--frames")?, "--frames")?,
@@ -123,32 +132,47 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                 }
             }
             s if s.starts_with('-') => return Err(format!("невідома опція: {s}")),
-            _ if url.is_none() => url = Some(arg),
-            _ => return Err(format!("зайвий аргумент: {arg}")),
+            _ => urls.push(arg),
         }
     }
 
-    let source = match (url, host) {
-        (Some(_), Some(_)) => return Err("вкажіть або URL, або --host, але не обидва".into()),
-        (Some(url), None) => url,
-        (None, Some(host)) => {
+    let sources = match (urls.is_empty(), host) {
+        (false, Some(_)) => return Err("вкажіть або URL, або --host, але не обидва".into()),
+        (false, None) => {
+            if channels.is_some() {
+                return Err("--channels працює лише з --host".into());
+            }
+            urls
+        }
+        (true, Some(host)) => {
             // Одна двокрапка — це `адреса:порт`, а не IPv6.
             if host.matches(':').count() == 1 {
                 return Err("порт вкажіть через --port, а не в --host".into());
             }
-            if !(1..=999).contains(&channel) {
-                return Err("--channel має бути від 1 до 999".into());
+            let channels = channels.unwrap_or_else(|| vec![channel]);
+            if channels.iter().any(|c| !(1..=999).contains(c)) {
+                return Err("канал має бути від 1 до 999".into());
             }
-            rtsp::live_url(&host, port, user.as_deref(), channel, kind)
+            channels
+                .into_iter()
+                .map(|c| rtsp::live_url(&host, port, user.as_deref(), c, kind))
+                .collect()
         }
-        (None, None) => return Err("вкажіть URL або --host".into()),
+        (true, None) => return Err("вкажіть URL або --host".into()),
     };
-    if source.contains("://") && rtsp::mask_url(&source) != source {
+    if sources
+        .iter()
+        .any(|s| s.contains("://") && rtsp::mask_url(s) != *s)
+    {
         return Err(
             "пароль у URL заборонено: він потрапить в історію shell і вивід; \
              вкажіть лише користувача, а пароль передайте через HIK_PASS"
                 .into(),
         );
+    }
+    let streams = streams.unwrap_or(sources.len());
+    if !(1..=MAX_STREAMS).contains(&streams) {
+        return Err(format!("--streams має бути від 1 до {MAX_STREAMS}"));
     }
     if threads == 0 {
         return Err("--threads має бути не менше 1".into());
@@ -158,7 +182,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     }
 
     Ok(Parsed::Run(Args {
-        source,
+        sources,
+        streams,
         duration: (seconds > 0).then(|| Duration::from_secs(seconds)),
         max_frames: (frames > 0).then_some(frames),
         threads,
@@ -171,6 +196,31 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         interval: (interval > 0).then(|| Duration::from_secs(interval)),
         ffmpeg_log,
     }))
+}
+
+/// Обмеження на кількість паралельних потоків заміру.
+pub const MAX_STREAMS: usize = 64;
+
+/// Розбір списку каналів: `1-4,7,9`.
+fn channel_list(value: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in value.split(',') {
+        let part = part.trim();
+        match part.split_once('-') {
+            Some((a, b)) => {
+                let (a, b): (u32, u32) = (number(a, "--channels")?, number(b, "--channels")?);
+                if a > b || b - a >= MAX_STREAMS as u32 {
+                    return Err(format!("--channels: неприпустимий діапазон `{part}`"));
+                }
+                out.extend(a..=b);
+            }
+            None => out.push(number(part, "--channels")?),
+        }
+    }
+    if out.len() > MAX_STREAMS {
+        return Err(format!("--channels: більше {MAX_STREAMS} каналів"));
+    }
+    Ok(out)
 }
 
 fn number<T: std::str::FromStr>(value: &str, name: &str) -> Result<T, String> {
@@ -204,9 +254,10 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            a.source,
-            "rtsp://viewer@192.168.1.64:554/Streaming/Channels/301"
+            a.sources,
+            ["rtsp://viewer@192.168.1.64:554/Streaming/Channels/301"]
         );
+        assert_eq!(a.streams, 1);
         assert_eq!(a.duration, Some(Duration::from_secs(10)));
         assert_eq!(a.threads, 1);
         assert_eq!(a.transport, "tcp");
@@ -225,7 +276,7 @@ mod tests {
             "4",
         ])
         .unwrap();
-        assert_eq!(a.source, "rtsp://u@h/x");
+        assert_eq!(a.sources, ["rtsp://u@h/x"]);
         assert_eq!(a.duration, None);
         assert_eq!(a.max_frames, Some(50));
         assert_eq!(a.threads, 4);
@@ -258,6 +309,39 @@ mod tests {
         assert!(run(&["--host", "10.0.0.1", "--channel", "0"]).is_err());
         assert!(run(&["--host", "10.0.0.1", "--channel", "1000"]).is_err());
         assert!(run(&["--host", "fe80::1"]).is_ok());
+        assert!(run(&["rtsp://h/x", "--streams", "0"]).is_err());
+        assert!(run(&["rtsp://h/x", "--streams", "65"]).is_err());
+        assert!(run(&["rtsp://h/x", "--channels", "1-2"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "3-1"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "0-2"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "1,x"]).is_err());
+        assert!(run(&["rtsp://h/x", "rtsp://a:b@h/y"]).is_err());
+    }
+
+    #[test]
+    fn several_sources_and_streams() {
+        let a = run(&[
+            "--host",
+            "10.0.0.1",
+            "--channels",
+            "1-3,5",
+            "--stream",
+            "sub",
+        ])
+        .unwrap();
+        assert_eq!(a.streams, 4);
+        assert_eq!(
+            a.sources,
+            [
+                "rtsp://10.0.0.1:554/Streaming/Channels/102",
+                "rtsp://10.0.0.1:554/Streaming/Channels/202",
+                "rtsp://10.0.0.1:554/Streaming/Channels/302",
+                "rtsp://10.0.0.1:554/Streaming/Channels/502",
+            ]
+        );
+        let a = run(&["rtsp://h/a", "rtsp://h/b", "--streams", "8"]).unwrap();
+        assert_eq!(a.sources.len(), 2);
+        assert_eq!(a.streams, 8);
     }
 
     #[test]

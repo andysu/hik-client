@@ -101,6 +101,29 @@ cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stre
 ```
 Кожну секунду утиліта друкує проміжну статистику, наприкінці — підсумок: час підключення і до першого кадру, к/с, GOP, бітрейт, помилки, час декодування.
 
+### Замір ресурсів (Фаза 1.4)
+
+Зібрати probe один раз і запускати бінарник напряму (без рядка `Running` від cargo):
+```bash
+cargo build --release -p hikview-probe
+```
+Субпотоки: 1, 4, 8, 16 одночасних потоків з каналів 1–5 по колу, програмне декодування, по 30 с:
+```bash
+for n in 1 4 8 16; do echo "== sub x$n"; target/release/hikview-probe --host IP --user USER --channels 1-5 --stream sub --streams $n --seconds 30 --interval 0 --ffmpeg-log error 2>&1 | grep -E 'разом|кадрів:|процес|пам|помилка|увага'; done
+```
+Те саме з VideoToolbox:
+```bash
+for n in 1 4 8 16; do echo "== sub x$n hw"; target/release/hikview-probe --host IP --user USER --channels 1-5 --stream sub --streams $n --seconds 30 --interval 0 --ffmpeg-log error --hwaccel videotoolbox 2>&1 | grep -E 'разом|кадрів:|процес|пам|апарат|помилка|увага'; done
+```
+Основний потік каналу 1, програмне і VideoToolbox:
+```bash
+for hw in "" "--hwaccel videotoolbox"; do echo "== main $hw"; target/release/hikview-probe --host IP --user USER --channel 1 --stream main --seconds 30 --interval 0 --ffmpeg-log error $hw 2>&1 | grep -E 'кадрів:|процес|пам|апарат|помилка|увага'; done
+```
+Поки йдуть заміри з VideoToolbox, у другому вікні терміналу перевірте, чи не декодує окремий системний процес (його CPU probe не бачить):
+```bash
+top -l 3 -s 5 -stats pid,command,cpu | grep -iE 'VTDecoder|hikview'
+```
+
 ## 4. Що надіслати у звіті
 
 - Вивід команди з розділу 2.

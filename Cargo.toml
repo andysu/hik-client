@@ -59,6 +59,10 @@ cpal = "0.18"
 # Блокуюче очікування async-викликів wgpu у прикладах.
 pollster = "1"
 
+# Системні виклики для замірів ресурсів процесу (getrusage, proc_pidinfo на macOS).
+# Уже є в збірці транзитивно через ffmpeg-sys-next.
+libc = "0.2"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

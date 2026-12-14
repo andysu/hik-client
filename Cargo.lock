@@ -657,6 +657,7 @@ version = "0.1.0"
 dependencies = [
  "ffmpeg-next",
  "hikview-core",
+ "libc",
 ]
 
 [[package]]

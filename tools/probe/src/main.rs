@@ -2,29 +2,33 @@
 //!
 //! Приклади:
 //!   HIK_PASS=... hikview-probe --host 192.168.1.64 --user viewer --channel 1 --stream sub
+//!   HIK_PASS=... hikview-probe --host 192.168.1.64 --user viewer --channels 1-4 --streams 8
 //!   hikview-probe rtsp://viewer@192.168.1.64:554/Streaming/Channels/101 --seconds 30
 //!   hikview-probe /шлях/до/запису.mp4 --seconds 0
 
 mod args;
 mod hw;
+mod res;
 mod stats;
+mod worker;
 
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
+use std::thread;
 use std::time::{Duration, Instant};
 
-use ffmpeg::media::Type;
 use ffmpeg_next as ffmpeg;
 use hikview_core::rtsp;
 
 use args::{Args, FfmpegLog, Parsed};
-use stats::{Counters, Durations, Gop, kbps, rate};
+use stats::{Counters, kbps, rate};
+use worker::{EXIT_CONNECT, EXIT_STREAM, EXIT_USAGE, Failure, Live, Report};
 
-/// Коди завершення: 0 — успіх, 1 — аргументи, 2 — підключення, 3 — помилка під час читання.
-const EXIT_USAGE: u8 = 1;
-const EXIT_CONNECT: u8 = 2;
-const EXIT_STREAM: u8 = 3;
+/// Період, з яким головний потік перевіряє потоки заміру.
+const TICK: Duration = Duration::from_millis(100);
+/// Період заміру ресурсів процесу.
+const SAMPLE: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
     let args = match args::parse(std::env::args().skip(1)) {
@@ -55,48 +59,6 @@ fn main() -> ExitCode {
     }
 }
 
-struct Failure {
-    code: u8,
-    message: String,
-}
-
-impl Failure {
-    fn new(code: u8, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            message: message.into(),
-        }
-    }
-}
-
-/// Крайній термін для блокуючих операцій FFmpeg: колбек переривання перевіряє його
-/// під час підключення і кожного читання.
-struct Deadline {
-    base: Instant,
-    /// Мілісекунди від `base`; `u64::MAX` — без терміну.
-    at_ms: AtomicU64,
-}
-
-impl Deadline {
-    fn new() -> Arc<Self> {
-        Arc::new(Self {
-            base: Instant::now(),
-            at_ms: AtomicU64::new(u64::MAX),
-        })
-    }
-
-    fn arm(&self, timeout: Duration) {
-        let at = (self.base.elapsed() + timeout).as_millis();
-        self.at_ms
-            .store(u64::try_from(at).unwrap_or(u64::MAX), Ordering::Relaxed);
-    }
-
-    fn expired(&self) -> bool {
-        let at = self.at_ms.load(Ordering::Relaxed);
-        at != u64::MAX && self.base.elapsed().as_millis() >= u128::from(at)
-    }
-}
-
 fn set_ffmpeg_log(level: FfmpegLog) {
     use ffmpeg::util::log::{Level, set_level};
     set_level(match level {
@@ -107,307 +69,302 @@ fn set_ffmpeg_log(level: FfmpegLog) {
     });
 }
 
-fn open_options(args: &Args) -> ffmpeg::Dictionary<'static> {
-    let mut opts = ffmpeg::Dictionary::new();
-    opts.set("probesize", &args.probesize.to_string());
-    opts.set("analyzeduration", &args.analyzeduration.to_string());
-    if is_rtsp(&args.source) {
-        opts.set("rtsp_transport", args.transport);
-        // Таймаут операцій сокета, мкс.
-        opts.set("timeout", &args.timeout.as_micros().to_string());
-        // Без буфера FFmpeg викидає пакети, прочитані під час аналізу потоку
-        // (libavformat/demux.c), разом із першим ключовим кадром.
-        if args.nobuffer {
-            opts.set("fflags", "nobuffer");
-        }
-        opts.set("max_delay", "0");
+/// Короткий підпис джерела для багатопотокового виводу: шлях без адреси і облікових даних.
+fn label(source: &str) -> String {
+    match source.split_once("://") {
+        Some((_, rest)) => rest
+            .find('/')
+            .map(|i| rest[i..].to_string())
+            .unwrap_or_else(|| rtsp::mask_url(source)),
+        None => source.rsplit('/').next().unwrap_or(source).to_string(),
     }
-    opts
-}
-
-/// Мережеве RTSP-джерело (live або архів), без урахування регістру схеми.
-fn is_rtsp(source: &str) -> bool {
-    let lower = source.get(..8).unwrap_or(source).to_ascii_lowercase();
-    lower.starts_with("rtsp://") || lower.starts_with("rtsps://")
 }
 
 fn run(args: &Args) -> Result<(), Failure> {
     ffmpeg::init().map_err(|e| Failure::new(EXIT_CONNECT, format!("ініціалізація FFmpeg: {e}")))?;
     set_ffmpeg_log(args.ffmpeg_log);
 
-    let source = match std::env::var("HIK_PASS") {
-        Ok(password) if !password.is_empty() => {
-            if is_rtsp(&args.source) && !rtsp::has_user(&args.source) {
-                eprintln!(
-                    "увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL); пароль не використовується"
-                );
-            }
-            rtsp::with_password(&args.source, &password)
-        }
-        _ => args.source.clone(),
-    };
-    println!("джерело: {}", rtsp::mask_url(&source));
-
-    let started = Instant::now();
-    let deadline = Deadline::new();
-    deadline.arm(args.timeout);
-    let interrupt = {
-        let deadline = Arc::clone(&deadline);
-        move || deadline.expired()
-    };
-    let mut ictx =
-        ffmpeg::format::input_with_interrupt_and_dictionary(&source, interrupt, open_options(args))
-            .map_err(|e| {
-                let reason = if deadline.expired() {
-                    format!("таймаут {} мс", args.timeout.as_millis())
-                } else {
-                    e.to_string()
-                };
-                Failure::new(
-                    EXIT_CONNECT,
-                    format!(
-                        "підключення не вдалося за {:?}: {reason}",
-                        started.elapsed()
-                    ),
-                )
-            })?;
-    let open_time = started.elapsed();
-    println!(
-        "відкрито за {open_time:?}, контейнер: {}",
-        ictx.format().name()
-    );
-
-    let mut audio_streams = Vec::new();
-    for stream in ictx.streams() {
-        describe_stream(&stream);
-        if stream.parameters().medium() == Type::Audio {
-            audio_streams.push(stream.index());
-        }
+    let password = std::env::var("HIK_PASS").ok().filter(|p| !p.is_empty());
+    if password.is_some()
+        && args
+            .sources
+            .iter()
+            .any(|s| worker::is_rtsp(s) && !rtsp::has_user(s))
+    {
+        eprintln!(
+            "увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL); пароль не використовується"
+        );
+    }
+    let single = args.streams == 1;
+    if single {
+        println!("джерело: {}", rtsp::mask_url(&args.sources[0]));
+    } else {
+        println!(
+            "потоків заміру: {}, джерела по колу: {}",
+            args.streams,
+            args.sources
+                .iter()
+                .map(|s| rtsp::mask_url(s))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
     }
 
-    let video = ictx
-        .streams()
-        .best(Type::Video)
-        .ok_or_else(|| Failure::new(EXIT_STREAM, "відеопотоку немає"))?;
-    let video_index = video.index();
-    let mut ctx = ffmpeg::codec::context::Context::from_parameters(video.parameters())
-        .map_err(|e| Failure::new(EXIT_STREAM, format!("параметри відеопотоку: {e}")))?;
-    if args.threads > 1 {
-        ctx.set_threading(ffmpeg::threading::Config {
-            kind: ffmpeg::threading::Type::Frame,
-            count: args.threads,
-        });
+    // Запуск потоків заміру.
+    let lives: Vec<Arc<Live>> = (0..args.streams).map(|_| Arc::default()).collect();
+    let labels: Vec<String> = (0..args.streams)
+        .map(|i| label(&args.sources[i % args.sources.len()]))
+        .collect();
+    let usage_start = res::sample();
+    let run_started = Instant::now();
+    let mut handles = Vec::with_capacity(args.streams);
+    for (i, live) in lives.iter().enumerate() {
+        let plain = &args.sources[i % args.sources.len()];
+        let source = match &password {
+            Some(p) => rtsp::with_password(plain, p),
+            None => plain.clone(),
+        };
+        let live = Arc::clone(live);
+        let args = args.clone();
+        let prefix = if single {
+            String::new()
+        } else {
+            format!("[{}] {}: ", i + 1, labels[i])
+        };
+        let handle = thread::Builder::new()
+            .name(format!("probe-{}", i + 1))
+            .spawn(move || {
+                let result = worker::measure(&source, &args, &prefix, single, &live);
+                live.done.store(true, Ordering::Relaxed);
+                result
+            })
+            .map_err(|e| Failure::new(EXIT_STREAM, format!("потік заміру не запущено: {e}")))?;
+        handles.push(handle);
     }
-    let hw = match args.hwaccel.as_deref() {
-        Some(wanted) => match hw::attach(&mut ctx, wanted) {
-            Ok(hw) => Some(hw),
-            Err(e) => {
-                eprintln!("увага: апаратне декодування недоступне ({e}); програмне декодування");
-                None
-            }
-        },
-        None => None,
-    };
-    let mut decoder = ctx
-        .decoder()
-        .video()
-        .map_err(|e| Failure::new(EXIT_STREAM, format!("декодер: {e}")))?;
-    let mut frame = ffmpeg::frame::Video::empty();
-    let mut sw_frame = ffmpeg::frame::Video::empty();
-    println!(
-        "декодер: {}, потоків: {}, декодування: {}",
-        decoder
-            .codec()
-            .map(|c| c.name().to_string())
-            .unwrap_or_else(|| "?".into()),
-        args.threads,
-        hw.as_ref()
-            .map(|h| format!("апаратне ({}, {})", h.device, h.pix_fmt_name()))
-            .unwrap_or_else(|| "програмне".into())
-    );
 
-    let mut total = Counters::default();
-    let mut audio_packets = 0u64;
-    let mut seen_key = false;
-    // Час від старту до першого кадру і момент його появи (для к/с без очікування ключового кадру).
-    let mut first_frame: Option<(Duration, Instant)> = None;
-    let mut decode_times = Durations::default();
-    // Апаратне декодування: копіювання кадрів у пам'ять і кадри, що прийшли програмними.
-    let mut transfer_times = Durations::default();
-    let mut hw_frames = 0u64;
-    let mut sw_fallback_frames = 0u64;
-    let mut transfer_errors = 0u64;
-    let mut gop = Gop::default();
-    let mut last_size = None;
-    let measure_started = Instant::now();
-    let mut last_report = (Instant::now(), total);
-    let mut packet = ffmpeg::Packet::empty();
-    let mut end_reason = "досягнуто ліміту часу";
-    let mut stream_error = None;
-
+    // Проміжна статистика і ресурси процесу.
+    let mut monitor = Monitor::new(usage_start);
+    let mut interval_start: Option<Instant> = None;
+    let mut last_report = (Instant::now(), Counters::default(), usage_start);
     loop {
-        if args
-            .duration
-            .is_some_and(|d| measure_started.elapsed() >= d)
-        {
-            break;
+        thread::sleep(TICK);
+        let all_done = lives.iter().all(|l| l.done.load(Ordering::Relaxed));
+        monitor.tick(&lives);
+        if interval_start.is_none() && lives.iter().any(|l| l.measuring.load(Ordering::Relaxed)) {
+            let now = Instant::now();
+            interval_start = Some(now);
+            last_report = (now, sum(&lives), res::sample());
         }
-        if args.max_frames.is_some_and(|n| total.frames >= n) {
-            end_reason = "досягнуто ліміту кадрів";
-            break;
-        }
-        if let Some(interval) = args.interval
+        if let (Some(start), Some(interval)) = (interval_start, args.interval)
+            && !all_done
             && last_report.0.elapsed() >= interval
         {
-            print_interval(measure_started, &last_report, &total);
-            last_report = (Instant::now(), total);
-        }
-
-        deadline.arm(args.timeout);
-        match packet.read(&mut ictx) {
-            Ok(()) => {}
-            Err(ffmpeg::Error::Eof) => {
-                end_reason = "кінець потоку";
-                // Live-джерело не має кінця: EOF означає, що реєстратор закрив з'єднання.
-                if is_rtsp(&args.source) {
-                    stream_error = Some("реєстратор закрив з'єднання (кінець потоку)".to_string());
-                }
-                break;
-            }
-            Err(ffmpeg::Error::InvalidData) => {
-                total.corrupt_packets += 1;
-                continue;
-            }
-            Err(e) => {
-                end_reason = "помилка читання";
-                stream_error = Some(if deadline.expired() {
-                    format!("немає даних довше {} мс", args.timeout.as_millis())
-                } else {
-                    e.to_string()
-                });
-                break;
-            }
-        }
-
-        let index = packet.stream();
-        if index != video_index {
-            if audio_streams.contains(&index) {
-                audio_packets += 1;
-            }
-            continue;
-        }
-        total.packets += 1;
-        total.bytes += packet.size() as u64;
-        if packet.is_corrupt() {
-            total.corrupt_packets += 1;
-        }
-        // До першого ключового кадру декодеру нема від чого відштовхнутися:
-        // такі пакети лише засмічують журнал помилками посилань.
-        if !seen_key {
-            if packet.is_key() {
-                seen_key = true;
+            let now = (Instant::now(), sum(&lives), res::sample());
+            let streams = if single {
+                None
             } else {
-                total.skipped_before_key += 1;
-                continue;
-            }
+                let active = lives
+                    .iter()
+                    .filter(|l| {
+                        l.measuring.load(Ordering::Relaxed) && !l.done.load(Ordering::Relaxed)
+                    })
+                    .count();
+                Some((active, args.streams))
+            };
+            print_interval(start, &last_report, &now, streams);
+            last_report = now;
         }
-
-        let t = Instant::now();
-        let mut transfer_in_packet = Duration::ZERO;
-        if decoder.send_packet(&packet).is_err() {
-            total.decode_errors += 1;
-            continue;
-        }
-        let mut produced = false;
-        loop {
-            match decoder.receive_frame(&mut frame) {
-                Ok(()) => {}
-                Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
-                Err(ffmpeg::Error::Eof) => break,
-                Err(_) => {
-                    total.decode_errors += 1;
-                    break;
-                }
-            }
-            produced = true;
-            total.frames += 1;
-            let key = frame.is_key();
-            if key {
-                total.keyframes += 1;
-            }
-            gop.frame(key);
-            let mut out = &frame;
-            if let Some(hw) = &hw {
-                if hw.is_hw_frame(&frame) {
-                    hw_frames += 1;
-                    let tt = Instant::now();
-                    match hw.transfer(&frame, &mut sw_frame) {
-                        Ok(()) => {
-                            let d = tt.elapsed();
-                            transfer_times.push(d);
-                            transfer_in_packet += d;
-                            out = &sw_frame;
-                        }
-                        Err(_) => transfer_errors += 1,
-                    }
-                } else {
-                    sw_fallback_frames += 1;
-                }
-            }
-            last_size = Some((out.width(), out.height(), out.format()));
-            first_frame.get_or_insert_with(|| (started.elapsed(), Instant::now()));
-        }
-        // Пакети без кадру на виході (затримка декодера) у вибірку не потрапляють;
-        // для потоків Hikvision без B-кадрів при 1 потоці декодера кадр виходить з кожного пакета.
-        // Копіювання апаратного кадру в пам'ять міряється окремо.
-        if produced {
-            decode_times.push(t.elapsed().saturating_sub(transfer_in_packet));
+        if all_done {
+            break;
         }
     }
+    let usage_end = res::sample();
+    let wall = run_started.elapsed();
 
-    // Наприкінці файлу забрати кадри, що лишилися в декодері.
-    if end_reason == "кінець потоку" && decoder.send_eof().is_ok() {
-        while decoder.receive_frame(&mut frame).is_ok() {
-            total.frames += 1;
-            let key = frame.is_key();
-            if key {
-                total.keyframes += 1;
-            }
-            gop.frame(key);
-        }
-    }
+    let results: Vec<Result<Report, Failure>> = handles
+        .into_iter()
+        .map(|h| {
+            h.join().unwrap_or_else(|_| {
+                Err(Failure::new(
+                    EXIT_STREAM,
+                    "потік заміру аварійно завершився",
+                ))
+            })
+        })
+        .collect();
 
-    let elapsed = measure_started.elapsed();
     println!();
-    println!("підсумок ({end_reason}, {elapsed:.1?}):");
-    println!("  підключення: {open_time:?}");
-    match first_frame {
-        Some((t, _)) => println!("  перший кадр через: {t:?} від старту"),
+    if single {
+        if let Ok(report) = &results[0] {
+            print_report(report, args);
+        }
+    } else {
+        print_reports(&results, &labels, args);
+    }
+    monitor.print(&usage_end, wall);
+
+    // Код завершення: перша помилка (підключення або потоку).
+    let failed: Vec<(u8, String)> = results
+        .into_iter()
+        .filter_map(|r| match r {
+            Err(f) => Some((f.code, f.message)),
+            Ok(Report { error: Some(e), .. }) => Some((EXIT_STREAM, e)),
+            Ok(_) => None,
+        })
+        .collect();
+    match failed.first() {
+        None => Ok(()),
+        Some((code, message)) if single => Err(Failure::new(*code, message.clone())),
+        Some((code, _)) => Err(Failure::new(
+            *code,
+            format!(
+                "{} з {} потоків завершились з помилкою",
+                failed.len(),
+                args.streams
+            ),
+        )),
+    }
+}
+
+fn sum(lives: &[Arc<Live>]) -> Counters {
+    lives.iter().fold(Counters::default(), |mut acc, l| {
+        let c = l.counters();
+        acc.packets += c.packets;
+        acc.bytes += c.bytes;
+        acc.skipped_before_key += c.skipped_before_key;
+        acc.corrupt_packets += c.corrupt_packets;
+        acc.frames += c.frames;
+        acc.keyframes += c.keyframes;
+        acc.decode_errors += c.decode_errors;
+        acc
+    })
+}
+
+/// Ресурси процесу за весь запуск і в усталеному режимі (усі потоки вже декодують).
+struct Monitor {
+    start: res::Usage,
+    /// Початок усталеного режиму: момент і ресурси.
+    steady: Option<(Instant, res::Usage)>,
+    max_threads: u64,
+}
+
+impl Monitor {
+    fn new(start: res::Usage) -> Self {
+        Self {
+            start,
+            steady: None,
+            max_threads: start.threads.unwrap_or(0),
+        }
+    }
+
+    fn tick(&mut self, lives: &[Arc<Live>]) {
+        if self.steady.is_none()
+            && lives.iter().any(|l| l.decoding.load(Ordering::Relaxed))
+            && lives
+                .iter()
+                .all(|l| l.decoding.load(Ordering::Relaxed) || l.done.load(Ordering::Relaxed))
+        {
+            self.steady = Some((Instant::now(), res::sample()));
+        }
+        // Потоки ОС рахуються на кожному такті: короткі запуски теж мають показати максимум.
+        let now = res::sample();
+        self.max_threads = self.max_threads.max(now.threads.unwrap_or(0));
+    }
+
+    fn print(&self, end: &res::Usage, wall: Duration) {
+        let cores = thread::available_parallelism().map_or(0, |n| n.get());
+        let (cpu, window) = match self.steady {
+            Some((at, usage)) if at.elapsed() >= SAMPLE => (
+                res::cpu_percent(&usage, end, at.elapsed()),
+                format!("усталений режим {:.0} с", at.elapsed().as_secs_f64()),
+            ),
+            _ => (
+                res::cpu_percent(&self.start, end, wall),
+                format!("весь запуск {:.0} с", wall.as_secs_f64()),
+            ),
+        };
+        println!(
+            "  процес: CPU {cpu:.1}% одного ядра ({window}; логічних ядер {cores}), процесорного часу {:.1?}",
+            end.cpu.saturating_sub(self.start.cpu)
+        );
+        println!(
+            "  пам'ять: RSS наприкінці {}, пік {}; потоків ОС {} (макс {})",
+            megabytes(end.rss),
+            megabytes(end.peak_rss),
+            end.threads.map_or("?".into(), |t| t.to_string()),
+            self.max_threads.max(end.threads.unwrap_or(0))
+        );
+    }
+}
+
+fn megabytes(bytes: Option<u64>) -> String {
+    bytes.map_or("?".into(), |b| format!("{:.0} МБ", res::megabytes(b)))
+}
+
+/// Проміжний рядок: кадри, бітрейт, помилки, ресурси процесу.
+/// `streams` — (активних, усього) для багатопотокового режиму.
+fn print_interval(
+    start: Instant,
+    last: &(Instant, Counters, res::Usage),
+    now: &(Instant, Counters, res::Usage),
+    streams: Option<(usize, usize)>,
+) {
+    let window = now.0 - last.0;
+    let frames = now.1.frames - last.1.frames;
+    let bytes = now.1.bytes - last.1.bytes;
+    let head = match streams {
+        Some((active, total)) => format!("активних {active}/{total}, "),
+        None => String::new(),
+    };
+    let keys = match streams {
+        Some(_) => String::new(),
+        None => format!(", ключових {:4}", now.1.keyframes),
+    };
+    println!(
+        "[{:6.1} с] {head}кадрів {:6} (+{frames}, {:5.1} к/с){keys}, {:6.0} кбіт/с, помилок {} | CPU {:5.1}%, RSS {}, потоків ОС {}",
+        (now.0 - start).as_secs_f64(),
+        now.1.frames,
+        rate(frames, window),
+        kbps(bytes, window),
+        now.1.decode_errors + now.1.corrupt_packets,
+        res::cpu_percent(&last.2, &now.2, window),
+        megabytes(now.2.rss),
+        now.2.threads.map_or("?".into(), |t| t.to_string()),
+    );
+}
+
+/// Докладний підсумок одного потоку.
+fn print_report(r: &Report, args: &Args) {
+    println!("підсумок ({}, {:.1?}):", r.end_reason, r.elapsed);
+    println!("  підключення: {:?}", r.open_time);
+    match r.first_frame {
+        Some(t) => println!("  перший кадр через: {t:?} від старту"),
         None => println!("  перший кадр: не отримано"),
     }
-    if let Some((w, h, format)) = last_size {
+    if let Some((w, h, format)) = r.last_size {
         println!("  кадр: {w}x{h}, {format:?}");
     }
     println!(
         "  кадрів: {}, {:.1} к/с від першого кадру; ключових: {}{}",
-        total.frames,
-        first_frame.map_or(0.0, |(_, at)| rate(total.frames, at.elapsed())),
-        total.keyframes,
-        gop.average()
+        r.total.frames,
+        r.fps,
+        r.total.keyframes,
+        r.gop
             .map(|g| format!(", GOP у середньому {g:.1} кадрів"))
             .unwrap_or_default()
     );
     println!(
-        "  відеопакетів: {}, {:.0} кбіт/с; пропущено до ключового кадру: {}; аудіопакетів: {audio_packets}",
-        total.packets,
-        kbps(total.bytes, elapsed),
-        total.skipped_before_key
+        "  відеопакетів: {}, {:.0} кбіт/с; пропущено до ключового кадру: {}; аудіопакетів: {}",
+        r.total.packets,
+        kbps(r.total.bytes, r.elapsed),
+        r.total.skipped_before_key,
+        r.audio_packets
     );
     println!(
         "  помилок: декодування {}, пошкоджених пакетів {}",
-        total.decode_errors, total.corrupt_packets
+        r.total.decode_errors, r.total.corrupt_packets
     );
-    if let Some(s) = decode_times.summary() {
+    if let Some(s) = &r.decode {
         println!(
             "  час декодування пакета: середній {:?}, p95 {:?}, макс {:?} ({} вимірів)",
             s.avg, s.p95, s.max, s.count
@@ -418,79 +375,97 @@ fn run(args: &Args) -> Result<(), Failure> {
             );
         }
     }
-    if let Some(hw) = &hw {
+    if let Some(hw) = &r.hw {
         println!(
-            "  апаратне декодування ({}): апаратних кадрів {hw_frames}, програмних (відкат декодера) {sw_fallback_frames}, помилок копіювання {transfer_errors}",
-            hw.device
+            "  апаратне декодування ({}): апаратних кадрів {}, програмних (відкат декодера) {}, помилок копіювання {}",
+            hw.device, hw.hw_frames, hw.sw_fallback_frames, hw.transfer_errors
         );
-        if let Some(s) = transfer_times.summary() {
+        if let Some(s) = &hw.transfer {
             println!(
                 "  копіювання кадру в пам'ять: середнє {:?}, p95 {:?}, макс {:?}",
                 s.avg, s.p95, s.max
             );
         }
-        if hw_frames == 0 && total.frames > 0 {
+        if hw.hw_frames == 0 && r.total.frames > 0 {
             println!("  увага: декодер не видав жодного апаратного кадру");
         }
     }
-
-    match stream_error {
-        Some(e) => Err(Failure::new(EXIT_STREAM, e)),
-        None => Ok(()),
-    }
 }
 
-fn describe_stream(stream: &ffmpeg::format::stream::Stream<'_>) {
-    let params = stream.parameters();
-    let codec = ffmpeg::decoder::find(params.id())
-        .map(|c| c.name().to_string())
-        .unwrap_or_else(|| format!("{:?} (декодера немає)", params.id()));
-    let Ok(ctx) = ffmpeg::codec::context::Context::from_parameters(params) else {
-        println!("#{}: {codec}", stream.index());
-        return;
-    };
-    match ctx.medium() {
-        Type::Video => match ctx.decoder().video() {
-            Ok(dec) => {
-                let fps = stream.avg_frame_rate();
+/// Підсумок кількох потоків: рядок на потік і разом.
+fn print_reports(results: &[Result<Report, Failure>], labels: &[String], args: &Args) {
+    println!("підсумок по потоках:");
+    let mut total = Counters::default();
+    let mut fps = 0.0;
+    let mut bitrate = 0.0;
+    let mut ok = 0;
+    let (mut hw_frames, mut hw_streams) = (0u64, 0usize);
+    for (i, (result, label)) in results.iter().zip(labels).enumerate() {
+        match result {
+            Ok(r) => {
+                ok += 1;
+                total.frames += r.total.frames;
+                total.decode_errors += r.total.decode_errors;
+                total.corrupt_packets += r.total.corrupt_packets;
+                fps += r.fps;
+                bitrate += kbps(r.total.bytes, r.elapsed);
+                if let Some(hw) = &r.hw {
+                    hw_streams += 1;
+                    hw_frames += hw.hw_frames;
+                }
+                let decode = r
+                    .decode
+                    .as_ref()
+                    .map(|s| format!(", декодування {:.1?}/{:.1?} (сер./p95)", s.avg, s.p95))
+                    .unwrap_or_default();
+                let size = r
+                    .last_size
+                    .map(|(w, h, _)| format!(", {w}x{h}"))
+                    .unwrap_or_default();
                 println!(
-                    "#{} відео: {codec}, профіль {:?}, {}x{}, {:?}, {}/{} к/с, бітрейт у SDP {}",
-                    stream.index(),
-                    dec.profile(),
-                    dec.width(),
-                    dec.height(),
-                    dec.format(),
-                    fps.numerator(),
-                    fps.denominator(),
-                    dec.bit_rate()
+                    "  [{}] {label}: кадрів {}, {:.1} к/с, перший кадр {}{size}{decode}, помилок {}{}",
+                    i + 1,
+                    r.total.frames,
+                    r.fps,
+                    r.first_frame
+                        .map_or("—".into(), |t| format!("{:.2} с", t.as_secs_f64())),
+                    r.total.decode_errors + r.total.corrupt_packets,
+                    r.error
+                        .as_ref()
+                        .map(|e| format!(" — {e}"))
+                        .unwrap_or_default()
                 );
             }
-            Err(e) => println!("#{} відео: {codec} ({e})", stream.index()),
-        },
-        Type::Audio => match ctx.decoder().audio() {
-            Ok(dec) => println!(
-                "#{} аудіо: {codec}, {} Гц, каналів {}",
-                stream.index(),
-                dec.rate(),
-                dec.channels()
-            ),
-            Err(e) => println!("#{} аудіо: {codec} ({e})", stream.index()),
-        },
-        other => println!("#{} {other:?}: {codec}", stream.index()),
+            Err(f) => println!("  [{}] {label}: {}", i + 1, f.message),
+        }
+    }
+    println!(
+        "  разом: потоків {} (працювало {ok}), кадрів {}, {:.1} к/с, {:.0} кбіт/с, помилок {}",
+        args.streams,
+        total.frames,
+        fps,
+        bitrate,
+        total.decode_errors + total.corrupt_packets
+    );
+    if args.hwaccel.is_some() {
+        println!(
+            "  апаратне декодування: у {hw_streams} з {ok} потоків, апаратних кадрів {hw_frames} з {}",
+            total.frames
+        );
     }
 }
 
-fn print_interval(start: Instant, last: &(Instant, Counters), now: &Counters) {
-    let window = last.0.elapsed();
-    let frames = now.frames - last.1.frames;
-    let bytes = now.bytes - last.1.bytes;
-    println!(
-        "[{:6.1} с] кадрів {:6} (+{frames}, {:5.1} к/с), ключових {:4}, {:6.0} кбіт/с, помилок {}",
-        start.elapsed().as_secs_f64(),
-        now.frames,
-        rate(frames, window),
-        now.keyframes,
-        kbps(bytes, window),
-        now.decode_errors + now.corrupt_packets
-    );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_labels() {
+        assert_eq!(
+            label("rtsp://u:p@10.0.0.1:554/Streaming/Channels/102"),
+            "/Streaming/Channels/102"
+        );
+        assert_eq!(label("rtsp://10.0.0.1"), "rtsp://10.0.0.1");
+        assert_eq!(label("/tmp/a/test.mp4"), "test.mp4");
+    }
 }
