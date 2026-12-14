@@ -358,9 +358,6 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
   </timeSpanList>
   <maxResults>%d</maxResults>
   <searchResultPostion>%d</searchResultPostion>
-  <metadataList>
-    <metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor>
-  </metadataList>
 </CMSearchDescription>`, searchID, trackID, startStr, endStr, pageSize, position)
 
 		var res cmSearchResultXML
