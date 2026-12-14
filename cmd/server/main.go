@@ -11,6 +11,7 @@ import (
 
 	"github.com/andysu/hik-client/internal/api"
 	"github.com/andysu/hik-client/internal/config"
+	"github.com/andysu/hik-client/internal/media"
 	"github.com/andysu/hik-client/internal/store"
 )
 
@@ -27,7 +28,13 @@ func main() {
 		log.Fatalf("migrate store: %v", err)
 	}
 
-	apiSrv := api.NewServer(st)
+	mediaMgr, err := media.NewManager()
+	if err != nil {
+		log.Fatalf("init media manager: %v", err)
+	}
+	defer mediaMgr.Close()
+
+	apiSrv := api.NewServer(st, mediaMgr)
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           apiSrv.Handler(),

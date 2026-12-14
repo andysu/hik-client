@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -14,7 +15,38 @@ import (
 	"github.com/andysu/hik-client/internal/isapi"
 	"github.com/andysu/hik-client/internal/model"
 	"github.com/andysu/hik-client/internal/store"
+	"github.com/gorilla/websocket"
 )
+
+type stubMediaStreamer struct {
+	lastKey     string
+	lastRTSPURL string
+	lastMaxDur  time.Duration
+}
+
+func (s *stubMediaStreamer) ExchangeWebRTC(_ context.Context, streamKey, rtspURL, _ string) (string, error) {
+	s.lastKey = streamKey
+	s.lastRTSPURL = rtspURL
+	return "v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", nil
+}
+
+func (s *stubMediaStreamer) StreamMSE(_ context.Context, streamKey, rtspURL, _ string, _ *websocket.Conn) error {
+	s.lastKey = streamKey
+	s.lastRTSPURL = rtspURL
+	return nil
+}
+
+func (s *stubMediaStreamer) StreamMP4(_ context.Context, w http.ResponseWriter, streamKey, rtspURL, filename string, maxDuration time.Duration) error {
+	s.lastKey = streamKey
+	s.lastRTSPURL = rtspURL
+	s.lastMaxDur = maxDuration
+	w.Header().Set("Content-Type", "video/mp4")
+	if filename != "" {
+		w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	}
+	_, _ = io.WriteString(w, "ftypmp42")
+	return nil
+}
 
 func setupTestServer(t *testing.T) (*Server, *store.Store) {
 	t.Helper()
@@ -27,7 +59,7 @@ func setupTestServer(t *testing.T) (*Server, *store.Store) {
 	if err := s.Migrate(context.Background()); err != nil {
 		t.Fatalf("Migrate() error = %v", err)
 	}
-	return NewServer(s), s
+	return NewServer(s, &stubMediaStreamer{}), s
 }
 
 func TestHealthEndpoint(t *testing.T) {
@@ -172,6 +204,10 @@ func (stubISAPIClient) SearchRecordings(_ context.Context, _ int, _, _ time.Time
 	}, nil
 }
 
+func (stubISAPIClient) DownloadRecording(_ context.Context, _ string) (io.ReadCloser, string, error) {
+	return io.NopCloser(strings.NewReader("mock-video-bytes")), "video/mp4", nil
+}
+
 func (stubISAPIClient) ControlPTZ(_ context.Context, _, _, _, _ int) error {
 	return nil
 }
@@ -229,5 +265,60 @@ func TestDeviceISAPIEndpoints(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("ptz failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// ISAPI Download
+	req = httptest.NewRequest(http.MethodGet, "/api/devices/1/download?playback_uri=rtsp://example/101&filename=clip.mp4", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "mock-video-bytes" {
+		t.Fatalf("download failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Header().Get("Content-Disposition"), "clip.mp4") {
+		t.Fatalf("missing Content-Disposition filename: %q", rec.Header().Get("Content-Disposition"))
+	}
+}
+
+func TestMediaStreamingEndpoints(t *testing.T) {
+	srv, st := setupTestServer(t)
+	mediaStub := srv.media.(*stubMediaStreamer)
+
+	_, err := st.CreateDevice(context.Background(), model.DeviceInput{
+		Name:       "DVR",
+		Host:       "192.168.1.64",
+		HTTPPort:   80,
+		RTSPPort:   554,
+		Username:   "admin",
+		Password:   "pass",
+		DeviceType: "dvr",
+	})
+	if err != nil {
+		t.Fatalf("CreateDevice() error = %v", err)
+	}
+
+	// Live WebRTC JSON SDP exchange
+	req := httptest.NewRequest(http.MethodPost, "/api/streams/webrtc?device_id=1&channel=2&stream=sub", strings.NewReader(`{"type":"offer","sdp":"v=0"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "answer") {
+		t.Fatalf("webrtc failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if mediaStub.lastKey != "live:1:2:sub" || !strings.Contains(mediaStub.lastRTSPURL, "/Streaming/Channels/202") {
+		t.Fatalf("unexpected resolved live stream: key=%q url=%q", mediaStub.lastKey, mediaStub.lastRTSPURL)
+	}
+
+	// Playback MP4 export with automatic duration from start/end
+	req = httptest.NewRequest(http.MethodGet, "/api/streams/mp4?device_id=1&channel=1&mode=playback&start=2026-12-14T08:00:00Z&end=2026-12-14T08:05:00Z&filename=archive.mp4", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "ftypmp42" {
+		t.Fatalf("mp4 playback export failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if mediaStub.lastMaxDur != 5*time.Minute {
+		t.Fatalf("expected 5m playback duration, got %v", mediaStub.lastMaxDur)
+	}
+	if !strings.Contains(mediaStub.lastRTSPURL, "/Streaming/tracks/101") {
+		t.Fatalf("unexpected playback rtsp url: %q", mediaStub.lastRTSPURL)
 	}
 }

@@ -4,13 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/andysu/hik-client/internal/isapi"
+	"github.com/andysu/hik-client/internal/media"
 	"github.com/andysu/hik-client/internal/model"
 	"github.com/andysu/hik-client/internal/store"
+	"github.com/gorilla/websocket"
 )
 
 // ISAPIClient defines device operations needed by the HTTP API.
@@ -18,23 +23,41 @@ type ISAPIClient interface {
 	GetDeviceInfo(ctx context.Context) (isapi.DeviceInfo, error)
 	ListChannels(ctx context.Context) ([]model.Channel, error)
 	SearchRecordings(ctx context.Context, channelNo int, start, end time.Time) ([]isapi.RecordingSegment, error)
+	DownloadRecording(ctx context.Context, playbackURI string) (io.ReadCloser, string, error)
 	ControlPTZ(ctx context.Context, channelNo int, pan, tilt, zoom int) error
+}
+
+// MediaStreamer abstracts WebRTC/MSE/MP4 streaming over RTSP.
+type MediaStreamer interface {
+	ExchangeWebRTC(ctx context.Context, streamKey, rtspURL, offerSDP string) (string, error)
+	StreamMSE(ctx context.Context, streamKey, rtspURL, codecs string, wsConn *websocket.Conn) error
+	StreamMP4(ctx context.Context, w http.ResponseWriter, streamKey, rtspURL, filename string, maxDuration time.Duration) error
 }
 
 // Server exposes REST API endpoints backed by Store.
 type Server struct {
 	store          *store.Store
+	media          MediaStreamer
 	mux            *http.ServeMux
 	newISAPIClient func(model.Device) ISAPIClient
+	wsUpgrader     websocket.Upgrader
 }
 
 // NewServer creates a configured HTTP handler for the backend API.
-func NewServer(s *store.Store) *Server {
+func NewServer(s *store.Store, m MediaStreamer) *Server {
 	srv := &Server{
 		store: s,
+		media: m,
 		mux:   http.NewServeMux(),
 		newISAPIClient: func(d model.Device) ISAPIClient {
 			return isapi.NewClient(d)
+		},
+		wsUpgrader: websocket.Upgrader{
+			ReadBufferSize:  4096,
+			WriteBufferSize: 512 * 1024,
+			CheckOrigin: func(_ *http.Request) bool {
+				return true
+			},
 		},
 	}
 	srv.routes()
@@ -57,7 +80,11 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/devices/{id}/info", s.handleDeviceInfo)
 	s.mux.HandleFunc("POST /api/devices/{id}/sync", s.handleSyncChannels)
 	s.mux.HandleFunc("POST /api/devices/{id}/search", s.handleSearchRecordings)
+	s.mux.HandleFunc("GET /api/devices/{id}/download", s.handleDownloadRecording)
 	s.mux.HandleFunc("POST /api/devices/{id}/ptz", s.handlePTZ)
+	s.mux.HandleFunc("POST /api/streams/webrtc", s.handleStreamWebRTC)
+	s.mux.HandleFunc("GET /api/streams/mse", s.handleStreamMSE)
+	s.mux.HandleFunc("GET /api/streams/mp4", s.handleStreamMP4)
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
@@ -326,6 +353,226 @@ func (s *Server) handlePTZ(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleDownloadRecording(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	playbackURI := strings.TrimSpace(r.URL.Query().Get("playback_uri"))
+	if playbackURI == "" {
+		writeError(w, http.StatusBadRequest, "playback_uri query parameter is required")
+		return
+	}
+
+	device, err := s.store.GetDevice(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to get device")
+		return
+	}
+
+	body, contentType, err := s.newISAPIClient(device).DownloadRecording(r.Context(), playbackURI)
+	if errors.Is(err, isapi.ErrUnauthorized) {
+		writeError(w, http.StatusUnauthorized, "device rejected credentials")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer body.Close()
+
+	if contentType == "" {
+		contentType = "application/octet-stream"
+	}
+	filename := strings.TrimSpace(r.URL.Query().Get("filename"))
+	if filename == "" {
+		filename = fmt.Sprintf("device_%d_recording.mp4", id)
+	}
+	filename = strings.NewReplacer(`"`, "", "\r", "", "\n", "").Replace(filename)
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s"`, filename))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, body)
+}
+
+func (s *Server) resolveStreamTarget(r *http.Request) (streamKey, rtspURL string, maxDur time.Duration, err error) {
+	q := r.URL.Query()
+	deviceID, err := strconv.ParseInt(q.Get("device_id"), 10, 64)
+	if err != nil || deviceID <= 0 {
+		return "", "", 0, errors.New("invalid device_id")
+	}
+	channelNo, err := strconv.Atoi(q.Get("channel"))
+	if err != nil || channelNo <= 0 {
+		return "", "", 0, errors.New("invalid channel")
+	}
+
+	device, err := s.store.GetDevice(r.Context(), deviceID)
+	if err != nil {
+		return "", "", 0, err
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
+	if mode == "playback" {
+		if rawURI := strings.TrimSpace(q.Get("playback_uri")); rawURI != "" {
+			rtspURL, err = media.InjectCredentials(rawURI, device)
+			if err != nil {
+				return "", "", 0, err
+			}
+			streamKey = fmt.Sprintf("playback:%d:%d:%s", deviceID, channelNo, rawURI)
+			return streamKey, rtspURL, 0, nil
+		}
+		start, err := time.Parse(time.RFC3339, q.Get("start"))
+		if err != nil {
+			return "", "", 0, errors.New("start must be RFC3339 timestamp")
+		}
+		end, err := time.Parse(time.RFC3339, q.Get("end"))
+		if err != nil {
+			return "", "", 0, errors.New("end must be RFC3339 timestamp")
+		}
+		rtspURL, err = media.BuildPlaybackRTSPURL(device, channelNo, start, end)
+		if err != nil {
+			return "", "", 0, err
+		}
+		streamKey = fmt.Sprintf("playback:%d:%d:%s:%s", deviceID, channelNo, start.UTC().Format(time.RFC3339), end.UTC().Format(time.RFC3339))
+		return streamKey, rtspURL, end.Sub(start), nil
+	}
+
+	streamKind := strings.ToLower(strings.TrimSpace(q.Get("stream")))
+	if streamKind != "sub" {
+		streamKind = "main"
+	}
+	rtspURL, err = media.BuildLiveRTSPURL(device, channelNo, streamKind)
+	if err != nil {
+		return "", "", 0, err
+	}
+	streamKey = fmt.Sprintf("live:%d:%d:%s", deviceID, channelNo, streamKind)
+	return streamKey, rtspURL, 0, nil
+}
+
+func (s *Server) handleStreamWebRTC(w http.ResponseWriter, r *http.Request) {
+	if s.media == nil {
+		writeError(w, http.StatusServiceUnavailable, "media gateway is not configured")
+		return
+	}
+
+	streamKey, rtspURL, _, err := s.resolveStreamTarget(r)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	contentType := strings.ToLower(strings.TrimSpace(r.Header.Get("Content-Type")))
+	var offerSDP string
+	isJSON := strings.HasPrefix(contentType, "application/json")
+	if isJSON {
+		var payload struct {
+			Type string `json:"type"`
+			SDP  string `json:"sdp"`
+		}
+		if err := decodeJSON(r, &payload); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		offerSDP = payload.SDP
+	} else {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "failed to read SDP offer")
+			return
+		}
+		offerSDP = string(raw)
+	}
+
+	answerSDP, err := s.media.ExchangeWebRTC(r.Context(), streamKey, rtspURL, offerSDP)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	if isJSON {
+		writeJSON(w, http.StatusOK, map[string]string{
+			"type": "answer",
+			"sdp":  answerSDP,
+		})
+		return
+	}
+	w.Header().Set("Content-Type", "application/sdp")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, answerSDP)
+}
+
+func (s *Server) handleStreamMSE(w http.ResponseWriter, r *http.Request) {
+	if s.media == nil {
+		writeError(w, http.StatusServiceUnavailable, "media gateway is not configured")
+		return
+	}
+
+	streamKey, rtspURL, _, err := s.resolveStreamTarget(r)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	wsConn, err := s.wsUpgrader.Upgrade(w, r, nil)
+	if err != nil {
+		return
+	}
+	defer wsConn.Close()
+
+	codecs := r.URL.Query().Get("codecs")
+	if err := s.media.StreamMSE(r.Context(), streamKey, rtspURL, codecs, wsConn); err != nil {
+		_ = wsConn.WriteJSON(map[string]string{"type": "error", "value": err.Error()})
+	}
+}
+
+func (s *Server) handleStreamMP4(w http.ResponseWriter, r *http.Request) {
+	if s.media == nil {
+		writeError(w, http.StatusServiceUnavailable, "media gateway is not configured")
+		return
+	}
+
+	streamKey, rtspURL, playbackDur, err := s.resolveStreamTarget(r)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "device not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	filename := strings.TrimSpace(r.URL.Query().Get("filename"))
+	var maxDur time.Duration
+	if rawDur := strings.TrimSpace(r.URL.Query().Get("duration")); rawDur != "" {
+		d, err := time.ParseDuration(rawDur)
+		if err != nil || d <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid duration")
+			return
+		}
+		maxDur = d
+	} else if filename != "" && playbackDur > 0 {
+		maxDur = playbackDur
+	}
+
+	if err := s.media.StreamMP4(r.Context(), w, streamKey, rtspURL, filename, maxDur); err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
 }
 
 func parseID(w http.ResponseWriter, r *http.Request) (int64, bool) {
