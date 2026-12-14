@@ -237,3 +237,28 @@ func TestSearchRecordingsPartialOnPageError(t *testing.T) {
 		t.Fatalf("unexpected segments: %+v", segs)
 	}
 }
+
+func TestSearchRecordingsDeviceErrorReturnsEmpty(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `<ResponseStatus><statusCode>3</statusCode><subStatusCode>deviceError</subStatusCode></ResponseStatus>`)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	client := NewClient(model.Device{
+		Host: u.Hostname(), HTTPPort: port, Username: "admin", Password: "pw",
+	})
+
+	start := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 14, 23, 59, 59, 0, time.UTC)
+	segs, err := client.SearchRecordings(context.Background(), 5, start, end)
+	if err != nil {
+		t.Fatalf("expected empty slice on deviceError, got err=%v", err)
+	}
+	if len(segs) != 0 {
+		t.Fatalf("expected 0 segments, got %d", len(segs))
+	}
+}

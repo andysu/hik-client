@@ -380,6 +380,10 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
 			if len(all) > 0 {
 				return all, nil
 			}
+			if status == http.StatusInternalServerError && strings.Contains(err.Error(), "deviceError") {
+				log.Printf("[isapi] search treating deviceError as empty archive for device=%s track=%d", c.device.Host, trackID)
+				return all, nil
+			}
 			return nil, err
 		}
 		log.Printf("[isapi] search ok device=%s track=%d page=%d statusStr=%s matches=%d items=%d",
