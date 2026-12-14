@@ -86,6 +86,17 @@ cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER@IP:5
 unset HIK_PASS
 ```
 
+### Утиліта замірів `hikview-probe` (Фаза 1)
+
+Пароль — так само через `HIK_PASS` (див. вище). Субпотік і основний потік каналу 1, по 30 с:
+```bash
+cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stream sub --seconds 30
+```
+```bash
+cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stream main --seconds 30
+```
+Кожну секунду утиліта друкує проміжну статистику, наприкінці — підсумок: час підключення і до першого кадру, к/с, GOP, бітрейт, помилки, час декодування.
+
 ## 4. Що надіслати у звіті
 
 - Вивід команди з розділу 2.

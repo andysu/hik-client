@@ -654,6 +654,10 @@ version = "0.1.0"
 [[package]]
 name = "hikview-probe"
 version = "0.1.0"
+dependencies = [
+ "ffmpeg-next",
+ "hikview-core",
+]
 
 [[package]]
 name = "hikview-render"

@@ -288,6 +288,15 @@ cargo run -p hikview-render --example window -- --seconds 5
 ```
 Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md).
 
+Утиліта замірів `hikview-probe` (Фаза 1): підключення, декодування, лічильники кадрів, бітрейт, GOP, час декодування.
+```bash
+read -rs HIK_PASS && export HIK_PASS
+```
+```bash
+cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stream sub --seconds 30
+```
+Повний перелік опцій: `cargo run -p hikview-probe -- --help`. Коди завершення: 0 — успіх, 1 — аргументи, 2 — підключення, 3 — помилка під час читання.
+
 Перевірки перед комітом (форматування, clippy, тести):
 ```bash
 ./scripts/check.sh
