@@ -17,7 +17,7 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 
 Репозиторій:
 ```bash
-git clone git@github.com:andysu/hik-client.git
+git clone https://github.com/andysu/hik-client.git
 ```
 ```bash
 cd hik-client && git switch rust && git config core.hooksPath .githooks
@@ -62,22 +62,29 @@ cargo run -p hikview-render --example window -- --seconds 5
 cargo run --release -p hikview-stream --example ffmpeg_info -- /шлях/до/файлу.mp4 --frames 300
 ```
 
-Те саме з реєстратора по RTSP. Щоб пароль не потрапив в історію shell, введіть його окремо:
+Те саме з реєстратора по RTSP.
+
+> **Не пишіть пароль в URL чи інші аргументи `cargo run`:** cargo друкує рядок `Running ...` з усіма аргументами, і пароль опиниться у виводі. У URL вказуйте лише користувача, а пароль передавайте змінною `HIK_PASS`. Приклад сам підставить його і закодує символи `@`, `:`, `/` тощо.
+
+Введіть пароль (на екрані не відображається, в історію shell не потрапляє) і передайте його програмам цього терміналу:
 ```bash
-read -rs HIK_PASS
+read -rs HIK_PASS && export HIK_PASS
 ```
 Субпотік каналу 1:
 ```bash
-cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK_PASS@IP:554/Streaming/Channels/102" --frames 300
+cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER@IP:554/Streaming/Channels/102" --frames 300
 ```
 Основний потік каналу 1 (програмне декодування, 1 і 4 потоки декодера):
 ```bash
-cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK_PASS@IP:554/Streaming/Channels/101" --frames 300
+cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER@IP:554/Streaming/Channels/101" --frames 300
 ```
 ```bash
-cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK_PASS@IP:554/Streaming/Channels/101" --frames 300 --threads 4
+cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER@IP:554/Streaming/Channels/101" --frames 300 --threads 4
 ```
-`USER` і `IP` замініть на свої. Пароль у виводі прикладу маскується (`***`).
+`USER` і `IP` замініть на свої. Пароль у виводі прикладу маскується (`***`). Після перевірок приберіть його з терміналу:
+```bash
+unset HIK_PASS
+```
 
 ## 4. Що надіслати у звіті
 
@@ -86,7 +93,7 @@ cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK
 - Результат `./scripts/check.sh` (пройшов чи текст помилки).
 - Повний вивід обох прикладів.
 
-Перед надсиланням переконайтеся, що у виводі немає пароля, а IP-адреси, якщо потрібно, замініть.
+Перед надсиланням переконайтеся, що у виводі немає пароля (зокрема в рядках `Running ...` від cargo), а IP-адреси, якщо потрібно, замініть.
 
 ## 5. Можливі проблеми
 
@@ -97,4 +104,4 @@ cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK
 | `Library not loaded: .../libavcodec...dylib` під час запуску | Теку `third_party/ffmpeg` переміщено або перезібрано в інше місце: перезапустіть `./scripts/build-ffmpeg.sh` |
 | `Контрольна сума ... не збігається` | Архів завантажився пошкодженим: скрипт його видалив, запустіть ще раз |
 | `Connection refused` / `timed out` для RTSP | Перевірте IP, порт 554 і доступ з Mac до реєстратора |
-| `401 Unauthorized` для RTSP | Логін або пароль; користувачу реєстратора потрібен дозвіл на live-перегляд |
+| `401 Unauthorized` для RTSP | Логін або пароль; користувачу реєстратора потрібен дозвіл на live-перегляд. Перевірте, що виконано `export HIK_PASS` у цьому терміналі |

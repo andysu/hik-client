@@ -282,6 +282,7 @@ hikview/
 ```bash
 cargo run --release -p hikview-stream --example ffmpeg_info -- <файл або rtsp://...> [--frames N] [--threads N]
 ```
+Для RTSP вказуйте в URL лише користувача (`rtsp://USER@IP:554/...`), а пароль передавайте змінною `HIK_PASS`: cargo друкує аргументи запуску.
 ```bash
 cargo run -p hikview-render --example window -- --seconds 5
 ```

@@ -4,7 +4,9 @@
 //! Запуск:
 //!   cargo run -p hikview-stream --example ffmpeg_info -- <файл або rtsp://...> [--frames N] [--threads N]
 //!
-//! Пароль у RTSP URL у виводі маскується.
+//! Пароль не пишіть в аргументи: cargo друкує команду запуску разом з ними.
+//! Вкажіть у URL лише користувача (`rtsp://admin@IP/...`), а пароль передайте
+//! змінною середовища `HIK_PASS`. Пароль у виводі прикладу маскується.
 
 use std::time::{Duration, Instant};
 
@@ -42,6 +44,32 @@ fn number(value: Option<String>, name: &str) -> Result<usize, String> {
     value
         .and_then(|v| v.parse().ok())
         .ok_or_else(|| format!("{name} потребує числа"))
+}
+
+/// Підставляє пароль у `scheme://user@host`, якщо в URL його немає.
+/// Символи пароля поза безпечним набором кодуються як `%XX`.
+fn with_password(url: &str, password: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_string();
+    };
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let Some(at) = rest[..authority_end].find('@') else {
+        return url.to_string();
+    };
+    let user = &rest[..at];
+    if user.is_empty() || user.contains(':') {
+        return url.to_string();
+    }
+    let mut encoded = String::new();
+    for b in password.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            encoded.push(b as char);
+        } else {
+            encoded.push_str(&format!("%{b:02X}"));
+        }
+    }
+    format!("{}{user}:{encoded}{}", &url[..scheme_end + 3], &rest[at..])
 }
 
 /// Замінює пароль у `scheme://user:pass@host` на `***`.
@@ -89,7 +117,12 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    let args = parse_args()?;
+    let mut args = parse_args()?;
+    if let Ok(password) = std::env::var("HIK_PASS")
+        && !password.is_empty()
+    {
+        args.source = with_password(&args.source, &password);
+    }
     ffmpeg::init()?;
 
     let v = ffmpeg::codec::version();
@@ -218,7 +251,35 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::mask_url;
+    use super::{mask_url, with_password};
+
+    #[test]
+    fn inserts_password_from_env_value() {
+        assert_eq!(
+            with_password(
+                "rtsp://admin@10.0.0.1:554/Streaming/Channels/102",
+                "p@ss:w/d"
+            ),
+            "rtsp://admin:p%40ss%3Aw%2Fd@10.0.0.1:554/Streaming/Channels/102"
+        );
+        assert_eq!(
+            mask_url(&with_password("rtsp://admin@10.0.0.1/x", "secret")),
+            "rtsp://admin:***@10.0.0.1/x"
+        );
+    }
+
+    #[test]
+    fn keeps_explicit_password_and_urls_without_user() {
+        assert_eq!(
+            with_password("rtsp://admin:old@10.0.0.1/x", "new"),
+            "rtsp://admin:old@10.0.0.1/x"
+        );
+        assert_eq!(
+            with_password("rtsp://10.0.0.1/x", "new"),
+            "rtsp://10.0.0.1/x"
+        );
+        assert_eq!(with_password("/tmp/a@b.mp4", "new"), "/tmp/a@b.mp4");
+    }
 
     #[test]
     fn masks_password() {
