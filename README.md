@@ -37,7 +37,8 @@
   - `frontend/src/lib/components/DevicesView.svelte` — керування пристроями, ISAPI-перевірка та таблиця каналів.
   - `frontend/src/lib/components/VideoTile.svelte` — WebRTC / MSE відеоплеєр із перемиканням Main/Sub, звуком і fullscreen.
   - `frontend/src/lib/components/LiveView.svelte` — мультиекранна сітка (1 / 4 / 9 / 16) та панель каналів.
-  - `frontend/src/App.svelte` — головна навігація між Live View та Пристроями.
+  - `frontend/src/lib/components/PlaybackView.svelte` — пошук архіву, 24-годинний таймлайн, відтворення (MSE / WebRTC) та експорт MP4/ISAPI.
+  - `frontend/src/App.svelte` — головна навігація між Live View, Архівом та Пристроями.
 - `go.mod` / `go.sum` — залежності Go-модуля.
 - `README.md` — документація проекту, опис стеку, структури та інструкцій.
 - `TODO.md` — єдиний план розробки та статус виконання фаз.

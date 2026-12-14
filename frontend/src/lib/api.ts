@@ -1,4 +1,4 @@
-import type { Channel, Device, DeviceInfo, DeviceInput } from './types';
+import type { Channel, Device, DeviceInfo, DeviceInput, RecordingSegment } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -47,6 +47,11 @@ export const api = {
     request<Channel[]>(`/api/devices/${deviceId}/sync`, {
       method: 'POST',
     }),
+  searchRecordings: (deviceId: number, channelNo: number, start: string, end: string) =>
+    request<RecordingSegment[]>(`/api/devices/${deviceId}/search`, {
+      method: 'POST',
+      body: JSON.stringify({ channel_no: channelNo, start, end }),
+    }),
 };
 
 export function buildWebRTCURL(deviceId: number, channelNo: number, stream: 'main' | 'sub'): string {
@@ -74,4 +79,71 @@ export function buildMSEWebSocketURL(
     params.set('codecs', codecs);
   }
   return `${proto}//${window.location.host}/api/streams/mse?${params.toString()}`;
+}
+
+export function buildPlaybackWebRTCURL(
+  deviceId: number,
+  channelNo: number,
+  start: string,
+  end: string,
+): string {
+  const params = new URLSearchParams({
+    device_id: String(deviceId),
+    channel: String(channelNo),
+    mode: 'playback',
+    start,
+    end,
+  });
+  return `/api/streams/webrtc?${params.toString()}`;
+}
+
+export function buildPlaybackMSEURL(
+  deviceId: number,
+  channelNo: number,
+  start: string,
+  end: string,
+  codecs: string,
+): string {
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const params = new URLSearchParams({
+    device_id: String(deviceId),
+    channel: String(channelNo),
+    mode: 'playback',
+    start,
+    end,
+  });
+  if (codecs) {
+    params.set('codecs', codecs);
+  }
+  return `${proto}//${window.location.host}/api/streams/mse?${params.toString()}`;
+}
+
+export function buildPlaybackMP4ExportURL(
+  deviceId: number,
+  channelNo: number,
+  start: string,
+  end: string,
+  filename: string,
+): string {
+  const params = new URLSearchParams({
+    device_id: String(deviceId),
+    channel: String(channelNo),
+    mode: 'playback',
+    start,
+    end,
+    filename,
+  });
+  return `/api/streams/mp4?${params.toString()}`;
+}
+
+export function buildISAPIDownloadURL(
+  deviceId: number,
+  playbackURI: string,
+  filename: string,
+): string {
+  const params = new URLSearchParams({
+    playback_uri: playbackURI,
+    filename,
+  });
+  return `/api/devices/${deviceId}/download?${params.toString()}`;
 }

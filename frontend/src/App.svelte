@@ -3,9 +3,10 @@
   import { api } from './lib/api';
   import DevicesView from './lib/components/DevicesView.svelte';
   import LiveView from './lib/components/LiveView.svelte';
+  import PlaybackView from './lib/components/PlaybackView.svelte';
   import type { Channel, Device } from './lib/types';
 
-  type Tab = 'live' | 'devices';
+  type Tab = 'live' | 'playback' | 'devices';
 
   let activeTab = $state<Tab>('live');
   let devices = $state<Device[]>([]);
@@ -57,6 +58,14 @@
     <button
       type="button"
       class="nav-tab"
+      class:active={activeTab === 'playback'}
+      onclick={() => (activeTab = 'playback')}
+    >
+      Архів
+    </button>
+    <button
+      type="button"
+      class="nav-tab"
       class:active={activeTab === 'devices'}
       onclick={() => (activeTab = 'devices')}
     >
@@ -75,6 +84,12 @@
 <main class="main-container">
   {#if activeTab === 'live'}
     <LiveView
+      {devices}
+      {channelsByDevice}
+      onGoDevices={() => (activeTab = 'devices')}
+    />
+  {:else if activeTab === 'playback'}
+    <PlaybackView
       {devices}
       {channelsByDevice}
       onGoDevices={() => (activeTab = 'devices')}

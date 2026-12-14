@@ -53,3 +53,11 @@ export interface LiveSlot {
   stream: StreamKind;
   transport: TransportMode;
 }
+
+export interface RecordingSegment {
+  track_id: number;
+  start_time: string;
+  end_time: string;
+  playback_uri: string;
+  content_type?: string;
+}
