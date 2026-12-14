@@ -295,6 +295,7 @@ read -rs HIK_PASS && export HIK_PASS
 ```bash
 cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stream sub --seconds 30
 ```
+Апаратне декодування: `--hwaccel auto` (або назва пристрою FFmpeg, наприклад `videotoolbox`); якщо воно недоступне, probe повідомляє причину і декодує програмно. Перелік пристроїв: `--list-hwaccels`.
 Повний перелік опцій: `cargo run -p hikview-probe -- --help`. Коди завершення: 0 — успіх, 1 — аргументи, 2 — підключення, 3 — помилка під час читання.
 
 Перевірки перед комітом (форматування, clippy, тести):

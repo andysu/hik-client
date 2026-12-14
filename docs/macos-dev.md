@@ -95,6 +95,10 @@ cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stre
 ```bash
 cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stream main --seconds 30
 ```
+Те саме з апаратним декодуванням VideoToolbox (у підсумку — кількість апаратних кадрів і час копіювання кадру в пам'ять):
+```bash
+cargo run --release -p hikview-probe -- --host IP --user USER --channel 1 --stream main --seconds 30 --hwaccel videotoolbox
+```
 Кожну секунду утиліта друкує проміжну статистику, наприкінці — підсумок: час підключення і до першого кадру, к/с, GOP, бітрейт, помилки, час декодування.
 
 ## 4. Що надіслати у звіті

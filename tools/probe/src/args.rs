@@ -17,6 +17,9 @@ hikview-probe: RTSP → декодування → метрики
   --seconds N         тривалість заміру, с (за замовчуванням 10; 0 — без обмеження)
   --frames N          зупинитися після N декодованих кадрів (0 — без обмеження)
   --threads N         потоків декодера (за замовчуванням 1)
+  --hwaccel NAME      апаратне декодування: auto або пристрій FFmpeg (videotoolbox,
+                      vaapi, d3d11va, cuda...); за помилки — відкат на програмне
+  --list-hwaccels     показати апаратні пристрої, з якими зібрано FFmpeg
   --transport T       транспорт RTSP: tcp або udp (за замовчуванням tcp)
   --timeout-ms N      таймаут підключення і читання, мс (за замовчуванням 5000)
   --probesize N       байтів для аналізу потоку (за замовчуванням 65536)
@@ -42,6 +45,8 @@ pub struct Args {
     pub duration: Option<Duration>,
     pub max_frames: Option<u64>,
     pub threads: usize,
+    /// Апаратний пристрій FFmpeg або `auto`; `None` — програмне декодування.
+    pub hwaccel: Option<String>,
     /// Транспорт RTSP: `tcp` або `udp`.
     pub transport: &'static str,
     pub timeout: Duration,
@@ -57,6 +62,7 @@ pub struct Args {
 pub enum Parsed {
     Run(Args),
     Help,
+    ListHwaccels,
 }
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
@@ -69,6 +75,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     let mut seconds: u64 = 10;
     let mut frames: u64 = 0;
     let mut threads: usize = 1;
+    let mut hwaccel = None;
     let mut transport = "tcp";
     let mut timeout_ms: u64 = 5000;
     let mut probesize: u64 = 65_536;
@@ -82,6 +89,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} потребує значення"));
         match arg.as_str() {
             "-h" | "--help" => return Ok(Parsed::Help),
+            "--list-hwaccels" => return Ok(Parsed::ListHwaccels),
+            "--hwaccel" => hwaccel = Some(value("--hwaccel")?),
             "--host" => host = Some(value("--host")?),
             "--port" => port = number(&value("--port")?, "--port")?,
             "--user" => user = Some(value("--user")?),
@@ -153,6 +162,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         duration: (seconds > 0).then(|| Duration::from_secs(seconds)),
         max_frames: (frames > 0).then_some(frames),
         threads,
+        hwaccel,
         transport,
         timeout: Duration::from_millis(timeout_ms),
         probesize,
@@ -176,7 +186,7 @@ mod tests {
     fn run(args: &[&str]) -> Result<Args, String> {
         match parse(args.iter().map(|s| s.to_string()))? {
             Parsed::Run(a) => Ok(a),
-            Parsed::Help => Err("help".into()),
+            Parsed::Help | Parsed::ListHwaccels => Err("help".into()),
         }
     }
 
@@ -200,6 +210,7 @@ mod tests {
         assert_eq!(a.duration, Some(Duration::from_secs(10)));
         assert_eq!(a.threads, 1);
         assert_eq!(a.transport, "tcp");
+        assert_eq!(a.hwaccel, None);
     }
 
     #[test]
@@ -218,6 +229,8 @@ mod tests {
         assert_eq!(a.duration, None);
         assert_eq!(a.max_frames, Some(50));
         assert_eq!(a.threads, 4);
+        let a = run(&["rtsp://u@h/x", "--hwaccel", "auto"]).unwrap();
+        assert_eq!(a.hwaccel.as_deref(), Some("auto"));
     }
 
     #[test]

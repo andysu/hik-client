@@ -6,6 +6,7 @@
 //!   hikview-probe /шлях/до/запису.mp4 --seconds 0
 
 mod args;
+mod hw;
 mod stats;
 
 use std::process::ExitCode;
@@ -30,6 +31,14 @@ fn main() -> ExitCode {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {
             println!("{}", args::USAGE);
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::ListHwaccels) => {
+            if let Err(e) = ffmpeg::init() {
+                eprintln!("помилка: ініціалізація FFmpeg: {e}");
+                return ExitCode::from(EXIT_CONNECT);
+            }
+            println!("апаратні пристрої FFmpeg: {:?}", hw::available());
             return ExitCode::SUCCESS;
         }
         Err(e) => {
@@ -189,18 +198,32 @@ fn run(args: &Args) -> Result<(), Failure> {
             count: args.threads,
         });
     }
+    let hw = match args.hwaccel.as_deref() {
+        Some(wanted) => match hw::attach(&mut ctx, wanted) {
+            Ok(hw) => Some(hw),
+            Err(e) => {
+                eprintln!("увага: апаратне декодування недоступне ({e}); програмне декодування");
+                None
+            }
+        },
+        None => None,
+    };
     let mut decoder = ctx
         .decoder()
         .video()
         .map_err(|e| Failure::new(EXIT_STREAM, format!("декодер: {e}")))?;
     let mut frame = ffmpeg::frame::Video::empty();
+    let mut sw_frame = ffmpeg::frame::Video::empty();
     println!(
-        "декодер: {}, потоків: {}",
+        "декодер: {}, потоків: {}, декодування: {}",
         decoder
             .codec()
             .map(|c| c.name().to_string())
             .unwrap_or_else(|| "?".into()),
-        args.threads
+        args.threads,
+        hw.as_ref()
+            .map(|h| format!("апаратне ({}, {})", h.device, h.pix_fmt_name()))
+            .unwrap_or_else(|| "програмне".into())
     );
 
     let mut total = Counters::default();
@@ -209,6 +232,11 @@ fn run(args: &Args) -> Result<(), Failure> {
     // Час від старту до першого кадру і момент його появи (для к/с без очікування ключового кадру).
     let mut first_frame: Option<(Duration, Instant)> = None;
     let mut decode_times = Durations::default();
+    // Апаратне декодування: копіювання кадрів у пам'ять і кадри, що прийшли програмними.
+    let mut transfer_times = Durations::default();
+    let mut hw_frames = 0u64;
+    let mut sw_fallback_frames = 0u64;
+    let mut transfer_errors = 0u64;
     let mut gop = Gop::default();
     let mut last_size = None;
     let measure_started = Instant::now();
@@ -285,6 +313,7 @@ fn run(args: &Args) -> Result<(), Failure> {
         }
 
         let t = Instant::now();
+        let mut transfer_in_packet = Duration::ZERO;
         if decoder.send_packet(&packet).is_err() {
             total.decode_errors += 1;
             continue;
@@ -307,13 +336,32 @@ fn run(args: &Args) -> Result<(), Failure> {
                 total.keyframes += 1;
             }
             gop.frame(key);
-            last_size = Some((frame.width(), frame.height(), frame.format()));
+            let mut out = &frame;
+            if let Some(hw) = &hw {
+                if hw.is_hw_frame(&frame) {
+                    hw_frames += 1;
+                    let tt = Instant::now();
+                    match hw.transfer(&frame, &mut sw_frame) {
+                        Ok(()) => {
+                            let d = tt.elapsed();
+                            transfer_times.push(d);
+                            transfer_in_packet += d;
+                            out = &sw_frame;
+                        }
+                        Err(_) => transfer_errors += 1,
+                    }
+                } else {
+                    sw_fallback_frames += 1;
+                }
+            }
+            last_size = Some((out.width(), out.height(), out.format()));
             first_frame.get_or_insert_with(|| (started.elapsed(), Instant::now()));
         }
         // Пакети без кадру на виході (затримка декодера) у вибірку не потрапляють;
         // для потоків Hikvision без B-кадрів при 1 потоці декодера кадр виходить з кожного пакета.
+        // Копіювання апаратного кадру в пам'ять міряється окремо.
         if produced {
-            decode_times.push(t.elapsed());
+            decode_times.push(t.elapsed().saturating_sub(transfer_in_packet));
         }
     }
 
@@ -368,6 +416,21 @@ fn run(args: &Args) -> Result<(), Failure> {
             println!(
                 "  увага: при --threads > 1 декодер працює в окремих потоках, цей час не є вартістю декодування"
             );
+        }
+    }
+    if let Some(hw) = &hw {
+        println!(
+            "  апаратне декодування ({}): апаратних кадрів {hw_frames}, програмних (відкат декодера) {sw_fallback_frames}, помилок копіювання {transfer_errors}",
+            hw.device
+        );
+        if let Some(s) = transfer_times.summary() {
+            println!(
+                "  копіювання кадру в пам'ять: середнє {:?}, p95 {:?}, макс {:?}",
+                s.avg, s.p95, s.max
+            );
+        }
+        if hw_frames == 0 && total.frames > 0 {
+            println!("  увага: декодер не видав жодного апаратного кадру");
         }
     }
 
