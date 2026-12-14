@@ -6,10 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
-	"path/filepath"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -79,19 +80,36 @@ func (s *Server) MountStatic(dir string) {
 	if dir == "" {
 		return
 	}
-	fs := http.FileServer(http.Dir(dir))
+	s.MountFS(os.DirFS(dir))
+}
+
+// MountFS serves the built Web UI from an fs.FS with index.html fallback for non-API routes.
+func (s *Server) MountFS(fsys fs.FS) {
+	if fsys == nil {
+		return
+	}
+	fileServer := http.FileServer(http.FS(fsys))
 	s.mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			writeError(w, http.StatusNotFound, "endpoint not found")
 			return
 		}
-		clean := filepath.Clean(strings.TrimPrefix(r.URL.Path, "/"))
-		target := filepath.Join(dir, clean)
-		if info, err := os.Stat(target); err == nil && !info.IsDir() {
-			fs.ServeHTTP(w, r)
+		clean := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+		if clean == "" {
+			clean = "index.html"
+		}
+		if info, err := fs.Stat(fsys, clean); err == nil && !info.IsDir() {
+			fileServer.ServeHTTP(w, r)
 			return
 		}
-		http.ServeFile(w, r, filepath.Join(dir, "index.html"))
+		data, err := fs.ReadFile(fsys, "index.html")
+		if err != nil {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
 	})
 }
 

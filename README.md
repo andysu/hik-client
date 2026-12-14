@@ -31,7 +31,9 @@
 - `internal/isapi/events.go` — потоковий клієнт `/ISAPI/Event/notification/alertStream` для подій руху та тривог.
 - `internal/media/rtsp_url.go` — формування Hikvision RTSP URL для Live (`main`/`sub`) і Playback та підстановка облікових даних.
 - `internal/media/manager.go` — медіа-менеджер на базі пакетів `go2rtc` (`pkg/rtsp`, `pkg/webrtc`, `pkg/mp4`): спільні RTSP-сесії, WebRTC SDP exchange, WebSocket MSE/fMP4 та HTTP MP4 експорт.
-- `internal/api/server.go` — REST/WebSocket/SSE API (`/api/health`, `/api/devices/*`, `/api/alerts/stream`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`).
+- `internal/api/server.go` — REST/WebSocket/SSE API (`/api/health`, `/api/devices/*`, `/api/alerts/stream`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`, `MountFS`).
+- `internal/webui/` — опціональне вбудовування `frontend/dist` (`//go:build embed_ui`) через `frontend/embed.go`.
+- `scripts/build-desktop.sh` — крос-компіляція автономних бінарників із вбудованим Web UI для Linux, macOS (Intel / Apple Silicon) та Windows.
 - `frontend/` — Web UI на базі Svelte 5 + TypeScript + Vite:
   - `frontend/vite.config.ts` — налаштування Vite та проксі `/api` (включно з WebSocket) на Go-бекенд.
   - `frontend/src/lib/types.ts`, `frontend/src/lib/api.ts` — типізовані моделі та HTTP/WebSocket API-клієнт.
@@ -65,6 +67,16 @@ go run ./cmd/server
 ```bash
 go run ./cmd/server
 cd frontend && npm run dev
+```
+
+Збірка автономних бінарників (Linux, macOS Intel/ARM64, Windows) із вбудованим Web UI у `dist/`:
+```bash
+./scripts/build-desktop.sh
+```
+
+Запуск зібраного бінарника з автоматичним відкриттям браузера:
+```bash
+./dist/hik-client-linux-amd64 -open
 ```
 
 ## Тестування та верифікація
