@@ -11,6 +11,9 @@ export interface Device {
   username: string;
   use_https: boolean;
   device_type: DeviceType;
+  source?: string;
+  serial_no?: string;
+  cloud_account_id?: number;
   created_at: string;
   updated_at: string;
 }
@@ -71,4 +74,13 @@ export interface AlertEvent {
   event_description?: string;
   date_time: string;
   active_post_count?: number;
+}
+
+export interface CloudAccount {
+  id: number;
+  provider: string;
+  account: string;
+  base_url: string;
+  user_id?: string;
+  expires_at: string;
 }

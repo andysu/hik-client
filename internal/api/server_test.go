@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/andysu/hik-client/internal/hikconnect"
 	"github.com/andysu/hik-client/internal/isapi"
 	"github.com/andysu/hik-client/internal/model"
 	"github.com/andysu/hik-client/internal/store"
@@ -382,5 +383,81 @@ func TestAlertsSSEEndpointAndStaticMount(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hik-client") {
 		t.Fatalf("expected SPA fallback index.html, got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+type stubCloudProvider struct{}
+
+func (stubCloudProvider) Login(_ context.Context, _, _, _ string) (hikconnect.LoginResult, error) {
+	return hikconnect.LoginResult{
+		SessionID: "cloud-sess-1",
+		UserID:    "u1",
+		BaseURL:   "https://apiieu.hik-connect.com",
+		ExpiresAt: time.Now().Add(24 * time.Hour),
+	}, nil
+}
+
+func (stubCloudProvider) ListDevices(_ context.Context, _ string) ([]hikconnect.CloudDevice, error) {
+	return []hikconnect.CloudDevice{
+		{
+			DeviceSerial: "SER999",
+			Name:         "Remote NVR",
+			DeviceType:   "DS-7616NI-K2",
+			DDNS: hikconnect.CloudDDNS{
+				Domain:       "remote.dyndns.org",
+				DDNSHTTPPort: 8081,
+				DDNSRTSPPort: 1554,
+			},
+			ChannelInfos: []hikconnect.CloudChannel{
+				{ChannelNo: 1, ChannelName: "Lobby", Status: 1},
+			},
+		},
+	}, nil
+}
+
+func TestHikConnectCloudEndpoints(t *testing.T) {
+	srv, st := setupTestServer(t)
+	srv.newCloudProvider = func(_ string) hikconnect.Provider {
+		return stubCloudProvider{}
+	}
+
+	// 1. Login
+	req := httptest.NewRequest(http.MethodPost, "/api/cloud/hikconnect/login", strings.NewReader(`{"account":"user@test.com","password":"pw"}`))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "cloud-sess-1") {
+		t.Fatalf("session_id must not leak in JSON response")
+	}
+
+	// 2. Sync devices
+	req = httptest.NewRequest(http.MethodPost, "/api/cloud/accounts/1/sync", strings.NewReader(`{"device_username":"admin","device_password":"cam-pass"}`))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "remote.dyndns.org") {
+		t.Fatalf("sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	chs, err := st.ListChannels(context.Background(), 1)
+	if err != nil || len(chs) != 1 || chs[0].Name != "Lobby" {
+		t.Fatalf("expected 1 synced cloud channel, got %+v err=%v", chs, err)
+	}
+
+	// 3. List accounts
+	req = httptest.NewRequest(http.MethodGet, "/api/cloud/accounts", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "user@test.com") {
+		t.Fatalf("list accounts failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Delete account
+	req = httptest.NewRequest(http.MethodDelete, "/api/cloud/accounts/1", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("delete account failed: %d", rec.Code)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/andysu/hik-client/internal/model"
 )
@@ -101,5 +102,66 @@ func TestDeviceCRUDAndChannels(t *testing.T) {
 	}
 	if _, err := s.GetDevice(ctx, created.ID); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound after delete, got %v", err)
+	}
+}
+
+func TestCloudAccountAndUpsertCloudDevice(t *testing.T) {
+	s := openTestStore(t)
+	ctx := context.Background()
+
+	acc, err := s.UpsertCloudAccount(ctx, model.CloudAccount{
+		Provider:  "hikconnect",
+		Account:   "test@example.com",
+		BaseURL:   "https://apiieu.hik-connect.com",
+		SessionID: "sess-1",
+		ExpiresAt: time.Now().Add(time.Hour),
+	})
+	if err != nil {
+		t.Fatalf("UpsertCloudAccount() error = %v", err)
+	}
+	if acc.ID == 0 || acc.Account != "test@example.com" {
+		t.Fatalf("unexpected account: %+v", acc)
+	}
+
+	dev, err := s.UpsertCloudDevice(ctx, model.DeviceInput{
+		Name:           "Cloud DVR",
+		Host:           "cloud.dyndns.org",
+		HTTPPort:       8080,
+		RTSPPort:       554,
+		Username:       "admin",
+		Password:       "dvr-pass",
+		DeviceType:     "dvr",
+		Source:         "hikconnect",
+		SerialNo:       "SN12345",
+		CloudAccountID: acc.ID,
+	})
+	if err != nil {
+		t.Fatalf("UpsertCloudDevice() create error = %v", err)
+	}
+	if dev.Source != "hikconnect" || dev.SerialNo != "SN12345" {
+		t.Fatalf("unexpected cloud device: %+v", dev)
+	}
+
+	// Re-sync with empty password should preserve existing password
+	updated, err := s.UpsertCloudDevice(ctx, model.DeviceInput{
+		Name:           "Cloud DVR Renamed",
+		Host:           "cloud2.dyndns.org",
+		HTTPPort:       8080,
+		RTSPPort:       1554,
+		Username:       "admin",
+		DeviceType:     "dvr",
+		Source:         "hikconnect",
+		SerialNo:       "SN12345",
+		CloudAccountID: acc.ID,
+	})
+	if err != nil {
+		t.Fatalf("UpsertCloudDevice() update error = %v", err)
+	}
+	if updated.ID != dev.ID || updated.Password != "dvr-pass" || updated.Host != "cloud2.dyndns.org" {
+		t.Fatalf("unexpected updated cloud device: %+v", updated)
+	}
+
+	if err := s.DeleteCloudAccount(ctx, acc.ID); err != nil {
+		t.Fatalf("DeleteCloudAccount() error = %v", err)
 	}
 }

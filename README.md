@@ -9,7 +9,7 @@
 
 ## Ключові можливості (MVP)
 
-- Керування списком пристроїв (додавання DVR/NVR, перевірка з'єднання, автоотримання каналів через ISAPI).
+- Керування списком пристроїв (додавання DVR/NVR, перевірка з'єднання, автоотримання каналів через ISAPI, імпорт пристроїв з Hik-Connect за DDNS/зовнішнім IP).
 - **Live View:** мультиекранна сітка (1 / 4 / 9 / 16 камер), перемикання Main / Sub stream, повноекранний режим, звук.
 - **Архів (Playback):** пошук записів за датою, інтерактивний таймлайн, відтворення та експорт фрагментів у MP4.
 - **Керування та події:** базовий PTZ, стрічка подій руху/тривог.
@@ -32,13 +32,14 @@
 - `internal/media/rtsp_url.go` — формування Hikvision RTSP URL для Live (`main`/`sub`) і Playback та підстановка облікових даних.
 - `internal/media/manager.go` — медіа-менеджер на базі пакетів `go2rtc` (`pkg/rtsp`, `pkg/webrtc`, `pkg/mp4`): спільні RTSP-сесії, WebRTC SDP exchange, WebSocket MSE/fMP4 та HTTP MP4 експорт.
 - `internal/media/transcode.go` — автоматичний fallback-транскодинг `H.265 → H.264` через `ffmpeg` (лише коли браузер не підтримує HEVC у MSE).
-- `internal/api/server.go` — REST/WebSocket/SSE API (`/api/health`, `/api/devices/*`, `/api/alerts/stream`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`, `MountFS`).
+- `internal/hikconnect/client.go` — клієнт Hik-Connect Cloud API (авторизація, регіональний редирект, список пристроїв, резолв DDNS/IP/портів).
+- `internal/api/server.go` — REST/WebSocket/SSE API (`/api/health`, `/api/devices/*`, `/api/cloud/*`, `/api/alerts/stream`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`, `MountFS`).
 - `internal/webui/` — опціональне вбудовування `frontend/dist` (`//go:build embed_ui`) через `frontend/embed.go`.
 - `scripts/build-desktop.sh` — крос-компіляція автономних бінарників із вбудованим Web UI для Linux, macOS (Intel / Apple Silicon) та Windows.
 - `frontend/` — Web UI на базі Svelte 5 + TypeScript + Vite:
   - `frontend/vite.config.ts` — налаштування Vite та проксі `/api` (включно з WebSocket) на Go-бекенд.
   - `frontend/src/lib/types.ts`, `frontend/src/lib/api.ts` — типізовані моделі та HTTP/WebSocket API-клієнт.
-  - `frontend/src/lib/components/DevicesView.svelte` — керування пристроями, ISAPI-перевірка та таблиця каналів.
+  - `frontend/src/lib/components/DevicesView.svelte` — керування пристроями, підключення акаунтів Hik-Connect, ISAPI-перевірка та таблиця каналів.
   - `frontend/src/lib/components/VideoTile.svelte` — WebRTC / MSE відеоплеєр із перемиканням Main/Sub, звуком і fullscreen.
   - `frontend/src/lib/components/LiveView.svelte` — мультиекранна сітка (1 / 4 / 9 / 16) та панель каналів.
   - `frontend/src/lib/components/PlaybackView.svelte` — пошук архіву, 24-годинний таймлайн, відтворення (MSE / WebRTC) та експорт MP4/ISAPI.

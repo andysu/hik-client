@@ -1,4 +1,4 @@
-import type { Channel, Device, DeviceInfo, DeviceInput, RecordingSegment } from './types';
+import type { Channel, CloudAccount, Device, DeviceInfo, DeviceInput, RecordingSegment } from './types';
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
@@ -51,6 +51,24 @@ export const api = {
     request<RecordingSegment[]>(`/api/devices/${deviceId}/search`, {
       method: 'POST',
       body: JSON.stringify({ channel_no: channelNo, start, end }),
+    }),
+  listCloudAccounts: () => request<CloudAccount[]>('/api/cloud/accounts'),
+  hikConnectLogin: (account: string, password: string, authCode?: string) =>
+    request<CloudAccount>('/api/cloud/hikconnect/login', {
+      method: 'POST',
+      body: JSON.stringify({ account, password, auth_code: authCode || undefined }),
+    }),
+  syncCloudAccount: (accountId: number, deviceUsername?: string, devicePassword?: string) =>
+    request<Device[]>(`/api/cloud/accounts/${accountId}/sync`, {
+      method: 'POST',
+      body: JSON.stringify({
+        device_username: deviceUsername || undefined,
+        device_password: devicePassword || undefined,
+      }),
+    }),
+  deleteCloudAccount: (accountId: number) =>
+    request<void>(`/api/cloud/accounts/${accountId}`, {
+      method: 'DELETE',
     }),
 };
 

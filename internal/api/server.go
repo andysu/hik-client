@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/andysu/hik-client/internal/hikconnect"
 	"github.com/andysu/hik-client/internal/isapi"
 	"github.com/andysu/hik-client/internal/media"
 	"github.com/andysu/hik-client/internal/model"
@@ -42,11 +43,12 @@ type MediaStreamer interface {
 
 // Server exposes REST API endpoints backed by Store.
 type Server struct {
-	store          *store.Store
-	media          MediaStreamer
-	mux            *http.ServeMux
-	newISAPIClient func(model.Device) ISAPIClient
-	wsUpgrader     websocket.Upgrader
+	store             *store.Store
+	media             MediaStreamer
+	mux               *http.ServeMux
+	newISAPIClient    func(model.Device) ISAPIClient
+	newCloudProvider  func(baseURL string) hikconnect.Provider
+	wsUpgrader        websocket.Upgrader
 }
 
 // NewServer creates a configured HTTP handler for the backend API.
@@ -57,6 +59,9 @@ func NewServer(s *store.Store, m MediaStreamer) *Server {
 		mux:   http.NewServeMux(),
 		newISAPIClient: func(d model.Device) ISAPIClient {
 			return isapi.NewClient(d)
+		},
+		newCloudProvider: func(baseURL string) hikconnect.Provider {
+			return hikconnect.NewClient(baseURL)
 		},
 		wsUpgrader: websocket.Upgrader{
 			ReadBufferSize:  4096,
@@ -127,6 +132,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/devices/{id}/download", s.handleDownloadRecording)
 	s.mux.HandleFunc("POST /api/devices/{id}/ptz", s.handlePTZ)
 	s.mux.HandleFunc("GET /api/alerts/stream", s.handleAlertsStream)
+	s.mux.HandleFunc("GET /api/cloud/accounts", s.handleListCloudAccounts)
+	s.mux.HandleFunc("POST /api/cloud/hikconnect/login", s.handleHikConnectLogin)
+	s.mux.HandleFunc("POST /api/cloud/accounts/{id}/sync", s.handleSyncCloudAccount)
+	s.mux.HandleFunc("DELETE /api/cloud/accounts/{id}", s.handleDeleteCloudAccount)
 	s.mux.HandleFunc("POST /api/streams/webrtc", s.handleStreamWebRTC)
 	s.mux.HandleFunc("GET /api/streams/mse", s.handleStreamMSE)
 	s.mux.HandleFunc("GET /api/streams/mp4", s.handleStreamMP4)
@@ -722,6 +731,175 @@ func (s *Server) handleAlertsStream(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func (s *Server) handleListCloudAccounts(w http.ResponseWriter, r *http.Request) {
+	accounts, err := s.store.ListCloudAccounts(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to list cloud accounts")
+		return
+	}
+	writeJSON(w, http.StatusOK, accounts)
+}
+
+type hikConnectLoginRequest struct {
+	Account  string `json:"account"`
+	Password string `json:"password"`
+	AuthCode string `json:"auth_code,omitempty"`
+	BaseURL  string `json:"base_url,omitempty"`
+}
+
+func (s *Server) handleHikConnectLogin(w http.ResponseWriter, r *http.Request) {
+	var req hikConnectLoginRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if strings.TrimSpace(req.Account) == "" || req.Password == "" {
+		writeError(w, http.StatusBadRequest, "account and password are required")
+		return
+	}
+
+	provider := s.newCloudProvider(req.BaseURL)
+	res, err := provider.Login(r.Context(), req.Account, req.Password, req.AuthCode)
+	if errors.Is(err, hikconnect.ErrVerificationRequired) {
+		writeError(w, http.StatusPreconditionRequired, err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	saved, err := s.store.UpsertCloudAccount(r.Context(), model.CloudAccount{
+		Provider:         "hikconnect",
+		Account:          strings.TrimSpace(req.Account),
+		BaseURL:          res.BaseURL,
+		SessionID:        res.SessionID,
+		RefreshSessionID: res.RefreshSessionID,
+		UserID:           res.UserID,
+		ExpiresAt:        res.ExpiresAt,
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save cloud account")
+		return
+	}
+	writeJSON(w, http.StatusOK, saved)
+}
+
+type syncCloudRequest struct {
+	DeviceUsername string `json:"device_username,omitempty"`
+	DevicePassword string `json:"device_password,omitempty"`
+}
+
+func (s *Server) handleSyncCloudAccount(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	var req syncCloudRequest
+	if r.ContentLength > 0 {
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+	}
+
+	acc, err := s.store.GetCloudAccount(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "cloud account not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to get cloud account")
+		return
+	}
+
+	cloudDevs, err := s.newCloudProvider(acc.BaseURL).ListDevices(r.Context(), acc.SessionID)
+	if errors.Is(err, hikconnect.ErrSessionExpired) {
+		writeError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	defaultUser := strings.TrimSpace(req.DeviceUsername)
+	if defaultUser == "" {
+		defaultUser = "admin"
+	}
+
+	synced := make([]model.Device, 0, len(cloudDevs))
+	for _, cd := range cloudDevs {
+		host, httpPort, rtspPort := hikconnect.ResolveConnectTarget(cd)
+		if host == "" {
+			continue
+		}
+		name := strings.TrimSpace(cd.Name)
+		if name == "" {
+			name = cd.DeviceSerial
+		}
+		dev, err := s.store.UpsertCloudDevice(r.Context(), model.DeviceInput{
+			Name:           name,
+			Host:           host,
+			HTTPPort:       httpPort,
+			RTSPPort:       rtspPort,
+			Username:       defaultUser,
+			Password:       req.DevicePassword,
+			DeviceType:     hikconnect.MapDeviceType(cd.DeviceType),
+			Source:         "hikconnect",
+			SerialNo:       cd.DeviceSerial,
+			CloudAccountID: acc.ID,
+		})
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to save synced device")
+			return
+		}
+
+		if len(cd.ChannelInfos) > 0 {
+			channels := make([]model.Channel, 0, len(cd.ChannelInfos))
+			for _, cc := range cd.ChannelInfos {
+				if cc.ChannelNo <= 0 {
+					continue
+				}
+				chName := strings.TrimSpace(cc.ChannelName)
+				if chName == "" {
+					chName = fmt.Sprintf("Camera %d", cc.ChannelNo)
+				}
+				channels = append(channels, model.Channel{
+					DeviceID:     dev.ID,
+					ChannelNo:    cc.ChannelNo,
+					Name:         chName,
+					Enabled:      cc.Status != 0,
+					MainStreamID: cc.ChannelNo*100 + 1,
+					SubStreamID:  cc.ChannelNo*100 + 2,
+				})
+			}
+			if len(channels) > 0 {
+				_ = s.store.ReplaceChannels(r.Context(), dev.ID, channels)
+			}
+		}
+		synced = append(synced, dev)
+	}
+	writeJSON(w, http.StatusOK, synced)
+}
+
+func (s *Server) handleDeleteCloudAccount(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(w, r)
+	if !ok {
+		return
+	}
+	err := s.store.DeleteCloudAccount(r.Context(), id)
+	if errors.Is(err, store.ErrNotFound) {
+		writeError(w, http.StatusNotFound, "cloud account not found")
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to delete cloud account")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func parseID(w http.ResponseWriter, r *http.Request) (int64, bool) {

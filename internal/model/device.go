@@ -9,29 +9,35 @@ import (
 // Device represents a stored Hikvision DVR, NVR, or IP camera.
 // Password is never serialized to JSON responses.
 type Device struct {
-	ID         int64     `json:"id"`
-	Name       string    `json:"name"`
-	Host       string    `json:"host"`
-	HTTPPort   int       `json:"http_port"`
-	RTSPPort   int       `json:"rtsp_port"`
-	Username   string    `json:"username"`
-	Password   string    `json:"-"`
-	UseHTTPS   bool      `json:"use_https"`
-	DeviceType string    `json:"device_type"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID             int64     `json:"id"`
+	Name           string    `json:"name"`
+	Host           string    `json:"host"`
+	HTTPPort       int       `json:"http_port"`
+	RTSPPort       int       `json:"rtsp_port"`
+	Username       string    `json:"username"`
+	Password       string    `json:"-"`
+	UseHTTPS       bool      `json:"use_https"`
+	DeviceType     string    `json:"device_type"`
+	Source         string    `json:"source"`
+	SerialNo       string    `json:"serial_no,omitempty"`
+	CloudAccountID int64     `json:"cloud_account_id,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // DeviceInput represents payload for creating or updating a device.
 type DeviceInput struct {
-	Name       string `json:"name"`
-	Host       string `json:"host"`
-	HTTPPort   int    `json:"http_port"`
-	RTSPPort   int    `json:"rtsp_port"`
-	Username   string `json:"username"`
-	Password   string `json:"password"`
-	UseHTTPS   bool   `json:"use_https"`
-	DeviceType string `json:"device_type"`
+	Name           string `json:"name"`
+	Host           string `json:"host"`
+	HTTPPort       int    `json:"http_port"`
+	RTSPPort       int    `json:"rtsp_port"`
+	Username       string `json:"username"`
+	Password       string `json:"password"`
+	UseHTTPS       bool   `json:"use_https"`
+	DeviceType     string `json:"device_type"`
+	Source         string `json:"source,omitempty"`
+	SerialNo       string `json:"serial_no,omitempty"`
+	CloudAccountID int64  `json:"cloud_account_id,omitempty"`
 }
 
 // NormalizeAndValidate applies default ports/types and checks required fields.
@@ -81,6 +87,17 @@ func (in *DeviceInput) NormalizeAndValidate(requirePassword bool) error {
 		return errors.New("device_type must be one of: dvr, nvr, ipc")
 	}
 
+	in.Source = strings.ToLower(strings.TrimSpace(in.Source))
+	if in.Source == "" {
+		in.Source = "local"
+	}
+	switch in.Source {
+	case "local", "hikconnect":
+	default:
+		return errors.New("source must be one of: local, hikconnect")
+	}
+	in.SerialNo = strings.TrimSpace(in.SerialNo)
+
 	return nil
 }
 
@@ -94,4 +111,19 @@ type Channel struct {
 	MainStreamID  int    `json:"main_stream_id"`
 	SubStreamID   int    `json:"sub_stream_id"`
 	HasPTZ        bool   `json:"has_ptz"`
+}
+
+// CloudAccount represents a connected Hik-Connect cloud account.
+// Session tokens are never serialized to JSON responses.
+type CloudAccount struct {
+	ID               int64     `json:"id"`
+	Provider         string    `json:"provider"`
+	Account          string    `json:"account"`
+	BaseURL          string    `json:"base_url"`
+	SessionID        string    `json:"-"`
+	RefreshSessionID string    `json:"-"`
+	UserID           string    `json:"user_id,omitempty"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }

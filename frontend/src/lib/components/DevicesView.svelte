@@ -1,6 +1,7 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import { api } from '../api';
-  import type { Channel, Device, DeviceInfo, DeviceInput, DeviceType } from '../types';
+  import type { Channel, CloudAccount, Device, DeviceInfo, DeviceInput, DeviceType } from '../types';
 
   interface Props {
     devices: Device[];
@@ -30,6 +31,80 @@
   let formPassword = $state('');
   let formUseHTTPS = $state(false);
   let formDeviceType = $state<DeviceType>('dvr');
+
+  // Hik-Connect cloud state
+  let cloudAccounts = $state<CloudAccount[]>([]);
+  let cloudDialogEl: HTMLDialogElement | undefined = $state();
+  let cloudAccountInput = $state('');
+  let cloudPasswordInput = $state('');
+  let cloudAuthCodeInput = $state('');
+  let cloudSaving = $state(false);
+  let cloudError = $state('');
+  let cloudSyncUser = $state('admin');
+  let cloudSyncPass = $state('');
+
+  async function refreshCloudAccounts() {
+    try {
+      cloudAccounts = await api.listCloudAccounts();
+    } catch {
+      // ignore initial load error
+    }
+  }
+
+  onMount(() => {
+    void refreshCloudAccounts();
+  });
+
+  function openCloudDialog() {
+    cloudError = '';
+    cloudAuthCodeInput = '';
+    cloudDialogEl?.showModal();
+  }
+
+  async function submitCloudLogin(e: SubmitEvent) {
+    e.preventDefault();
+    cloudSaving = true;
+    cloudError = '';
+    try {
+      const acc = await api.hikConnectLogin(
+        cloudAccountInput.trim(),
+        cloudPasswordInput,
+        cloudAuthCodeInput.trim(),
+      );
+      cloudDialogEl?.close();
+      cloudPasswordInput = '';
+      cloudAuthCodeInput = '';
+      await refreshCloudAccounts();
+      statusMessage = `Акаунт Hik-Connect «${acc.account}» підключено.`;
+    } catch (err) {
+      cloudError = err instanceof Error ? err.message : 'Помилка входу в Hik-Connect';
+    } finally {
+      cloudSaving = false;
+    }
+  }
+
+  async function handleSyncCloud(acc: CloudAccount) {
+    errorMessage = '';
+    statusMessage = '';
+    try {
+      const synced = await api.syncCloudAccount(acc.id, cloudSyncUser.trim(), cloudSyncPass);
+      await onRefresh();
+      statusMessage = `Імпортовано пристроїв з Hik-Connect («${acc.account}»): ${synced.length}.`;
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : 'Помилка синхронізації Hik-Connect';
+    }
+  }
+
+  async function handleDeleteCloud(acc: CloudAccount) {
+    if (!window.confirm(`Відключити акаунт Hik-Connect «${acc.account}»?`)) return;
+    try {
+      await api.deleteCloudAccount(acc.id);
+      await refreshCloudAccounts();
+      statusMessage = `Акаунт «${acc.account}» відключено.`;
+    } catch (err) {
+      errorMessage = err instanceof Error ? err.message : 'Помилка видалення акаунта';
+    }
+  }
 
   const selectedDevice = $derived(
     devices.find((d) => d.id === selectedDeviceId) ?? devices[0] ?? null,
@@ -169,8 +244,41 @@
       <h1>Пристрої Hikvision (DVR / NVR / IP-камери)</h1>
       <p class="subtitle">Додайте реєстратор, перевірте ISAPI-з'єднання та синхронізуйте список каналів.</p>
     </div>
-    <button type="button" class="btn btn-primary" onclick={openCreateDialog}>+ Додати пристрій</button>
+    <div class="header-btns">
+      <button type="button" class="btn" onclick={openCloudDialog}>Hik-Connect</button>
+      <button type="button" class="btn btn-primary" onclick={openCreateDialog}>+ Додати пристрій</button>
+    </div>
   </header>
+
+  {#if cloudAccounts.length > 0}
+    <div class="panel cloud-panel">
+      <div class="cloud-header">
+        <strong>Акаунти Hik-Connect ({cloudAccounts.length})</strong>
+        <div class="cloud-creds">
+          <input type="text" bind:value={cloudSyncUser} placeholder="Логін DVR (admin)" />
+          <input type="password" bind:value={cloudSyncPass} placeholder="Пароль DVR (опц.)" />
+        </div>
+      </div>
+      <div class="cloud-list">
+        {#each cloudAccounts as acc (acc.id)}
+          <div class="cloud-item">
+            <div>
+              <strong>{acc.account}</strong>
+              <span class="mono cloud-url">{acc.base_url}</span>
+            </div>
+            <div class="device-actions">
+              <button type="button" class="btn btn-sm btn-primary" onclick={() => handleSyncCloud(acc)}>
+                Синхронізувати пристрої
+              </button>
+              <button type="button" class="btn btn-sm btn-danger" onclick={() => handleDeleteCloud(acc)}>
+                Відключити
+              </button>
+            </div>
+          </div>
+        {/each}
+      </div>
+    </div>
+  {/if}
 
   {#if statusMessage}
     <div class="alert alert-ok">{statusMessage}</div>
@@ -201,12 +309,15 @@
                 <div class="device-main">
                   <strong>{dev.name}</strong>
                   <span class="badge">{dev.device_type}</span>
+                  {#if dev.source === 'hikconnect'}
+                    <span class="badge badge-warn">Hik-Connect</span>
+                  {/if}
                   {#if dev.use_https}
                     <span class="badge badge-ok">HTTPS</span>
                   {/if}
                 </div>
                 <div class="device-meta mono">
-                  {dev.host}:{dev.http_port} · RTSP {dev.rtsp_port} · {chCount} кан.
+                  {dev.host}:{dev.http_port} · RTSP {dev.rtsp_port} · {chCount} кан.{dev.serial_no ? ` · SN ${dev.serial_no}` : ''}
                 </div>
                 {#if info}
                   <div class="device-info-line">
@@ -370,6 +481,33 @@
       <button type="button" class="btn" onclick={closeDialog}>Скасувати</button>
       <button type="submit" class="btn btn-primary" disabled={saving}>
         {saving ? 'Збереження...' : 'Зберегти'}
+      </button>
+    </div>
+  </form>
+</dialog>
+
+<dialog bind:this={cloudDialogEl} aria-labelledby="cloud-dialog-title">
+  <h2 id="cloud-dialog-title" class="dialog-title">Підключення Hik-Connect</h2>
+  <form class="device-form" onsubmit={submitCloudLogin}>
+    <label>
+      <span>Email або телефон Hik-Connect</span>
+      <input type="text" required bind:value={cloudAccountInput} placeholder="user@example.com" />
+    </label>
+    <label>
+      <span>Пароль Hik-Connect</span>
+      <input type="password" required bind:value={cloudPasswordInput} />
+    </label>
+    <label>
+      <span>Код підтвердження / 2FA (якщо потрібно)</span>
+      <input type="text" bind:value={cloudAuthCodeInput} placeholder="Опціонально" />
+    </label>
+    {#if cloudError}
+      <div class="alert alert-err">{cloudError}</div>
+    {/if}
+    <div class="dialog-actions">
+      <button type="button" class="btn" onclick={() => cloudDialogEl?.close()}>Скасувати</button>
+      <button type="submit" class="btn btn-primary" disabled={cloudSaving}>
+        {cloudSaving ? 'Вхід...' : 'Увійти'}
       </button>
     </div>
   </form>
@@ -580,5 +718,63 @@
     justify-content: flex-end;
     gap: 0.5rem;
     margin-top: 0.4rem;
+  }
+
+  .header-btns {
+    display: flex;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+
+  .cloud-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 0.65rem;
+  }
+
+  .cloud-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .cloud-creds {
+    display: flex;
+    gap: 0.4rem;
+    flex-wrap: wrap;
+  }
+
+  .cloud-creds input {
+    background: var(--bg-root);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 0.3rem 0.5rem;
+    font-size: 0.8rem;
+  }
+
+  .cloud-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+
+  .cloud-item {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    padding: 0.55rem 0.7rem;
+    background: var(--bg-root);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+  }
+
+  .cloud-url {
+    margin-inline-start: 0.5rem;
+    font-size: 0.78rem;
+    color: var(--text-secondary);
   }
 </style>
