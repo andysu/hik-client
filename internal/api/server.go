@@ -6,11 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/andysu/hik-client/internal/isapi"
@@ -27,6 +29,7 @@ type ISAPIClient interface {
 	SearchRecordings(ctx context.Context, channelNo int, start, end time.Time) ([]isapi.RecordingSegment, error)
 	DownloadRecording(ctx context.Context, playbackURI string) (io.ReadCloser, string, error)
 	ControlPTZ(ctx context.Context, channelNo int, pan, tilt, zoom int) error
+	StreamAlerts(ctx context.Context, onEvent func(isapi.AlertEvent)) error
 }
 
 // MediaStreamer abstracts WebRTC/MSE/MP4 streaming over RTSP.
@@ -105,6 +108,7 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("POST /api/devices/{id}/search", s.handleSearchRecordings)
 	s.mux.HandleFunc("GET /api/devices/{id}/download", s.handleDownloadRecording)
 	s.mux.HandleFunc("POST /api/devices/{id}/ptz", s.handlePTZ)
+	s.mux.HandleFunc("GET /api/alerts/stream", s.handleAlertsStream)
 	s.mux.HandleFunc("POST /api/streams/webrtc", s.handleStreamWebRTC)
 	s.mux.HandleFunc("GET /api/streams/mse", s.handleStreamMSE)
 	s.mux.HandleFunc("GET /api/streams/mp4", s.handleStreamMP4)
@@ -559,6 +563,7 @@ func (s *Server) handleStreamMSE(w http.ResponseWriter, r *http.Request) {
 
 	codecs := r.URL.Query().Get("codecs")
 	if err := s.media.StreamMSE(r.Context(), streamKey, rtspURL, codecs, wsConn); err != nil {
+		log.Printf("[mse] error key=%s: %v", streamKey, err)
 		_ = wsConn.WriteJSON(map[string]string{"type": "error", "value": err.Error()})
 	}
 }
@@ -595,6 +600,109 @@ func (s *Server) handleStreamMP4(w http.ResponseWriter, r *http.Request) {
 	if err := s.media.StreamMP4(r.Context(), w, streamKey, rtspURL, filename, maxDur); err != nil {
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
+	}
+}
+
+func (s *Server) handleAlertsStream(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		writeError(w, http.StatusInternalServerError, "streaming unsupported")
+		return
+	}
+
+	var devices []model.Device
+	if rawID := strings.TrimSpace(r.URL.Query().Get("device_id")); rawID != "" {
+		id, err := strconv.ParseInt(rawID, 10, 64)
+		if err != nil || id <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid device_id")
+			return
+		}
+		dev, err := s.store.GetDevice(r.Context(), id)
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "device not found")
+			return
+		}
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to get device")
+			return
+		}
+		devices = []model.Device{dev}
+	} else {
+		var err error
+		devices, err = s.store.ListDevices(r.Context())
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to list devices")
+			return
+		}
+	}
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher.Flush()
+
+	if len(devices) == 0 {
+		return
+	}
+
+	events := make(chan isapi.AlertEvent, 64)
+	var wg sync.WaitGroup
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	for _, dev := range devices {
+		wg.Add(1)
+		go func(d model.Device) {
+			defer wg.Done()
+			err := s.newISAPIClient(d).StreamAlerts(ctx, func(ev isapi.AlertEvent) {
+				select {
+				case events <- ev:
+				case <-ctx.Done():
+				}
+			})
+			if err != nil && ctx.Err() == nil {
+				select {
+				case events <- isapi.AlertEvent{
+					DeviceID:         d.ID,
+					DeviceName:       d.Name,
+					EventType:        "connection_error",
+					EventState:       "active",
+					EventDescription: err.Error(),
+					DateTime:         time.Now().UTC().Format(time.RFC3339),
+				}:
+				case <-ctx.Done():
+				}
+			}
+		}(dev)
+	}
+
+	go func() {
+		wg.Wait()
+		close(events)
+	}()
+
+	keepalive := time.NewTicker(15 * time.Second)
+	defer keepalive.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-keepalive.C:
+			_, _ = io.WriteString(w, ": keepalive\n\n")
+			flusher.Flush()
+		case ev, open := <-events:
+			if !open {
+				return
+			}
+			payload, err := json.Marshal(ev)
+			if err != nil {
+				continue
+			}
+			_, _ = fmt.Fprintf(w, "event: alert\ndata: %s\n\n", payload)
+			flusher.Flush()
+		}
 	}
 }
 

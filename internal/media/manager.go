@@ -122,6 +122,10 @@ func (s *StreamSession) ensureDialed() error {
 		_ = conn.Close()
 		return fmt.Errorf("rtsp dial: %w", err)
 	}
+	if err := conn.Describe(); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("rtsp describe: %w", err)
+	}
 	s.conn = conn
 	return nil
 }
@@ -168,7 +172,15 @@ func (s *StreamSession) attachConsumer(cons core.Consumer) error {
 	}
 
 	if matched == 0 {
-		return errors.New("no compatible media tracks found between RTSP source and consumer")
+		var srcCodecs []string
+		for _, pm := range s.conn.GetMedias() {
+			if pm.Direction == core.DirectionRecvonly {
+				for _, c := range pm.Codecs {
+					srcCodecs = append(srcCodecs, c.Name)
+				}
+			}
+		}
+		return fmt.Errorf("no compatible media tracks (source codecs: %v)", srcCodecs)
 	}
 
 	s.consumers[cons] = struct{}{}

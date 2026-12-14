@@ -61,3 +61,14 @@ export interface RecordingSegment {
   playback_uri: string;
   content_type?: string;
 }
+
+export interface AlertEvent {
+  device_id: number;
+  device_name: string;
+  channel_id: number;
+  event_type: string;
+  event_state: string;
+  event_description?: string;
+  date_time: string;
+  active_post_count?: number;
+}

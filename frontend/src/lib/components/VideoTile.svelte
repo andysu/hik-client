@@ -38,16 +38,20 @@
 
   function supportedMSECodecs(): string {
     if (typeof MediaSource === 'undefined') return '';
-    const candidates = [
-      'avc1.640029',
-      'hvc1.1.6.L153.B0',
-      'mp4a.40.2',
-      'flac',
-      'opus',
-    ];
-    return candidates
-      .filter((c) => MediaSource.isTypeSupported(`video/mp4; codecs="${c}"`) || MediaSource.isTypeSupported(`audio/mp4; codecs="${c}"`))
-      .join(',');
+    const supported: string[] = [];
+    if (MediaSource.isTypeSupported('video/mp4; codecs="avc1.640029"')) {
+      supported.push('avc1.640029');
+    }
+    const hevcCandidates = ['hvc1.1.6.L153.B0', 'hvc1.1.6.L93.B0', 'hev1.1.6.L93.B0', 'hev1.1.6.L120.B0'];
+    if (hevcCandidates.some((c) => MediaSource.isTypeSupported(`video/mp4; codecs="${c}"`))) {
+      supported.push('hvc1.1.6.L153.B0');
+    }
+    for (const ac of ['mp4a.40.2', 'flac', 'opus']) {
+      if (MediaSource.isTypeSupported(`audio/mp4; codecs="${ac}"`)) {
+        supported.push(ac);
+      }
+    }
+    return supported.join(',');
   }
 
   $effect(() => {
@@ -138,15 +142,27 @@
         }
       };
 
-      const initSourceBuffer = (mime: string) => {
-        if (!sourceOpened || !mime || sb || ms.readyState !== 'open') return;
-        if (!MediaSource.isTypeSupported(mime)) {
+      const resolveSupportedMime = (mime: string): string | null => {
+        if (MediaSource.isTypeSupported(mime)) return mime;
+        if (mime.includes('hvc1.1.6.L153.B0')) {
+          for (const alt of ['hvc1.1.6.L93.B0', 'hev1.1.6.L93.B0', 'hev1.1.6.L120.B0', 'hvc1.1.6.L120.B0']) {
+            const candidate = mime.replace('hvc1.1.6.L153.B0', alt);
+            if (MediaSource.isTypeSupported(candidate)) return candidate;
+          }
+        }
+        return null;
+      };
+
+      const initSourceBuffer = (mime: string): boolean => {
+        if (!sourceOpened || !mime || sb || ms.readyState !== 'open') return true;
+        const resolved = resolveSupportedMime(mime);
+        if (!resolved) {
           status = 'error';
           errorText = `Кодек не підтримується браузером: ${mime}`;
           ws?.close();
-          return;
+          return false;
         }
-        sb = ms.addSourceBuffer(mime);
+        sb = ms.addSourceBuffer(resolved);
         sb.mode = 'segments';
         sb.addEventListener('updateend', () => {
           if (videoEl && sb && !sb.updating && videoEl.buffered.length > 0) {
@@ -167,6 +183,7 @@
           flushQueue();
         });
         flushQueue();
+        return true;
       };
 
       ms.addEventListener('sourceopen', () => {
@@ -187,9 +204,10 @@
             const msg = JSON.parse(ev.data);
             if (msg.type === 'mse' && typeof msg.value === 'string') {
               pendingMime = msg.value;
-              initSourceBuffer(pendingMime);
-              status = 'playing';
-              void videoEl?.play().catch(() => {});
+              if (initSourceBuffer(pendingMime)) {
+                status = 'playing';
+                void videoEl?.play().catch(() => {});
+              }
             } else if (msg.type === 'error') {
               status = 'error';
               errorText = msg.value || 'Помилка MSE-потоку';

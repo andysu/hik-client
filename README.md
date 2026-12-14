@@ -28,9 +28,10 @@
 - `internal/store/sqlite.go` — SQLite-сховище (`modernc.org/sqlite`), міграції таблиць `devices` і `channels`, CRUD-операції.
 - `internal/isapi/digest.go` — HTTP Digest Auth (MD5 / SHA-256) та Basic Auth для ISAPI-запитів.
 - `internal/isapi/client.go` — ISAPI-клієнт (`deviceInfo`, аналогові/IP канали, пошук архіву, завантаження кліпів, PTZ).
+- `internal/isapi/events.go` — потоковий клієнт `/ISAPI/Event/notification/alertStream` для подій руху та тривог.
 - `internal/media/rtsp_url.go` — формування Hikvision RTSP URL для Live (`main`/`sub`) і Playback та підстановка облікових даних.
 - `internal/media/manager.go` — медіа-менеджер на базі пакетів `go2rtc` (`pkg/rtsp`, `pkg/webrtc`, `pkg/mp4`): спільні RTSP-сесії, WebRTC SDP exchange, WebSocket MSE/fMP4 та HTTP MP4 експорт.
-- `internal/api/server.go` — REST/WebSocket API (`/api/health`, `/api/devices/*`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`).
+- `internal/api/server.go` — REST/WebSocket/SSE API (`/api/health`, `/api/devices/*`, `/api/alerts/stream`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`).
 - `frontend/` — Web UI на базі Svelte 5 + TypeScript + Vite:
   - `frontend/vite.config.ts` — налаштування Vite та проксі `/api` (включно з WebSocket) на Go-бекенд.
   - `frontend/src/lib/types.ts`, `frontend/src/lib/api.ts` — типізовані моделі та HTTP/WebSocket API-клієнт.
@@ -38,7 +39,8 @@
   - `frontend/src/lib/components/VideoTile.svelte` — WebRTC / MSE відеоплеєр із перемиканням Main/Sub, звуком і fullscreen.
   - `frontend/src/lib/components/LiveView.svelte` — мультиекранна сітка (1 / 4 / 9 / 16) та панель каналів.
   - `frontend/src/lib/components/PlaybackView.svelte` — пошук архіву, 24-годинний таймлайн, відтворення (MSE / WebRTC) та експорт MP4/ISAPI.
-  - `frontend/src/App.svelte` — головна навігація між Live View, Архівом та Пристроями.
+  - `frontend/src/lib/components/AlertsView.svelte` — стрічка подій/тривог у реальному часі через SSE (`/api/alerts/stream`).
+  - `frontend/src/App.svelte` — головна навігація між Live View, Архівом, Подіями та Пристроями.
 - `go.mod` / `go.sum` — залежності Go-модуля.
 - `README.md` — документація проекту, опис стеку, структури та інструкцій.
 - `TODO.md` — єдиний план розробки та статус виконання фаз.

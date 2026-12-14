@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -212,6 +213,18 @@ func (stubISAPIClient) ControlPTZ(_ context.Context, _, _, _, _ int) error {
 	return nil
 }
 
+func (stubISAPIClient) StreamAlerts(_ context.Context, onEvent func(isapi.AlertEvent)) error {
+	onEvent(isapi.AlertEvent{
+		DeviceID:   1,
+		DeviceName: "HQHI",
+		ChannelID:  2,
+		EventType:  "VMD",
+		EventState: "active",
+		DateTime:   "2026-12-14T15:00:00Z",
+	})
+	return nil
+}
+
 func TestDeviceISAPIEndpoints(t *testing.T) {
 	srv, st := setupTestServer(t)
 	srv.newISAPIClient = func(_ model.Device) ISAPIClient {
@@ -320,5 +333,54 @@ func TestMediaStreamingEndpoints(t *testing.T) {
 	}
 	if !strings.Contains(mediaStub.lastRTSPURL, "/Streaming/tracks/101") {
 		t.Fatalf("unexpected playback rtsp url: %q", mediaStub.lastRTSPURL)
+	}
+}
+
+func TestAlertsSSEEndpointAndStaticMount(t *testing.T) {
+	srv, st := setupTestServer(t)
+	srv.newISAPIClient = func(_ model.Device) ISAPIClient {
+		return stubISAPIClient{}
+	}
+
+	_, err := st.CreateDevice(context.Background(), model.DeviceInput{
+		Name:       "HQHI",
+		Host:       "192.168.1.20",
+		HTTPPort:   80,
+		RTSPPort:   554,
+		Username:   "admin",
+		Password:   "pass",
+		DeviceType: "dvr",
+	})
+	if err != nil {
+		t.Fatalf("CreateDevice() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/alerts/stream?device_id=1", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d", rec.Code)
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/event-stream") {
+		t.Fatalf("expected text/event-stream, got %q", ct)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, "event: alert") || !strings.Contains(body, `"event_type":"VMD"`) {
+		t.Fatalf("unexpected SSE body: %q", body)
+	}
+
+	// Test static mount with SPA fallback
+	staticDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(staticDir, "index.html"), []byte("<html>hik-client</html>"), 0o644); err != nil {
+		t.Fatalf("write index.html: %v", err)
+	}
+	srv.MountStatic(staticDir)
+
+	req = httptest.NewRequest(http.MethodGet, "/live", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "hik-client") {
+		t.Fatalf("expected SPA fallback index.html, got %d %q", rec.Code, rec.Body.String())
 	}
 }
