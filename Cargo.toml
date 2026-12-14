@@ -1,0 +1,23 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/core",
+    "crates/isapi",
+    "crates/hikconnect",
+    "crates/stream",
+    "crates/render",
+    "app",
+    "tools/probe",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

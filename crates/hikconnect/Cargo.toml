@@ -1,0 +1,12 @@
+[package]
+name = "hikview-hikconnect"
+description = "Клієнт Hik-Connect: вхід, список пристроїв, адреси."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
