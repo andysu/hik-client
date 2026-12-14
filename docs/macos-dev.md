@@ -1,0 +1,100 @@
+# Збірка і перевірка на Intel Mac
+
+Код пишеться на Linux, збирається і перевіряється на Intel Mac. Тут описано підготовку Mac, команди перевірки і що надсилати у звіті.
+
+## 1. Підготовка (один раз)
+
+Xcode Command Line Tools (компілятор, `make`, libclang для `bindgen`):
+```bash
+xcode-select --install
+```
+
+Rust через rustup (офіційний інсталятор з https://rustup.rs):
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
+Потрібну версію і компоненти (`rustfmt`, `clippy`) rustup поставить сам за файлом `rust-toolchain.toml`.
+
+Репозиторій:
+```bash
+git clone git@github.com:andysu/hik-client.git
+```
+```bash
+cd hik-client && git switch rust && git config core.hooksPath .githooks
+```
+
+FFmpeg 9.1 (мінімальна збірка в `third_party/ffmpeg`, займає кілька хвилин; Homebrew не потрібен):
+```bash
+./scripts/build-ffmpeg.sh
+```
+
+## 2. Відомості про Mac
+
+Ці дані потрібні для `docs/` і рішень щодо апаратного декодування:
+```bash
+sw_vers; sysctl -n machdep.cpu.brand_string; system_profiler SPDisplaysDataType | grep -E 'Chipset|Metal'
+```
+
+Апаратні декодери, які бачить FFmpeg (очікується `videotoolbox`):
+```bash
+source third_party/ffmpeg/env.sh && ffprobe -hide_banner -hwaccels
+```
+
+## 3. Перевірки
+
+У кожному новому терміналі спершу:
+```bash
+source third_party/ffmpeg/env.sh
+```
+
+Форматування, clippy, тести:
+```bash
+./scripts/check.sh
+```
+
+Вікно і GPU (очікується backend `Metal`, синє вікно закривається через 5 с або клавішею Esc):
+```bash
+cargo run -p hikview-render --example window -- --seconds 5
+```
+
+Відкриття і декодування відеофайлу (будь-який запис H.264 або H.265, наприклад експортований з реєстратора):
+```bash
+cargo run --release -p hikview-stream --example ffmpeg_info -- /шлях/до/файлу.mp4 --frames 300
+```
+
+Те саме з реєстратора по RTSP. Щоб пароль не потрапив в історію shell, введіть його окремо:
+```bash
+read -rs HIK_PASS
+```
+Субпотік каналу 1:
+```bash
+cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK_PASS@IP:554/Streaming/Channels/102" --frames 300
+```
+Основний потік каналу 1 (програмне декодування, 1 і 4 потоки декодера):
+```bash
+cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK_PASS@IP:554/Streaming/Channels/101" --frames 300
+```
+```bash
+cargo run --release -p hikview-stream --example ffmpeg_info -- "rtsp://USER:$HIK_PASS@IP:554/Streaming/Channels/101" --frames 300 --threads 4
+```
+`USER` і `IP` замініть на свої. Пароль у виводі прикладу маскується (`***`).
+
+## 4. Що надіслати у звіті
+
+- Вивід команди з розділу 2.
+- Останні рядки `./scripts/build-ffmpeg.sh` і вивід `ffprobe -hwaccels`.
+- Результат `./scripts/check.sh` (пройшов чи текст помилки).
+- Повний вивід обох прикладів.
+
+Перед надсиланням переконайтеся, що у виводі немає пароля, а IP-адреси, якщо потрібно, замініть.
+
+## 5. Можливі проблеми
+
+| Симптом | Що зробити |
+|---|---|
+| `Unable to find libclang` під час збірки `ffmpeg-sys-next` | `export LIBCLANG_PATH="$(xcode-select -p)/usr/lib"` (для Command Line Tools це `/Library/Developer/CommandLineTools/usr/lib`) |
+| `Could not find ffmpeg with pkg-config` або помилки лінкування FFmpeg | Не виконано `source third_party/ffmpeg/env.sh` у цьому терміналі |
+| `Library not loaded: .../libavcodec...dylib` під час запуску | Теку `third_party/ffmpeg` переміщено або перезібрано в інше місце: перезапустіть `./scripts/build-ffmpeg.sh` |
+| `Контрольна сума ... не збігається` | Архів завантажився пошкодженим: скрипт його видалив, запустіть ще раз |
+| `Connection refused` / `timed out` для RTSP | Перевірте IP, порт 554 і доступ з Mac до реєстратора |
+| `401 Unauthorized` для RTSP | Логін або пароль; користувачу реєстратора потрібен дозвіл на live-перегляд |

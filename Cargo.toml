@@ -23,7 +23,8 @@ rust-version = "1.95"
 # FFmpeg. Мінорна версія крейта відповідає мінорній версії FFmpeg, і між мінорними
 # версіями бувають несумісні зміни, тому фіксуємо 9.1.x. Підтримує FFmpeg від 3.4 до 9.1
 # (версія FFmpeg визначається автоматично). Крейт у режимі підтримки, активний.
-ffmpeg-next = "~9.1"
+# Мінімальна збірка FFmpeg (scripts/build-ffmpeg.sh) не має avfilter і avdevice, тому їх вимкнено.
+ffmpeg-next = { version = "~9.1", default-features = false, features = ["codec", "format", "software-scaling", "software-resampling"] }
 
 # Вікно, рендер, інтерфейс. egui 0.38 зібрано під wgpu 30 і winit 0.30, тому беремо їх,
 # а не новіші wgpu 31 і winit 0.31 (остання ще в бета-версії).
@@ -52,8 +53,16 @@ arc-swap = "1"
 # Звук live.
 cpal = "0.18"
 
+# Блокуюче очікування async-викликів wgpu у прикладах.
+pollster = "1"
+
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
+
+# Залежності зафіксовано наперед (Фаза 0); крейти підключатимуть їх поступово.
+# Прибрати, коли всі будуть використані.
+[workspace.lints.cargo]
+unused_workspace_dependencies = "allow"

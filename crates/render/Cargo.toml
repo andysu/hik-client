@@ -9,5 +9,10 @@ rust-version.workspace = true
 
 [dependencies]
 
+[dev-dependencies]
+winit.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
+
 [lints]
 workspace = true

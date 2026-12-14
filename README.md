@@ -265,7 +265,11 @@ hikview/
 ├── app/                       # winit + egui, режими, керування, точка входу
 ├── tools/
 │   └── probe/                 # консольна утиліта для замірів (RTSP → декодування → метрики)
+├── scripts/
+│   ├── check.sh               # обов'язкові перевірки: fmt, clippy, тести
+│   └── build-ffmpeg.sh        # мінімальна збірка FFmpeg у third_party/ffmpeg
 └── docs/
+    ├── macos-dev.md           # збірка і перевірка на Intel Mac
     ├── hikvision-notes.md     # зафіксовані особливості конкретних моделей
     └── perf-results.md        # результати замірів
 ```
@@ -273,6 +277,15 @@ hikview/
 ## 10. Збірка
 
 Основна складність це FFmpeg під три ОС. Першою цільовою ОС розробки і тестування обрано macOS, Linux і Windows підключаються після неї.
+
+Перевірочні приклади Фази 0 (потрібен `source third_party/ffmpeg/env.sh`):
+```bash
+cargo run --release -p hikview-stream --example ffmpeg_info -- <файл або rtsp://...> [--frames N] [--threads N]
+```
+```bash
+cargo run -p hikview-render --example window -- --seconds 5
+```
+Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md).
 
 Перевірки перед комітом (форматування, clippy, тести):
 ```bash
