@@ -361,7 +361,19 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
 </CMSearchDescription>`, searchID, trackID, startStr, endStr, pageSize, position)
 
 		var res cmSearchResultXML
-		if _, err := c.doXML(ctx, http.MethodPost, "/ISAPI/ContentMgmt/search", []byte(reqXML), &res); err != nil {
+		status, err := c.doXML(ctx, http.MethodPost, "/ISAPI/ContentMgmt/search", []byte(reqXML), &res)
+		if err != nil && page == 0 && status == http.StatusInternalServerError {
+			select {
+			case <-time.After(250 * time.Millisecond):
+				status, err = c.doXML(ctx, http.MethodPost, "/ISAPI/ContentMgmt/search", []byte(reqXML), &res)
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if err != nil {
+			if len(all) > 0 {
+				return all, nil
+			}
 			return nil, err
 		}
 

@@ -196,3 +196,44 @@ func TestISAPIUnauthorized(t *testing.T) {
 		t.Fatalf("expected ErrUnauthorized, got %v", err)
 	}
 }
+
+func TestSearchRecordingsPartialOnPageError(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		w.Header().Set("Content-Type", "application/xml")
+		if calls == 1 {
+			_, _ = io.WriteString(w, `<CMSearchResult>
+  <responseStatusStrg>MORE</responseStatusStrg>
+  <numOfMatches>2</numOfMatches>
+  <matchList>
+    <searchMatchItem>
+      <trackID>501</trackID>
+      <timeSpan><startTime>2026-12-14T08:00:00Z</startTime><endTime>2026-12-14T08:10:00Z</endTime></timeSpan>
+      <mediaSegmentDescriptor><contentType>video</contentType><playbackURI>rtsp://192.168.1.10/Streaming/tracks/501</playbackURI></mediaSegmentDescriptor>
+    </searchMatchItem>
+  </matchList>
+</CMSearchResult>`)
+			return
+		}
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, `<ResponseStatus><statusCode>3</statusCode><subStatusCode>deviceError</subStatusCode></ResponseStatus>`)
+	}))
+	defer srv.Close()
+
+	u, _ := url.Parse(srv.URL)
+	port, _ := strconv.Atoi(u.Port())
+	client := NewClient(model.Device{
+		Host: u.Hostname(), HTTPPort: port, Username: "admin", Password: "pw",
+	})
+
+	start := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+	end := time.Date(2026, 12, 14, 23, 59, 59, 0, time.UTC)
+	segs, err := client.SearchRecordings(context.Background(), 5, start, end)
+	if err != nil {
+		t.Fatalf("expected partial segments instead of error, got %v", err)
+	}
+	if len(segs) != 1 || segs[0].TrackID != 501 {
+		t.Fatalf("unexpected segments: %+v", segs)
+	}
+}
