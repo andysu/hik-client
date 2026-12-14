@@ -337,7 +337,7 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
 	startStr := start.UTC().Format("2006-01-02T15:04:05Z")
 	endStr := end.UTC().Format("2006-01-02T15:04:05Z")
 
-	var all []RecordingSegment
+	all := make([]RecordingSegment, 0)
 	position := 0
 	const pageSize = 40
 	const maxPages = 50
