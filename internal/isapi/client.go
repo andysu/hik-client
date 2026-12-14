@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/andysu/hik-client/internal/model"
+	"github.com/google/uuid"
 )
 
 // ErrUnauthorized is returned when device credentials are rejected.
@@ -338,16 +339,17 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
 
 	var all []RecordingSegment
 	position := 0
-	const pageSize = 100
-	const maxPages = 20
+	const pageSize = 40
+	const maxPages = 50
+	searchID := uuid.NewString()
 
 	for page := 0; page < maxPages; page++ {
 		reqXML := fmt.Sprintf(`<?xml version="1.0" encoding="utf-8"?>
 <CMSearchDescription>
-  <searchID>hik-client-%d</searchID>
-  <trackIDList>
+  <searchID>%s</searchID>
+  <trackList>
     <trackID>%d</trackID>
-  </trackIDList>
+  </trackList>
   <timeSpanList>
     <timeSpan>
       <startTime>%s</startTime>
@@ -356,7 +358,10 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
   </timeSpanList>
   <maxResults>%d</maxResults>
   <searchResultPostion>%d</searchResultPostion>
-</CMSearchDescription>`, time.Now().UnixNano(), trackID, startStr, endStr, pageSize, position)
+  <metadataList>
+    <metadataDescriptor>//recordType.meta.std-cgi.com</metadataDescriptor>
+  </metadataList>
+</CMSearchDescription>`, searchID, trackID, startStr, endStr, pageSize, position)
 
 		var res cmSearchResultXML
 		if _, err := c.doXML(ctx, http.MethodPost, "/ISAPI/ContentMgmt/search", []byte(reqXML), &res); err != nil {

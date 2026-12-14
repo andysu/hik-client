@@ -83,6 +83,11 @@ func newMockHikServer(t *testing.T, expectedUser, expectedPass string) (*httptes
 </InputProxyChannelList>`)
 
 		case r.Method == http.MethodPost && r.URL.Path == "/ISAPI/ContentMgmt/search":
+			rawReq, _ := io.ReadAll(r.Body)
+			if !strings.Contains(string(rawReq), "<trackList>") {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
 			searchCalls++
 			if searchCalls == 1 {
 				_, _ = io.WriteString(w, `<CMSearchResult>
