@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -75,9 +77,45 @@ func NewServer(s *store.Store, m MediaStreamer) *Server {
 	return srv
 }
 
-// Handler returns the root HTTP handler.
+// Handler returns the root HTTP handler wrapped with request logging.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, "/api/") {
+			s.mux.ServeHTTP(w, r)
+			return
+		}
+		start := time.Now()
+		lrw := &loggingResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		s.mux.ServeHTTP(lrw, r)
+		log.Printf("[http] %s %s -> %d (%s)", r.Method, r.URL.RequestURI(), lrw.status, time.Since(start).Round(time.Millisecond))
+	})
+}
+
+type loggingResponseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *loggingResponseWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *loggingResponseWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *loggingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if h, ok := w.ResponseWriter.(http.Hijacker); ok {
+		return h.Hijack()
+	}
+	return nil, nil, errors.New("hijacker not supported")
+}
+
+func (w *loggingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 // MountStatic serves the built Web UI from dir with index.html fallback for non-API routes.
@@ -359,6 +397,7 @@ func (s *Server) handleSearchRecordings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if err != nil {
+		log.Printf("[api] search failed device=%d channel=%d: %v", id, req.ChannelNo, err)
 		writeError(w, http.StatusBadGateway, err.Error())
 		return
 	}

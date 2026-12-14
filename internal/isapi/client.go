@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"sort"
 	"strconv"
@@ -361,8 +362,11 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
 </CMSearchDescription>`, searchID, trackID, startStr, endStr, pageSize, position)
 
 		var res cmSearchResultXML
+		log.Printf("[isapi] search device=%s track=%d page=%d pos=%d range=%s..%s",
+			c.device.Host, trackID, page, position, startStr, endStr)
 		status, err := c.doXML(ctx, http.MethodPost, "/ISAPI/ContentMgmt/search", []byte(reqXML), &res)
 		if err != nil && page == 0 && status == http.StatusInternalServerError {
+			log.Printf("[isapi] search retry after 500 device=%s track=%d: %v", c.device.Host, trackID, err)
 			select {
 			case <-time.After(250 * time.Millisecond):
 				status, err = c.doXML(ctx, http.MethodPost, "/ISAPI/ContentMgmt/search", []byte(reqXML), &res)
@@ -371,11 +375,15 @@ func (c *Client) SearchRecordings(ctx context.Context, channelNo int, start, end
 			}
 		}
 		if err != nil {
+			log.Printf("[isapi] search error device=%s track=%d page=%d status=%d: %v",
+				c.device.Host, trackID, page, status, err)
 			if len(all) > 0 {
 				return all, nil
 			}
 			return nil, err
 		}
+		log.Printf("[isapi] search ok device=%s track=%d page=%d statusStr=%s matches=%d items=%d",
+			c.device.Host, trackID, page, res.ResponseStatusStrg, res.NumOfMatches, len(res.MatchList.Items))
 
 		for _, item := range res.MatchList.Items {
 			all = append(all, RecordingSegment{
