@@ -26,7 +26,9 @@
 - `internal/config/config.go` — завантаження конфігурації зі змінних середовища (`HIK_LISTEN_ADDR`, `HIK_DB_PATH`).
 - `internal/model/device.go` — доменні моделі `Device`, `DeviceInput`, `Channel` та валідація параметрів.
 - `internal/store/sqlite.go` — SQLite-сховище (`modernc.org/sqlite`), міграції таблиць `devices` і `channels`, CRUD-операції.
-- `internal/api/server.go` — REST API (`/api/health`, `/api/devices`, `/api/devices/{id}`, `/api/devices/{id}/channels`).
+- `internal/isapi/digest.go` — HTTP Digest Auth (MD5 / SHA-256) та Basic Auth для ISAPI-запитів.
+- `internal/isapi/client.go` — ISAPI-клієнт (`deviceInfo`, аналогові/IP канали, пошук архіву, завантаження кліпів, PTZ).
+- `internal/api/server.go` — REST API (`/api/health`, `/api/devices`, `/api/devices/{id}`, `/channels`, `/info`, `/sync`, `/search`, `/ptz`).
 - `go.mod` / `go.sum` — залежності Go-модуля.
 - `README.md` — документація проекту, опис стеку, структури та інструкцій.
 - `TODO.md` — єдиний план розробки та статус виконання фаз.

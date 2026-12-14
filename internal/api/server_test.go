@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/andysu/hik-client/internal/isapi"
 	"github.com/andysu/hik-client/internal/model"
 	"github.com/andysu/hik-client/internal/store"
 )
@@ -148,5 +150,84 @@ func TestDevicesValidationErrors(t *testing.T) {
 	srv.Handler().ServeHTTP(rec, req)
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400, got %d", rec.Code)
+	}
+}
+
+type stubISAPIClient struct{}
+
+func (stubISAPIClient) GetDeviceInfo(_ context.Context) (isapi.DeviceInfo, error) {
+	return isapi.DeviceInfo{Model: "DS-7116HQHI", DeviceName: "Main DVR"}, nil
+}
+
+func (stubISAPIClient) ListChannels(_ context.Context) ([]model.Channel, error) {
+	return []model.Channel{
+		{ChannelNo: 1, Name: "Cam 1", Enabled: true, MainStreamID: 101, SubStreamID: 102},
+		{ChannelNo: 2, Name: "Cam 2", Enabled: true, MainStreamID: 201, SubStreamID: 202},
+	}, nil
+}
+
+func (stubISAPIClient) SearchRecordings(_ context.Context, _ int, _, _ time.Time) ([]isapi.RecordingSegment, error) {
+	return []isapi.RecordingSegment{
+		{TrackID: 101, StartTime: "2026-12-14T08:00:00Z", EndTime: "2026-12-14T08:30:00Z", PlaybackURI: "rtsp://example/101"},
+	}, nil
+}
+
+func (stubISAPIClient) ControlPTZ(_ context.Context, _, _, _, _ int) error {
+	return nil
+}
+
+func TestDeviceISAPIEndpoints(t *testing.T) {
+	srv, st := setupTestServer(t)
+	srv.newISAPIClient = func(_ model.Device) ISAPIClient {
+		return stubISAPIClient{}
+	}
+
+	dev, err := st.CreateDevice(context.Background(), model.DeviceInput{
+		Name:       "HQHI",
+		Host:       "192.168.1.20",
+		HTTPPort:   80,
+		RTSPPort:   554,
+		Username:   "admin",
+		Password:   "pass",
+		DeviceType: "dvr",
+	})
+	if err != nil {
+		t.Fatalf("CreateDevice() error = %v", err)
+	}
+
+	// Info
+	req := httptest.NewRequest(http.MethodGet, "/api/devices/1/info", nil)
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "DS-7116HQHI") {
+		t.Fatalf("unexpected info response: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Sync channels
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/1/sync", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	saved, err := st.ListChannels(context.Background(), dev.ID)
+	if err != nil || len(saved) != 2 {
+		t.Fatalf("expected 2 synced channels, got %d (err=%v)", len(saved), err)
+	}
+
+	// Search recordings
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/1/search", strings.NewReader(`{"channel_no":1,"start":"2026-12-14T08:00:00Z","end":"2026-12-14T09:00:00Z"}`))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "rtsp://example/101") {
+		t.Fatalf("unexpected search response: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// PTZ
+	req = httptest.NewRequest(http.MethodPost, "/api/devices/1/ptz", strings.NewReader(`{"channel_no":1,"pan":50,"tilt":0,"zoom":0}`))
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ptz failed: %d %s", rec.Code, rec.Body.String())
 	}
 }
