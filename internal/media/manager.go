@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -38,6 +39,7 @@ type Manager struct {
 	sessions map[string]*StreamSession
 	webrtc   *pion.API
 	iceCfg   pion.Configuration
+	lookPath func(string) (string, error)
 }
 
 // NewManager initializes a media Manager backed by go2rtc packages.
@@ -55,6 +57,7 @@ func NewManager() (*Manager, error) {
 			},
 			SDPSemantics: pion.SDPSemanticsUnifiedPlanWithFallback,
 		},
+		lookPath: exec.LookPath,
 	}, nil
 }
 
@@ -173,14 +176,21 @@ func (s *StreamSession) attachConsumer(cons core.Consumer) error {
 
 	if matched == 0 {
 		var srcCodecs []string
+		hasAudio := false
 		for _, pm := range s.conn.GetMedias() {
 			if pm.Direction == core.DirectionRecvonly {
+				if pm.Kind == core.KindAudio {
+					hasAudio = true
+				}
 				for _, c := range pm.Codecs {
 					srcCodecs = append(srcCodecs, c.Name)
 				}
 			}
 		}
-		return fmt.Errorf("no compatible media tracks (source codecs: %v)", srcCodecs)
+		return &IncompatibleTracksError{
+			SourceCodecs: srcCodecs,
+			HasAudio:     hasAudio,
+		}
 	}
 
 	s.consumers[cons] = struct{}{}
@@ -336,6 +346,15 @@ func (m *Manager) StreamMSE(ctx context.Context, streamKey, rtspURL, codecs stri
 
 	sess := m.getOrCreateSession(streamKey, rtspURL)
 	if err := sess.attachConsumer(cons); err != nil {
+		var incompat *IncompatibleTracksError
+		if errors.As(err, &incompat) && incompat.HasH265() && !clientSupportsHEVC(codecs) {
+			sess.detachConsumer(cons)
+			ffmpegPath, lpErr := m.lookPath("ffmpeg")
+			if lpErr != nil {
+				return fmt.Errorf("source stream uses H.265/HEVC which this browser does not support in MSE; install ffmpeg on the server for automatic H.264 transcoding (source codecs: %v)", incompat.SourceCodecs)
+			}
+			return streamFFmpegMSE(ctx, ffmpegPath, rtspURL, incompat.HasAudio, wsConn)
+		}
 		return err
 	}
 	defer sess.detachConsumer(cons)

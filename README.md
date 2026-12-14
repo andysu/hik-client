@@ -31,6 +31,7 @@
 - `internal/isapi/events.go` — потоковий клієнт `/ISAPI/Event/notification/alertStream` для подій руху та тривог.
 - `internal/media/rtsp_url.go` — формування Hikvision RTSP URL для Live (`main`/`sub`) і Playback та підстановка облікових даних.
 - `internal/media/manager.go` — медіа-менеджер на базі пакетів `go2rtc` (`pkg/rtsp`, `pkg/webrtc`, `pkg/mp4`): спільні RTSP-сесії, WebRTC SDP exchange, WebSocket MSE/fMP4 та HTTP MP4 експорт.
+- `internal/media/transcode.go` — автоматичний fallback-транскодинг `H.265 → H.264` через `ffmpeg` (лише коли браузер не підтримує HEVC у MSE).
 - `internal/api/server.go` — REST/WebSocket/SSE API (`/api/health`, `/api/devices/*`, `/api/alerts/stream`, `/api/streams/webrtc`, `/api/streams/mse`, `/api/streams/mp4`) та роздача статики (`MountStatic`, `MountFS`).
 - `internal/webui/` — опціональне вбудовування `frontend/dist` (`//go:build embed_ui`) через `frontend/embed.go`.
 - `scripts/build-desktop.sh` — крос-компіляція автономних бінарників із вбудованим Web UI для Linux, macOS (Intel / Apple Silicon) та Windows.
@@ -50,7 +51,7 @@
 
 ## Встановлення та запуск
 
-Вимоги: **Go 1.22+** (CGo не потрібен), **Node.js 20+** та **npm** (для Web UI).
+Вимоги: **Go 1.22+** (CGo не потрібен), **Node.js 20+** та **npm** (для Web UI). Опціонально: **ffmpeg** у `PATH` для автоматичного транскодингу H.265 → H.264 у браузерах без підтримки HEVC.
 
 Змінні середовища:
 - `HIK_LISTEN_ADDR` — адреса HTTP-сервера (за замовчуванням `:8080`).
