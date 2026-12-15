@@ -4,32 +4,51 @@ use std::time::Duration;
 
 use hikview_core::rtsp::{self, StreamKind};
 
+/// Найбільше плиток у сітці (4×4).
+pub const MAX_SOURCES: usize = 16;
+
 pub const USAGE: &str = "\
-hikview: перегляд однієї камери
+hikview: перегляд камер у сітці до 16 плиток
 
 Використання:
-  hikview <URL або файл> [опції]
-  hikview --host IP [--port 554] [--user USER] [--channel 1] [--stream sub|main] [опції]
+  hikview <URL або файл> [<URL або файл>...] [опції]
+  hikview --host IP [--port 554] [--user USER] [--channels 1-16 | --channel N]
+          [--stream sub|main] [опції]
 
 Пароль передається змінною середовища HIK_PASS (у URL вказуйте лише користувача).
 
 Опції:
+  --channels LIST     канали через кому і діапазони: 1-8 або 1,3,5-7 (до 16)
+  --channel N         один канал (за замовчуванням 1)
   --hwaccel NAME      апаратне декодування: auto або пристрій FFmpeg (vaapi, videotoolbox,
                       d3d11va...); за помилки — програмне
-  --threads N         потоків програмного декодера (за замовчуванням 1)
+  --threads N         потоків програмного декодера на плитку (за замовчуванням 1)
   --transport T       транспорт RTSP: tcp або udp (за замовчуванням tcp)
   --timeout-ms N      таймаут підключення і читання, мс (за замовчуванням 5000)
-  --loop              файл відтворювати по колу
+  --loop              файли відтворювати по колу
   --fullscreen        відкрити на весь екран
   --seconds N         закрити вікно через N секунд і надрукувати підсумок (для перевірок)
   -h, --help          ця довідка
 
-Клавіші: F або F11, подвійний клік — повний екран; Esc — вийти з повного екрана.";
+Клавіші і миша:
+  клік, стрілки, 1–9        вибрати плитку
+  подвійний клік, Enter     розгорнути вибрану плитку на все вікно і назад
+                            (з однією плиткою подвійний клік — повний екран)
+  F, F11                    повний екран
+  Esc                       з розгорнутої плитки — до сітки, інакше вийти з повного екрана";
+
+/// Джерело плитки.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Spec {
+    /// URL або шлях без пароля.
+    pub source: String,
+    /// Підпис плитки.
+    pub label: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
-    /// URL або шлях без пароля.
-    pub source: String,
+    pub sources: Vec<Spec>,
     pub hwaccel: Option<String>,
     pub threads: usize,
     pub transport: String,
@@ -45,14 +64,15 @@ pub enum Parsed {
 }
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
-    let mut url = None;
+    let mut urls = Vec::new();
     let mut host = None;
     let mut port: u16 = 554;
     let mut user = None;
-    let mut channel: u32 = 1;
+    let mut channels: Option<Vec<u32>> = None;
+    let mut channel: Option<u32> = None;
     let mut kind = StreamKind::Sub;
     let mut out = Args {
-        source: String::new(),
+        sources: Vec::new(),
         hwaccel: None,
         threads: 1,
         transport: "tcp".into(),
@@ -70,7 +90,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             "--host" => host = Some(value("--host")?),
             "--port" => port = number(&value("--port")?, "--port")?,
             "--user" => user = Some(value("--user")?),
-            "--channel" => channel = number(&value("--channel")?, "--channel")?,
+            "--channel" => channel = Some(number(&value("--channel")?, "--channel")?),
+            "--channels" => channels = Some(channel_list(&value("--channels")?)?),
             "--stream" => kind = value("--stream")?.parse()?,
             "--hwaccel" => out.hwaccel = Some(value("--hwaccel")?),
             "--threads" => out.threads = number(&value("--threads")?, "--threads")?,
@@ -88,22 +109,50 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             "--fullscreen" => out.fullscreen = true,
             "--seconds" => out.seconds = Some(number(&value("--seconds")?, "--seconds")?),
             s if s.starts_with('-') => return Err(format!("невідома опція: {s}")),
-            _ if url.is_some() => return Err("вкажіть одне джерело".into()),
-            _ => url = Some(arg),
+            _ => urls.push(arg),
         }
     }
 
-    out.source = match (url, host) {
-        (Some(_), Some(_)) => return Err("вкажіть або URL, або --host, але не обидва".into()),
-        (Some(url), None) => url,
-        (None, Some(host)) => {
-            if channel == 0 {
+    out.sources = match (urls.is_empty(), host) {
+        (false, Some(_)) => return Err("вкажіть або URL і файли, або --host, але не обидва".into()),
+        (false, None) => {
+            if channels.is_some() || channel.is_some() {
+                return Err("--channel і --channels працюють лише з --host".into());
+            }
+            urls.into_iter()
+                .map(|source| Spec {
+                    label: label_for(&source),
+                    source,
+                })
+                .collect()
+        }
+        (true, Some(host)) => {
+            let list = match (channels, channel) {
+                (Some(_), Some(_)) => {
+                    return Err("вкажіть або --channel, або --channels".into());
+                }
+                (Some(list), None) => list,
+                (None, Some(n)) => vec![n],
+                (None, None) => vec![1],
+            };
+            if list.contains(&0) {
                 return Err("номер каналу починається з 1".into());
             }
-            rtsp::live_url(&host, port, user.as_deref(), channel, kind)
+            list.into_iter()
+                .map(|n| Spec {
+                    source: rtsp::live_url(&host, port, user.as_deref(), n, kind),
+                    label: format!("Канал {n}"),
+                })
+                .collect()
         }
-        (None, None) => return Err("не вказано джерело (URL, файл або --host)".into()),
+        (true, None) => return Err("не вказано джерело (URL, файл або --host)".into()),
     };
+    if out.sources.len() > MAX_SOURCES {
+        return Err(format!(
+            "джерел {}, а плиток у сітці не більше {MAX_SOURCES}",
+            out.sources.len()
+        ));
+    }
     if out.timeout.is_zero() {
         return Err("--timeout-ms має бути більше 0".into());
     }
@@ -111,6 +160,76 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         return Err("--threads має бути більше 0".into());
     }
     Ok(Parsed::Run(out))
+}
+
+/// Список каналів: `1-8`, `1,3,5-7`. Порядок зберігається, повтори не допускаються.
+fn channel_list(s: &str) -> Result<Vec<u32>, String> {
+    let mut out = Vec::new();
+    for part in s.split(',').map(str::trim) {
+        let (a, b) = match part.split_once('-') {
+            Some((a, b)) => (
+                number::<u32>(a.trim(), "--channels")?,
+                number::<u32>(b.trim(), "--channels")?,
+            ),
+            None => {
+                let n = number(part, "--channels")?;
+                (n, n)
+            }
+        };
+        if a > b {
+            return Err(format!("--channels: діапазон `{part}` спадає"));
+        }
+        if b - a >= MAX_SOURCES as u32 {
+            return Err(format!(
+                "--channels: діапазон `{part}` довший за {MAX_SOURCES}"
+            ));
+        }
+        for n in a..=b {
+            if out.contains(&n) {
+                return Err(format!("--channels: канал {n} повторюється"));
+            }
+            out.push(n);
+        }
+    }
+    Ok(out)
+}
+
+/// Підпис плитки для URL або файлу: «Канал N» для шляху Hikvision, інакше остання частина
+/// шляху або адреса. Логін і пароль з URL у підпис не потрапляють.
+fn label_for(source: &str) -> String {
+    if let Some(n) = rtsp_channel(source) {
+        return format!("Канал {n}");
+    }
+    let rest = match source.split_once("://") {
+        // URL: без схеми, логіна і пароля, без параметрів запиту.
+        Some((_, rest)) => {
+            let rest = rest.split(['?', '#']).next().unwrap_or(rest);
+            let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+            let host = authority.rsplit('@').next().unwrap_or(authority);
+            match path.rsplit('/').find(|s| !s.is_empty()) {
+                Some(tail) => tail.to_string(),
+                None => host.to_string(),
+            }
+        }
+        None => source
+            .rsplit(['/', '\\'])
+            .find(|s| !s.is_empty())
+            .unwrap_or(source)
+            .to_string(),
+    };
+    if rest.is_empty() { source.into() } else { rest }
+}
+
+/// Номер каналу з шляху `/Streaming/Channels/NNN` (101 → 1, 1202 → 12).
+fn rtsp_channel(source: &str) -> Option<u32> {
+    let lower = source.to_ascii_lowercase();
+    let at = lower.find("/streaming/channels/")? + "/streaming/channels/".len();
+    let digits: String = lower[at..]
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let id: u32 = digits.parse().ok()?;
+    (id >= 100).then_some(id / 100)
 }
 
 fn number<T: std::str::FromStr>(s: &str, name: &str) -> Result<T, String> {
@@ -143,16 +262,46 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            a.source,
-            "rtsp://viewer@10.0.0.5:554/Streaming/Channels/301"
+            a.sources,
+            [Spec {
+                source: "rtsp://viewer@10.0.0.5:554/Streaming/Channels/301".into(),
+                label: "Канал 3".into(),
+            }]
         );
         assert!(!a.repeat && !a.fullscreen && a.hwaccel.is_none());
     }
 
     #[test]
-    fn file_with_options() {
+    fn channels_list() {
+        let a = run(&["--host", "h", "--channels", "1,3,5-7"]).unwrap();
+        let urls: Vec<_> = a.sources.iter().map(|s| s.source.as_str()).collect();
+        assert_eq!(
+            urls,
+            [
+                "rtsp://h:554/Streaming/Channels/102",
+                "rtsp://h:554/Streaming/Channels/302",
+                "rtsp://h:554/Streaming/Channels/502",
+                "rtsp://h:554/Streaming/Channels/602",
+                "rtsp://h:554/Streaming/Channels/702",
+            ]
+        );
+        assert_eq!(a.sources[4].label, "Канал 7");
+        assert_eq!(
+            run(&["--host", "h", "--channels", "1-16"])
+                .unwrap()
+                .sources
+                .len(),
+            16
+        );
+        // Без --channel і --channels — канал 1.
+        assert_eq!(run(&["--host", "h"]).unwrap().sources[0].label, "Канал 1");
+    }
+
+    #[test]
+    fn files_with_options() {
         let a = run(&[
-            "clip.mp4",
+            "clips/a.mp4",
+            "rtsp://u@h:554/Streaming/Channels/1202",
             "--loop",
             "--hwaccel",
             "vaapi",
@@ -161,7 +310,16 @@ mod tests {
             "--fullscreen",
         ])
         .unwrap();
-        assert_eq!(a.source, "clip.mp4");
+        let labels: Vec<_> = a.sources.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels, ["a.mp4", "Канал 12"]);
+        // Логін і пароль з URL у підпис не потрапляють.
+        assert_eq!(
+            label_for("rtsp://admin:secret@10.0.0.5:554"),
+            "10.0.0.5:554"
+        );
+        assert_eq!(label_for("rtsp://admin:secret@cam/live/main?x=1"), "main");
+        assert_eq!(label_for("rtsp://u:p@h:554/"), "h:554");
+        assert_eq!(a.sources[0].source, "clips/a.mp4");
         assert!(a.repeat && a.fullscreen);
         assert_eq!(a.hwaccel.as_deref(), Some("vaapi"));
         assert_eq!(a.seconds, Some(5));
@@ -170,14 +328,24 @@ mod tests {
     #[test]
     fn errors() {
         assert!(run(&[]).is_err());
-        assert!(run(&["a.mp4", "b.mp4"]).is_err());
         assert!(run(&["a.mp4", "--host", "h"]).is_err());
+        assert!(run(&["a.mp4", "--channels", "1-4"]).is_err());
         assert!(run(&["--host", "h", "--channel", "0"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "0-3"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "4-1"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "1-17"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "1,1"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "1-9,10-17"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "x"]).is_err());
+        assert!(run(&["--host", "h", "--channel", "2", "--channels", "1-4"]).is_err());
         assert!(run(&["--host", "h", "--stream", "hd"]).is_err());
         assert!(run(&["a.mp4", "--transport", "sctp"]).is_err());
         assert!(run(&["a.mp4", "--threads", "0"]).is_err());
         assert!(run(&["a.mp4", "--timeout-ms", "0"]).is_err());
         assert!(run(&["a.mp4", "--bogus"]).is_err());
+        let many: Vec<String> = (0..17).map(|i| format!("{i}.mp4")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        assert!(run(&many).is_err());
         assert!(run(&["-h"]).is_err());
     }
 }

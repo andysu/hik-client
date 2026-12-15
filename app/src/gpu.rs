@@ -1,9 +1,9 @@
-//! Вікно, поверхня wgpu і рендер кадру.
+//! Вікно, поверхня wgpu, рендер плиток і накладки egui поверх них.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use hikview_render::VideoRenderer;
+use hikview_render::{Rect, VideoRenderer};
 use hikview_stream::{Frame, FrameError};
 use winit::window::Window;
 
@@ -14,6 +14,7 @@ pub struct Gpu {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     renderer: VideoRenderer,
+    egui: egui_wgpu::Renderer,
     adapter: wgpu::AdapterInfo,
 }
 
@@ -42,6 +43,7 @@ impl Gpu {
         }
         surface.configure(&device, &config);
         let renderer = VideoRenderer::new(&device, config.format);
+        let egui = egui_wgpu::Renderer::new(&device, config.format, Default::default());
         Ok(Self {
             window,
             surface,
@@ -49,6 +51,7 @@ impl Gpu {
             queue,
             config,
             renderer,
+            egui,
             adapter: adapter.get_info(),
         })
     }
@@ -69,13 +72,40 @@ impl Gpu {
         self.surface.configure(&self.device, &self.config);
     }
 
-    pub fn upload(&mut self, frame: &Frame) -> Result<(), FrameError> {
-        self.renderer.upload(&self.device, &self.queue, frame)
+    pub fn size(&self) -> (u32, u32) {
+        (self.config.width, self.config.height)
     }
 
-    /// Намалювати кадр. Повертає час очікування вільного буфера поверхні (vsync), якщо
-    /// кадр намальовано.
-    pub fn draw(&mut self) -> Option<Duration> {
+    pub fn upload(&mut self, tile: usize, frame: &Frame) -> Result<(), FrameError> {
+        self.renderer.upload(&self.device, &self.queue, tile, frame)
+    }
+
+    /// Прибрати кадр плитки (показувати порожньою).
+    pub fn clear(&mut self, tile: usize) {
+        self.renderer.clear(tile);
+    }
+
+    /// Намалювати плитки в комірках `cells` і накладку egui (`overlay`, уже тесельовану).
+    /// Повертає час очікування вільного буфера поверхні (vsync), якщо кадр намальовано.
+    pub fn draw(&mut self, cells: &[Rect], mut overlay: Overlay) -> Option<Duration> {
+        // Зміни текстур egui (атлас шрифтів) застосовуються, навіть якщо кадр не намалюється:
+        // наступні кадри покладаються на них.
+        for (id, deltas) in &overlay.textures.set {
+            for delta in deltas {
+                self.egui
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+        }
+        let drawn = self.draw_inner(cells, &overlay);
+        for id in &overlay.textures.free {
+            self.egui.free_texture(id);
+        }
+        // Зміни застосовано; egui перевіряє це при знищенні.
+        overlay.textures.clear();
+        drawn
+    }
+
+    fn draw_inner(&mut self, cells: &[Rect], overlay: &Overlay) -> Option<Duration> {
         let wait_started = Instant::now();
         let acquired = self.surface.get_current_texture();
         let waited = wait_started.elapsed();
@@ -102,9 +132,39 @@ impl Gpu {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        self.renderer
-            .draw(&mut encoder, &view, (self.config.width, self.config.height));
-        self.queue.submit([encoder.finish()]);
+        self.renderer.draw(&mut encoder, &view, cells);
+
+        let screen = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: overlay.pixels_per_point,
+        };
+        let extra = self.egui.update_buffers(
+            &self.device,
+            &self.queue,
+            &mut encoder,
+            &overlay.primitives,
+            &screen,
+        );
+        {
+            let mut pass = encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("overlay"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        resolve_target: None,
+                        depth_slice: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    ..Default::default()
+                })
+                .forget_lifetime();
+            self.egui.render(&mut pass, &overlay.primitives, &screen);
+        }
+        self.queue
+            .submit(extra.into_iter().chain([encoder.finish()]));
         self.window.pre_present_notify();
         self.queue.present(frame);
         if suboptimal {
@@ -112,4 +172,11 @@ impl Gpu {
         }
         Some(waited)
     }
+}
+
+/// Накладка egui для одного кадру: тесельовані фігури і зміни текстур шрифтів.
+pub struct Overlay {
+    pub primitives: Vec<egui::ClippedPrimitive>,
+    pub textures: egui::TexturesDelta,
+    pub pixels_per_point: f32,
 }

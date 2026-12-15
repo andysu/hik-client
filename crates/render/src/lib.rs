@@ -4,5 +4,5 @@ pub mod color;
 pub mod layout;
 mod video;
 
-pub use layout::{Rect, fit};
+pub use layout::{MAX_TILES, Rect, fit, grid, grid_dims};
 pub use video::VideoRenderer;

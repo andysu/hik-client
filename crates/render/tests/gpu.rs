@@ -1,8 +1,8 @@
 //! Рендер кадру в текстуру поза екраном і порівняння пікселів з еталоном на процесорі.
 //! Без GPU тести пропускаються з повідомленням.
 
-use hikview_render::VideoRenderer;
 use hikview_render::color::yuv_to_rgb;
+use hikview_render::{Rect, VideoRenderer, grid};
 use hikview_stream::{ColorMatrix, ColorRange, Frame, PixelFormat, Plane};
 
 struct Gpu {
@@ -67,9 +67,31 @@ fn solid(
 
 /// Намалювати кадр у ціль `tw`×`th` і повернути RGBA-пікселі.
 fn render(g: &Gpu, frame: &Frame, target: wgpu::TextureFormat, tw: u32, th: u32) -> Vec<u8> {
+    let cell = Rect {
+        x: 0,
+        y: 0,
+        w: tw,
+        h: th,
+    };
+    render_tiles(g, &[Some(frame)], &[cell], target, tw, th)
+}
+
+/// Намалювати плитки: кадр `frames[i]` (якщо є) у комірці `cells[i]`.
+fn render_tiles(
+    g: &Gpu,
+    frames: &[Option<&Frame>],
+    cells: &[Rect],
+    target: wgpu::TextureFormat,
+    tw: u32,
+    th: u32,
+) -> Vec<u8> {
     let mut r = VideoRenderer::new(&g.device, target);
-    r.upload(&g.device, &g.queue, frame)
-        .expect("кадр коректний");
+    for (i, frame) in frames.iter().enumerate() {
+        if let Some(frame) = frame {
+            r.upload(&g.device, &g.queue, i, frame)
+                .expect("кадр коректний");
+        }
+    }
     let texture = g.device.create_texture(&wgpu::TextureDescriptor {
         label: None,
         size: wgpu::Extent3d {
@@ -100,7 +122,7 @@ fn render(g: &Gpu, frame: &Frame, target: wgpu::TextureFormat, tw: u32, th: u32)
     let mut enc = g
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-    r.draw(&mut enc, &view, (tw, th));
+    r.draw(&mut enc, &view, cells);
     enc.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {
             texture: &texture,
@@ -201,4 +223,58 @@ fn letterbox_is_black() {
     assert_eq!(pixel(&px, 128, 122, 32), [0, 0, 0]);
     assert_close(pixel(&px, 128, 64, 32), [255, 255, 255], "центр");
     assert_close(pixel(&px, 128, 33, 32), [255, 255, 255], "лівий край кадру");
+}
+
+#[test]
+fn grid_tiles_have_own_frames_and_colors() {
+    let Some(g) = gpu() else {
+        eprintln!("GPU немає: тест пропущено");
+        return;
+    };
+    // 2×2 у 128×64 з проміжком 2: комірки 63×31.
+    let cells = grid(2, 2, 128, 64, 2);
+    assert_eq!(
+        cells[1],
+        Rect {
+            x: 65,
+            y: 0,
+            w: 63,
+            h: 31
+        }
+    );
+    // Однаковий YUV, різний діапазон: різні кольори доводять, що параметри в кожної плитки свої.
+    let yuv = [81, 90, 240];
+    let a = solid(PixelFormat::I420, 32, 16, yuv, ColorRange::Limited, 0);
+    let b = solid(PixelFormat::Nv12, 32, 16, yuv, ColorRange::Full, 0);
+    let c = solid(
+        PixelFormat::I420,
+        16,
+        16,
+        [235, 128, 128],
+        ColorRange::Limited,
+        0,
+    );
+    let px = render_tiles(
+        &g,
+        &[Some(&a), Some(&b), None, Some(&c)],
+        &cells,
+        wgpu::TextureFormat::Rgba8Unorm,
+        128,
+        64,
+    );
+    let centre = |r: Rect| (r.x + r.w / 2, r.y + r.h / 2);
+    let at = |r: Rect| {
+        let (x, y) = centre(r);
+        pixel(&px, 128, x, y)
+    };
+    assert_close(at(cells[0]), expected(yuv, ColorRange::Limited), "плитка 0");
+    assert_close(at(cells[1]), expected(yuv, ColorRange::Full), "плитка 1");
+    assert_eq!(at(cells[2]), [0, 0, 0], "порожня плитка — чорна");
+    assert_close(at(cells[3]), [255, 255, 255], "плитка 3");
+    // Проміжок між плитками — колір тла (0,02 лінійно ≈ 5).
+    assert_close(pixel(&px, 128, 64, 10), [5, 5, 5], "проміжок");
+    // Квадратний кадр у комірці 63×31 (x 65..128): смуги по 16 пікселів зліва і справа
+    // чорні, а не колір тла.
+    assert_eq!(pixel(&px, 128, 70, 48), [0, 0, 0], "смуга в комірці 3");
+    assert_eq!(pixel(&px, 128, 124, 48), [0, 0, 0], "смуга в комірці 3");
 }

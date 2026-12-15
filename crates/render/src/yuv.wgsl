@@ -1,4 +1,5 @@
-// YUV → RGB для одного кадру (NV12 або I420). Коефіцієнти — у `Params` (див. color.rs).
+// YUV → RGB для кадру плитки (NV12 або I420). Коефіцієнти — у `Params` (див. color.rs).
+// `fs_solid` заливає комірку плитки чорним (тло під смугами і порожня плитка).
 
 struct Params {
     // Рядки матриці для R, G, B (xyz), w не використовується.
@@ -61,4 +62,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
         rgb = srgb_to_linear(rgb);
     }
     return vec4<f32>(rgb, 1.0);
+}
+
+@fragment
+fn fs_solid() -> @location(0) vec4<f32> {
+    return vec4<f32>(0.0, 0.0, 0.0, 1.0);
 }

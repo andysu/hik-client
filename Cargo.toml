@@ -35,9 +35,11 @@ ffmpeg-next = { version = "~9.1", default-features = false, features = ["codec",
 # а не новіші wgpu 31 і winit 0.31 (остання ще в бета-версії).
 winit = "0.30"
 wgpu = "30"
-egui = "0.38"
-egui-wgpu = "0.38"
-egui-winit = "0.38"
+# Вбудовані шрифти (у egui 0.38 вони не входять у типові можливості): без них текст — квадратики.
+egui = { version = "0.38", features = ["default_fonts"] }
+# Без буфера обміну, відкриття посилань і WebGL: поки не потрібні, а тягнуть багато крейтів.
+egui-wgpu = { version = "0.38", default-features = false, features = ["macos-window-resize-jitter-fix"] }
+egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
 
 # ISAPI, Hik-Connect, конфіг.
 reqwest = { version = "0.13", default-features = false }

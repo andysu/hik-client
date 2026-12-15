@@ -1,19 +1,22 @@
 //! HikView: нативний клієнт для реєстраторів Hikvision.
 //!
-//! Фаза 3: вікно з відео однієї камери.
-//!   HIK_PASS=... hikview --host IP --user USER --channel 1 --stream sub
-//!   hikview clip.mp4 --loop
+//! Фаза 4: сітка до 16 камер.
+//!   HIK_PASS=... hikview --host IP --user USER --channels 1-16 --stream sub
+//!   hikview a.mp4 b.mp4 c.mp4 --loop
 
 mod args;
 mod gpu;
+mod grid;
+mod tile;
 
+use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use hikview_core::rtsp;
-use hikview_stream::{Frame, FrameSlot, Source, SourceConfig, SourceEvent, StreamInfo};
+use hikview_render::{Rect, grid as grid_cells, grid_dims};
+use hikview_stream::{FrameSlot, SourceEvent};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -22,36 +25,49 @@ use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use args::{Args, Parsed};
-use gpu::Gpu;
+use gpu::{Gpu, Overlay};
+use grid::Dir;
+use tile::{State, Tile};
 
 /// Подвійний клік: два натискання лівої кнопки не далі за цей інтервал.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+/// Пауза між запусками потоків, щоб не навантажувати реєстратор одночасними підключеннями.
+const START_STAGGER: Duration = Duration::from_millis(200);
+/// Зупинити потоки, якщо вікно приховане довше цього (короткі приховування не рвуть сесії).
+const HIDE_PAUSE: Duration = Duration::from_secs(5);
+/// Проміжок між плитками, логічні пікселі.
+const GAP: f64 = 2.0;
+/// Як часто оновлювати накладку без нових кадрів (зворотний відлік, «немає сигналу»).
+const TICK: Duration = Duration::from_millis(500);
 
-/// Події з потоку джерела в головний цикл.
+/// Події з потоків джерел у головний цикл.
 enum UserEvent {
-    /// У слоті новий кадр.
-    Frame,
-    Source(SourceEvent),
+    /// У слоті плитки новий кадр.
+    Frame(usize),
+    /// Подія воркера плитки з номером його запуску.
+    Source(usize, u64, SourceEvent),
 }
 
 struct App {
     args: Args,
-    /// URL з паролем (лише для FFmpeg); для показу — `masked`.
-    url: String,
-    masked: String,
     proxy: EventLoopProxy<UserEvent>,
-    slot: Arc<FrameSlot<Frame>>,
-    source: Option<Source>,
+    tiles: Vec<Tile>,
     gpu: Option<Gpu>,
-    info: Option<StreamInfo>,
-    status: String,
-    last_click: Option<Instant>,
+    egui: egui::Context,
+    selected: usize,
+    /// Плитка, розгорнута на все вікно.
+    maximized: Option<usize>,
+    /// Черга поступового запуску і час наступного запуску.
+    start_queue: VecDeque<usize>,
+    next_start: Instant,
+    /// Вікно приховане (згорнуте) з цього моменту.
+    hidden_since: Option<Instant>,
+    paused: bool,
+    cursor: (f64, f64),
+    last_click: Option<(Instant, Option<usize>)>,
     close_at: Option<Instant>,
-    /// Показано кадрів усього і з моменту останнього оновлення заголовка.
-    shown: u64,
-    shown_since: u64,
     title_at: Instant,
-    fps: f64,
+    next_tick: Instant,
     /// Тривалість перерисовки і очікування буфера поверхні в ній.
     redraw_time: Timing,
     surface_wait: Timing,
@@ -94,40 +110,148 @@ impl Timing {
 }
 
 impl App {
-    fn start_source(&mut self) {
-        let mut cfg = SourceConfig::new(self.url.clone());
-        cfg.hwaccel = self.args.hwaccel.clone();
-        cfg.threads = self.args.threads;
-        cfg.transport = self.args.transport.clone();
-        cfg.timeout = self.args.timeout;
-        // Watchdog має бути довшим за таймаут читання: див. SourceConfig::watchdog.
-        cfg.watchdog = cfg.watchdog.max(self.args.timeout * 2);
-        cfg.repeat = self.args.repeat;
-        let proxy = self.proxy.clone();
-        match Source::spawn(cfg, Arc::clone(&self.slot), move |e| {
-            let _ = proxy.send_event(UserEvent::Source(e));
-        }) {
-            Ok(source) => {
-                self.source = Some(source);
-                self.status = "підключення…".into();
-            }
-            Err(e) => self.status = format!("не вдалося запустити потік джерела: {e}"),
+    fn redraw_window(&self) {
+        if let Some(gpu) = &self.gpu {
+            gpu.window.request_redraw();
         }
     }
 
-    fn update_title(&self) {
-        let Some(gpu) = &self.gpu else { return };
-        let mut parts = vec![self.masked.clone()];
-        if let Some(i) = &self.info {
-            parts.push(format!("{}x{} {}", i.width, i.height, i.codec));
-            parts.push(format!("декодування {}", self.decode_mode()));
-            parts.push(format!("{:.1} к/с", self.fps));
+    /// Стовпців сітки для поточної кількості плиток.
+    fn cols(&self) -> usize {
+        grid_dims(self.tiles.len()).0 as usize
+    }
+
+    /// Комірки плиток у пікселях вікна; при розгорнутій плитці решта — нульові.
+    fn cells(&self) -> Vec<Rect> {
+        let Some(gpu) = &self.gpu else {
+            return Vec::new();
+        };
+        let (w, h) = gpu.size();
+        if let Some(i) = self.maximized {
+            let mut cells = vec![
+                Rect {
+                    x: 0,
+                    y: 0,
+                    w: 0,
+                    h: 0
+                };
+                self.tiles.len()
+            ];
+            cells[i] = Rect { x: 0, y: 0, w, h };
+            return cells;
         }
-        if !self.status.is_empty() {
-            parts.push(self.status.clone());
+        let (cols, rows) = grid_dims(self.tiles.len());
+        let gap = (GAP * gpu.window.scale_factor()).round() as u32;
+        let mut cells = grid_cells(cols, rows, w, h, gap);
+        cells.truncate(self.tiles.len());
+        cells
+    }
+
+    fn visible(&self, i: usize) -> bool {
+        self.maximized.is_none_or(|m| m == i)
+    }
+
+    /// Поставити в чергу запуску плитки, які можна запускати.
+    fn queue_all(&mut self) {
+        self.start_queue = (0..self.tiles.len())
+            .filter(|&i| self.tiles[i].restartable())
+            .collect();
+        for &i in &self.start_queue {
+            self.tiles[i].state = State::Queued;
         }
-        gpu.window
-            .set_title(&format!("HikView — {}", parts.join(" · ")));
+        self.next_start = Instant::now();
+    }
+
+    /// Запустити чергові потоки, чий час настав.
+    fn start_due(&mut self) {
+        let now = Instant::now();
+        while now >= self.next_start {
+            let Some(i) = self.start_queue.pop_front() else {
+                break;
+            };
+            let proxy = self.proxy.clone();
+            self.tiles[i].start(&self.args, move |generation, e| {
+                let _ = proxy.send_event(UserEvent::Source(i, generation, e));
+            });
+            self.next_start = now + START_STAGGER;
+        }
+    }
+
+    fn stop_all(&mut self) {
+        for t in &mut self.tiles {
+            t.stop_async();
+        }
+        for t in &mut self.tiles {
+            t.stop();
+        }
+    }
+
+    fn pause(&mut self) {
+        if self.paused {
+            return;
+        }
+        eprintln!(
+            "вікно приховане довше {} с: потоки зупинено",
+            HIDE_PAUSE.as_secs()
+        );
+        self.paused = true;
+        self.start_queue.clear();
+        self.stop_all();
+        for (i, t) in self.tiles.iter_mut().enumerate() {
+            // Помилку без повторів і кінець файлу лишаємо як є: після паузи їх не запускаємо.
+            if t.restartable() {
+                t.state = State::Paused;
+            }
+            t.last_frame = None;
+            let _ = t.slot.take();
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.clear(i);
+            }
+        }
+    }
+
+    fn resume(&mut self) {
+        self.hidden_since = None;
+        if !self.paused {
+            return;
+        }
+        eprintln!("вікно знову видно: потоки запускаються");
+        self.paused = false;
+        self.queue_all();
+        self.redraw_window();
+    }
+
+    fn set_hidden(&mut self, hidden: bool) {
+        if hidden {
+            self.hidden_since.get_or_insert_with(Instant::now);
+        } else {
+            self.resume();
+        }
+    }
+
+    fn select(&mut self, i: usize) {
+        if i < self.tiles.len() && i != self.selected {
+            self.selected = i;
+            self.update_title();
+            self.redraw_window();
+        }
+    }
+
+    fn toggle_maximized(&mut self) {
+        let next = match self.maximized {
+            Some(_) => None,
+            None => Some(self.selected),
+        };
+        self.set_maximized(next);
+    }
+
+    fn set_maximized(&mut self, maximized: Option<usize>) {
+        self.maximized = maximized;
+        for (i, t) in self.tiles.iter_mut().enumerate() {
+            t.set_hidden(maximized.is_some_and(|m| m != i));
+        }
+        self.update_title();
+        self.redraw_window();
     }
 
     fn toggle_fullscreen(&self) {
@@ -139,64 +263,276 @@ impl App {
         gpu.window.set_fullscreen(next);
     }
 
-    fn redraw(&mut self) {
-        let Some(gpu) = self.gpu.as_mut() else { return };
-        let started = Instant::now();
-        if let Some(stamped) = self.slot.take() {
-            match gpu.upload(&stamped.frame) {
-                Ok(()) => {
-                    self.shown += 1;
-                    self.shown_since += 1;
+    fn update_title(&self) {
+        let Some(gpu) = &self.gpu else { return };
+        let t = &self.tiles[self.selected];
+        let mut parts = Vec::new();
+        if self.tiles.len() > 1 {
+            parts.push(format!("{} плиток", self.tiles.len()));
+        }
+        parts.push(t.spec.label.clone());
+        if let Some(i) = &t.info {
+            parts.push(format!("{}x{} {}", i.width, i.height, i.codec));
+            parts.push(format!("декодування {}", t.decode_mode()));
+            parts.push(format!("{:.1} к/с", t.fps));
+        }
+        gpu.window
+            .set_title(&format!("HikView — {}", parts.join(" · ")));
+    }
+
+    /// Накладка: підписи, стан плиток, рамка вибраної.
+    fn overlay(&self, cells: &[Rect]) -> Overlay {
+        let gpu = self.gpu.as_ref().expect("накладка малюється лише з вікном");
+        let ppp = gpu.window.scale_factor() as f32;
+        let (w, h) = gpu.size();
+        let mut input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(w as f32 / ppp, h as f32 / ppp),
+            )),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(ppp);
+        let now = Instant::now();
+        let many = self.tiles.len() > 1;
+        let output = self.egui.run_ui(input, |ui| {
+            let painter = ui.painter();
+            for (i, (tile, cell)) in self.tiles.iter().zip(cells).enumerate() {
+                if cell.w == 0 || cell.h == 0 {
+                    continue;
                 }
-                Err(e) => eprintln!("кадр відкинуто: {e}"),
+                let r = egui::Rect::from_min_size(
+                    egui::pos2(cell.x as f32 / ppp, cell.y as f32 / ppp),
+                    egui::vec2(cell.w as f32 / ppp, cell.h as f32 / ppp),
+                );
+                let font = egui::FontId::proportional(13.0);
+                // Підпис у лівому нижньому куті на напівпрозорому тлі.
+                let galley = painter.layout_no_wrap(
+                    tile.spec.label.clone(),
+                    font.clone(),
+                    egui::Color32::WHITE,
+                );
+                let pad = egui::vec2(6.0, 3.0);
+                let label = egui::Rect::from_min_size(
+                    egui::pos2(
+                        r.left() + 4.0,
+                        r.bottom() - 4.0 - galley.size().y - 2.0 * pad.y,
+                    ),
+                    galley.size() + 2.0 * pad,
+                );
+                painter.rect_filled(label, 3.0, egui::Color32::from_black_alpha(160));
+                painter.galley(label.min + pad, galley, egui::Color32::WHITE);
+                if let Some(text) = tile.status_text(now) {
+                    painter.text(
+                        r.center(),
+                        egui::Align2::CENTER_CENTER,
+                        text,
+                        font,
+                        egui::Color32::from_gray(220),
+                    );
+                }
+                if many && i == self.selected && self.maximized.is_none() {
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 160, 255)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        });
+        Overlay {
+            primitives: self.egui.tessellate(output.shapes, output.pixels_per_point),
+            textures: output.textures_delta,
+            pixels_per_point: output.pixels_per_point,
+        }
+    }
+
+    fn redraw(&mut self) {
+        if self.gpu.is_none() {
+            return;
+        }
+        let started = Instant::now();
+        for i in 0..self.tiles.len() {
+            if !self.visible(i) {
+                continue;
+            }
+            let Some(stamped) = self.tiles[i].slot.take() else {
+                continue;
+            };
+            let gpu = self.gpu.as_mut().expect("перевірено вище");
+            match gpu.upload(i, &stamped.frame) {
+                Ok(()) => {
+                    let t = &mut self.tiles[i];
+                    t.shown += 1;
+                    t.shown_since += 1;
+                    t.last_frame = Some(started);
+                }
+                Err(e) => eprintln!("{}: кадр відкинуто: {e}", self.tiles[i].spec.label),
             }
         }
-        if let Some(waited) = gpu.draw() {
+        let cells = self.cells();
+        let overlay = self.overlay(&cells);
+        let gpu = self.gpu.as_mut().expect("перевірено вище");
+        if let Some(waited) = gpu.draw(&cells, overlay) {
             self.surface_wait.add(waited);
             self.redraw_time.add(started.elapsed());
         }
         let elapsed = self.title_at.elapsed();
-        // Під час перепідключення к/с не рахуємо: перерисовка старого кадру не є потоком.
-        if elapsed >= Duration::from_secs(1) && self.status.is_empty() {
-            self.fps = self.shown_since as f64 / elapsed.as_secs_f64();
-            self.shown_since = 0;
+        if elapsed >= Duration::from_secs(1) {
+            for t in &mut self.tiles {
+                // Під час перепідключення к/с не рахуємо: перерисовка старого кадру не є потоком.
+                if t.state == State::Running {
+                    t.fps = t.shown_since as f64 / elapsed.as_secs_f64();
+                }
+                t.shown_since = 0;
+            }
             self.title_at = Instant::now();
             self.update_title();
         }
     }
 
-    /// Режим декодування за фактичними кадрами: декодер може не підтримати потік апаратно.
-    fn decode_mode(&self) -> String {
-        let device = self.info.as_ref().and_then(|i| i.hw_device.as_deref());
-        let (hw, sw) = self.source.as_ref().map_or((0, 0), |s| {
-            let st = s.stats();
-            (st.hw_frames.load(Relaxed), st.sw_frames.load(Relaxed))
-        });
-        match (device, hw, sw) {
-            (None, ..) => "програмне".into(),
-            (Some(d), 0, 0) => format!("апаратне ({d}), очікування кадрів"),
-            (Some(d), _, 0) => format!("апаратне ({d})"),
-            (Some(d), 0, _) => format!("програмне ({d} не підтримує потік)"),
-            (Some(d), _, _) => format!("змішане ({d}: апаратних {hw}, програмних {sw})"),
+    fn summary(&self) -> String {
+        let mut lines = Vec::new();
+        let (mut decoded, mut shown, mut dropped, mut reconnects) = (0, 0, 0, 0);
+        for t in &self.tiles {
+            let (f, r) = t.counters();
+            let d = t.dropped_visible();
+            if self.tiles.len() > 1 {
+                lines.push(format!(
+                    "  {}: декодовано {f}, показано {}, відкинуто слотом {d}, \
+                     повторних спроб {r}, декодування {}",
+                    t.spec.label,
+                    t.shown,
+                    t.decode_mode()
+                ));
+            }
+            decoded += f;
+            shown += t.shown;
+            dropped += d;
+            reconnects += r;
+        }
+        let mode = if self.tiles.len() == 1 {
+            format!(", декодування {}", self.tiles[0].decode_mode())
+        } else {
+            String::new()
+        };
+        lines.push(format!(
+            "декодовано кадрів: {decoded}, показано: {shown}, відкинуто слотом: {dropped}{mode}, \
+             повторних спроб підключення: {reconnects}"
+        ));
+        lines.push(format!("перерисовка: {}", self.redraw_time.describe()));
+        lines.push(format!(
+            "очікування буфера екрана: {}",
+            self.surface_wait.describe()
+        ));
+        lines.join("\n")
+    }
+
+    fn key(&mut self, logical: Key, physical: PhysicalKey) {
+        let digit = match physical {
+            PhysicalKey::Code(c) => digit(c),
+            _ => None,
+        };
+        match logical {
+            // F — за фізичною клавішею, щоб працювало на будь-якій розкладці.
+            _ if physical == PhysicalKey::Code(KeyCode::KeyF) => self.toggle_fullscreen(),
+            Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
+            Key::Named(NamedKey::Escape) => {
+                if self.maximized.is_some() {
+                    self.toggle_maximized();
+                } else if let Some(gpu) = &self.gpu {
+                    gpu.window.set_fullscreen(None);
+                }
+            }
+            Key::Named(NamedKey::Enter) if self.tiles.len() > 1 => self.toggle_maximized(),
+            Key::Named(n) if self.maximized.is_none() => {
+                let dir = match n {
+                    NamedKey::ArrowLeft => Dir::Left,
+                    NamedKey::ArrowRight => Dir::Right,
+                    NamedKey::ArrowUp => Dir::Up,
+                    NamedKey::ArrowDown => Dir::Down,
+                    _ => return,
+                };
+                let next = grid::step(self.selected, self.tiles.len(), self.cols(), dir);
+                self.select(next);
+            }
+            _ => {
+                // У розгорнутому режимі цифра перемикає розгорнуту плитку.
+                if let Some(d) = digit.filter(|&d| d < self.tiles.len()) {
+                    self.select(d);
+                    if self.maximized.is_some() {
+                        self.set_maximized(Some(d));
+                    }
+                }
+            }
         }
     }
 
-    fn summary(&self) -> String {
-        let (decoded, reconnects) = self.source.as_ref().map_or((0, 0), |s| {
-            let st = s.stats();
-            (st.frames.load(Relaxed), st.reconnects.load(Relaxed))
-        });
-        format!(
-            "декодовано кадрів: {decoded}, показано: {}, відкинуто слотом: {}, декодування {}, \
-             повторних спроб підключення: {reconnects}\n\
-             перерисовка: {}\nочікування буфера екрана: {}",
-            self.shown,
-            self.slot.dropped(),
-            self.decode_mode(),
-            self.redraw_time.describe(),
-            self.surface_wait.describe()
-        )
+    fn click(&mut self) {
+        let now = Instant::now();
+        let cells = self.cells();
+        let hit = grid::hit(&cells, self.tiles.len(), self.cursor.0, self.cursor.1);
+        let double = self
+            .last_click
+            .is_some_and(|(t, tile)| now - t <= DOUBLE_CLICK && tile == hit);
+        if double {
+            self.last_click = None;
+            if self.tiles.len() > 1 {
+                if hit.is_some() {
+                    self.toggle_maximized();
+                }
+            } else {
+                self.toggle_fullscreen();
+            }
+        } else {
+            self.last_click = Some((now, hit));
+            if let Some(i) = hit {
+                self.select(i);
+            }
+        }
     }
+
+    /// Найближчий момент, коли циклу треба прокинутися без подій.
+    fn next_wake(&self) -> Option<Instant> {
+        let mut at = self.close_at;
+        let mut earliest = |t: Instant| at = Some(at.map_or(t, |a| a.min(t)));
+        if !self.start_queue.is_empty() {
+            earliest(self.next_start);
+        }
+        if let Some(h) = self.hidden_since
+            && !self.paused
+        {
+            earliest(h + HIDE_PAUSE);
+        }
+        // Накладка змінюється з часом: зворотний відлік і «немає сигналу».
+        if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
+            earliest(self.next_tick);
+        }
+        at
+    }
+}
+
+/// Цифри 1–9 (основний ряд і цифровий блок) → індекс плитки 0–8.
+fn digit(code: KeyCode) -> Option<usize> {
+    use KeyCode::*;
+    let n = match code {
+        Digit1 | Numpad1 => 1,
+        Digit2 | Numpad2 => 2,
+        Digit3 | Numpad3 => 3,
+        Digit4 | Numpad4 => 4,
+        Digit5 | Numpad5 => 5,
+        Digit6 | Numpad6 => 6,
+        Digit7 | Numpad7 => 7,
+        Digit8 | Numpad8 => 8,
+        Digit9 | Numpad9 => 9,
+        _ => return None,
+    };
+    Some(n - 1)
 }
 
 impl ApplicationHandler<UserEvent> for App {
@@ -218,82 +554,57 @@ impl ApplicationHandler<UserEvent> for App {
             Ok(gpu) => {
                 eprintln!("{}", gpu.describe());
                 self.gpu = Some(gpu);
-                self.start_source();
+                self.queue_all();
+                self.start_due();
                 self.update_title();
-                if let Some(gpu) = &self.gpu {
-                    gpu.window.request_redraw();
-                }
+                self.redraw_window();
             }
             Err(e) => {
                 self.error = Some(format!("вікно або GPU: {e}"));
                 event_loop.exit();
             }
         }
-        if let Some(at) = self.close_at {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(at));
-        }
     }
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Frame => {
-                if let Some(gpu) = &self.gpu {
-                    gpu.window.request_redraw();
+            UserEvent::Frame(i) => {
+                if self.visible(i) {
+                    self.redraw_window();
                 }
             }
-            UserEvent::Source(SourceEvent::Connecting { attempt }) => {
-                self.status = if attempt > 1 {
-                    format!("підключення, спроба {attempt}…")
-                } else {
-                    "підключення…".into()
-                };
-                self.update_title();
-            }
-            UserEvent::Source(SourceEvent::Opened(info)) => {
-                eprintln!(
-                    "відкрито: {}x{} {}, апаратний пристрій: {}",
-                    info.width,
-                    info.height,
-                    info.codec,
-                    info.hw_device.as_deref().unwrap_or("немає")
-                );
-                self.info = Some(info);
-                self.status = "очікування кадру…".into();
-                self.update_title();
-            }
-            UserEvent::Source(SourceEvent::Running) => {
-                // Рахувати к/с заново від першого кадру нового сеансу.
-                self.shown_since = 0;
-                self.title_at = Instant::now();
-                self.status.clear();
-                self.update_title();
-            }
-            UserEvent::Source(SourceEvent::Retrying {
-                error,
-                attempt,
-                delay,
-            }) => {
-                eprintln!(
-                    "помилка джерела: {error}; спроба {attempt}, наступна через {:.1} с",
-                    delay.as_secs_f64()
-                );
-                // Кадр у вікні застарів: показуємо, що потік зупинився.
-                self.fps = 0.0;
-                self.status = format!(
-                    "перепідключення через {:.0} с: {error}",
-                    delay.as_secs_f64().ceil()
-                );
-                self.update_title();
-            }
-            UserEvent::Source(SourceEvent::Failed(e)) => {
-                eprintln!("помилка джерела: {e}");
-                self.fps = 0.0;
-                self.status = format!("помилка: {e}");
-                self.update_title();
-            }
-            UserEvent::Source(SourceEvent::Ended) => {
-                self.status = "кінець файлу".into();
-                self.update_title();
+            UserEvent::Source(i, generation, event) => {
+                // Подія від воркера, зупиненого паузою, що прийшла пізніше.
+                if self.paused || generation != self.tiles[i].generation {
+                    return;
+                }
+                let label = &self.tiles[i].spec.label;
+                match &event {
+                    SourceEvent::Opened(info) => eprintln!(
+                        "{label}: відкрито {}x{} {}, апаратний пристрій: {}",
+                        info.width,
+                        info.height,
+                        info.codec,
+                        info.hw_device.as_deref().unwrap_or("немає")
+                    ),
+                    SourceEvent::Retrying {
+                        error,
+                        attempt,
+                        delay,
+                    } => eprintln!(
+                        "{label}: помилка джерела: {error}; спроба {attempt}, наступна через {:.1} с",
+                        delay.as_secs_f64()
+                    ),
+                    SourceEvent::Failed(e) => eprintln!("{label}: помилка джерела: {e}"),
+                    _ => {}
+                }
+                self.tiles[i].apply(event);
+                if i == self.selected {
+                    self.update_title();
+                }
+                if self.visible(i) {
+                    self.redraw_window();
+                }
             }
         }
     }
@@ -302,11 +613,14 @@ impl ApplicationHandler<UserEvent> for App {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
+                // Розмір 0×0 — згорнуте вікно (Windows).
+                self.set_hidden(size.width == 0 || size.height == 0);
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.resize(size.width, size.height);
                     gpu.window.request_redraw();
                 }
             }
+            WindowEvent::Occluded(hidden) => self.set_hidden(hidden),
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::KeyboardInput {
                 event:
@@ -318,38 +632,41 @@ impl ApplicationHandler<UserEvent> for App {
                         ..
                     },
                 ..
-            } => match logical_key {
-                // F — за фізичною клавішею, щоб працювало на будь-якій розкладці.
-                _ if physical_key == PhysicalKey::Code(KeyCode::KeyF) => self.toggle_fullscreen(),
-                Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
-                Key::Named(NamedKey::Escape) => {
-                    if let Some(gpu) = &self.gpu {
-                        gpu.window.set_fullscreen(None);
-                    }
-                }
-                _ => {}
-            },
+            } => self.key(logical_key, physical_key),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor = (position.x, position.y);
+            }
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => {
-                let now = Instant::now();
-                if self.last_click.is_some_and(|t| now - t <= DOUBLE_CLICK) {
-                    self.last_click = None;
-                    self.toggle_fullscreen();
-                } else {
-                    self.last_click = Some(now);
-                }
-            }
+            } => self.click(),
             _ => {}
         }
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.close_at.is_some_and(|at| Instant::now() >= at) {
+        let now = Instant::now();
+        if self.close_at.is_some_and(|at| now >= at) {
             event_loop.exit();
+            return;
         }
+        if self.hidden_since.is_some_and(|h| now >= h + HIDE_PAUSE) {
+            self.pause();
+        }
+        if !self.paused {
+            self.start_due();
+        }
+        if now >= self.next_tick {
+            self.next_tick = now + TICK;
+            if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
+                self.redraw_window();
+            }
+        }
+        event_loop.set_control_flow(match self.next_wake() {
+            Some(at) => ControlFlow::WaitUntil(at),
+            None => ControlFlow::Wait,
+        });
     }
 }
 
@@ -367,17 +684,14 @@ fn main() -> ExitCode {
     };
 
     let password = std::env::var("HIK_PASS").ok().filter(|p| !p.is_empty());
-    let url = match &password {
-        Some(p) => rtsp::with_password(&args.source, p),
-        None => args.source.clone(),
-    };
     if password.is_some()
-        && hikview_stream::source::is_rtsp(&args.source)
-        && !rtsp::has_user(&args.source)
+        && args
+            .sources
+            .iter()
+            .any(|s| hikview_stream::source::is_rtsp(&s.source) && !rtsp::has_user(&s.source))
     {
         eprintln!("увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL)");
     }
-    let masked = rtsp::mask_url(&url);
 
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
@@ -386,34 +700,46 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    // Перерисовка лише за подіями: новий кадр, зміна розміру.
+    // Перерисовка за подіями: нові кадри, зміна розміру, таймер накладки.
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let slot = {
-        let proxy = proxy.clone();
-        Arc::new(FrameSlot::with_notify(move || {
-            let _ = proxy.send_event(UserEvent::Frame);
-        }))
-    };
+    let tiles = args
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let url = match &password {
+                Some(p) => rtsp::with_password(&spec.source, p),
+                None => spec.source.clone(),
+            };
+            let proxy = proxy.clone();
+            let slot = Arc::new(FrameSlot::with_notify(move || {
+                let _ = proxy.send_event(UserEvent::Frame(i));
+            }));
+            Tile::new(spec.clone(), url, slot)
+        })
+        .collect();
     let close_at = args
         .seconds
         .map(|s| Instant::now() + Duration::from_secs(s));
+    let now = Instant::now();
     let mut app = App {
         args,
-        url,
-        masked,
         proxy,
-        slot,
-        source: None,
+        tiles,
         gpu: None,
-        info: None,
-        status: String::new(),
+        egui: egui::Context::default(),
+        selected: 0,
+        maximized: None,
+        start_queue: VecDeque::new(),
+        next_start: now,
+        hidden_since: None,
+        paused: false,
+        cursor: (0.0, 0.0),
         last_click: None,
         close_at,
-        shown: 0,
-        shown_since: 0,
-        title_at: Instant::now(),
-        fps: 0.0,
+        title_at: now,
+        next_tick: now,
         redraw_time: Timing::default(),
         surface_wait: Timing::default(),
         error: None,
@@ -422,10 +748,7 @@ fn main() -> ExitCode {
         eprintln!("помилка циклу подій: {e}");
         return ExitCode::from(1);
     }
-    if let Some(mut source) = app.source.take() {
-        source.stop();
-        app.source = Some(source);
-    }
+    app.stop_all();
     if let Some(e) = &app.error {
         eprintln!("помилка: {e}");
         return ExitCode::from(1);

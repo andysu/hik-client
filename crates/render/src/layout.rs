@@ -1,4 +1,4 @@
-//! Розміщення кадру у вікні зі збереженням співвідношення сторін.
+//! Розміщення кадру у вікні зі збереженням співвідношення сторін і розкладка сітки плиток.
 
 /// Прямокутник у пікселях цілі рендера.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +40,55 @@ pub fn fit(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
         y: ((dh - h) / 2) as u32,
         w: w as u32,
         h: h as u32,
+    }
+}
+
+/// Найбільша сітка: 4×4.
+pub const MAX_TILES: usize = 16;
+
+/// Стовпців і рядків сітки для `n` плиток: 1, 2×2, 3×3 або 4×4 (більше 16 — 4×4).
+pub fn grid_dims(n: usize) -> (u32, u32) {
+    match n {
+        0 | 1 => (1, 1),
+        2..=4 => (2, 2),
+        5..=9 => (3, 3),
+        _ => (4, 4),
+    }
+}
+
+/// Комірки сітки `cols × rows` у прямокутнику `w × h` з проміжком `gap` між ними, по рядках
+/// зліва направо. Межі цілочислові, без розривів: сума ширин комірок і проміжків дорівнює `w`.
+/// Якщо проміжки не вміщуються, їх немає.
+pub fn grid(cols: u32, rows: u32, w: u32, h: u32, gap: u32) -> Vec<Rect> {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    let gap_x = if gap * (cols - 1) < w { gap } else { 0 };
+    let gap_y = if gap * (rows - 1) < h { gap } else { 0 };
+    // Межі i-ї комірки вздовж осі довжини `len`, поділеної на `n` частин.
+    let span = |i: u32, n: u32, len: u32, gap: u32| {
+        let avail = u64::from(len - gap * (n - 1));
+        let a = (u64::from(i) * avail / u64::from(n)) as u32;
+        let b = (u64::from(i + 1) * avail / u64::from(n)) as u32;
+        (a + i * gap, b - a)
+    };
+    let mut cells = Vec::with_capacity((cols * rows) as usize);
+    for r in 0..rows {
+        let (y, ch) = span(r, rows, h, gap_y);
+        for c in 0..cols {
+            let (x, cw) = span(c, cols, w, gap_x);
+            cells.push(Rect { x, y, w: cw, h: ch });
+        }
+    }
+    cells
+}
+
+impl Rect {
+    /// Чи точка (у пікселях) всередині прямокутника.
+    pub fn contains(&self, x: f64, y: f64) -> bool {
+        x >= f64::from(self.x)
+            && y >= f64::from(self.y)
+            && x < f64::from(self.x + self.w)
+            && y < f64::from(self.y + self.h)
     }
 }
 
@@ -87,5 +136,73 @@ mod tests {
                 assert!(f.w == dw || f.h == dh, "{sw}x{sh} у {dw}x{dh}: {f:?}");
             }
         }
+    }
+
+    #[test]
+    fn grid_dims_by_count() {
+        let dims: Vec<_> = [0, 1, 2, 4, 5, 9, 10, 16, 20]
+            .iter()
+            .map(|&n| grid_dims(n))
+            .collect();
+        assert_eq!(
+            dims,
+            [
+                (1, 1),
+                (1, 1),
+                (2, 2),
+                (2, 2),
+                (3, 3),
+                (3, 3),
+                (4, 4),
+                (4, 4),
+                (4, 4)
+            ]
+        );
+    }
+
+    #[test]
+    fn grid_cells_cover_without_overlap() {
+        assert_eq!(
+            grid(2, 2, 100, 50, 2),
+            [
+                r(0, 0, 49, 24),
+                r(51, 0, 49, 24),
+                r(0, 26, 49, 24),
+                r(51, 26, 49, 24)
+            ]
+        );
+        for (cols, rows) in [(1, 1), (2, 2), (3, 3), (4, 4)] {
+            for (w, h) in [(1920, 1080), (1001, 777), (17, 9), (3, 3), (0, 0)] {
+                for gap in [0, 2, 5] {
+                    let cells = grid(cols, rows, w, h, gap);
+                    assert_eq!(cells.len(), (cols * rows) as usize);
+                    // Рядок комірок займає всю ширину, стовпець — усю висоту.
+                    let row = &cells[..cols as usize];
+                    let last = row[row.len() - 1];
+                    assert_eq!(
+                        last.x + last.w,
+                        w,
+                        "{cols}x{rows} у {w}x{h}, проміжок {gap}"
+                    );
+                    let bottom = cells[cells.len() - 1];
+                    assert_eq!(bottom.y + bottom.h, h);
+                    for pair in row.windows(2) {
+                        assert!(pair[0].x + pair[0].w <= pair[1].x);
+                    }
+                    // Комірки майже однакові (різниця — до пікселя).
+                    let ws: Vec<_> = row.iter().map(|c| c.w).collect();
+                    assert!(ws.iter().max().unwrap() - ws.iter().min().unwrap() <= 1);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn contains_point() {
+        let c = r(10, 20, 30, 40);
+        assert!(c.contains(10.0, 20.0));
+        assert!(c.contains(39.9, 59.9));
+        assert!(!c.contains(40.0, 30.0));
+        assert!(!c.contains(9.9, 30.0));
     }
 }

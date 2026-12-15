@@ -13,6 +13,8 @@ hikview-stream.workspace = true
 hikview-render.workspace = true
 winit.workspace = true
 wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
 pollster.workspace = true
 
 [lints]

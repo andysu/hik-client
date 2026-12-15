@@ -1,4 +1,5 @@
-//! Показ одного кадру YUV: текстури площин, шейдер YUV → RGB, смуги по краях.
+//! Показ кадрів YUV у плитках: текстури площин, шейдер YUV → RGB, смуги по краях.
+//! Усі плитки малюються за один прохід рендера.
 
 use hikview_stream::{Frame, FrameError, PixelFormat};
 
@@ -14,16 +15,31 @@ struct Textures {
     bind_group: wgpu::BindGroup,
 }
 
-/// Рендер відеокадру в ціль формату, заданого при створенні.
+/// Плитка: власні параметри кольору і текстури останнього кадру.
+struct Tile {
+    params: wgpu::Buffer,
+    textures: Option<Textures>,
+}
+
+/// Колір проміжків між плитками (лінійний, для цілі sRGB і без неї однаковий на вигляд
+/// з точністю до гами; оформлення — окремим етапом).
+const GAP_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.02,
+    g: 0.02,
+    b: 0.02,
+    a: 1.0,
+};
+
+/// Рендер відеокадрів у плитки цілі формату, заданого при створенні.
 pub struct VideoRenderer {
     pipeline: wgpu::RenderPipeline,
+    solid: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    params: wgpu::Buffer,
     /// Заглушка 1×1 для третьої площини NV12.
     dummy: wgpu::Texture,
     target_srgb: bool,
-    textures: Option<Textures>,
+    tiles: Vec<Tile>,
 }
 
 impl VideoRenderer {
@@ -97,6 +113,37 @@ impl VideoRenderer {
             multiview_mask: None,
             cache: None,
         });
+        // Заливка комірки: той самий вершинний шейдер, без прив'язок.
+        let solid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("solid"),
+            bind_group_layouts: &[],
+            immediate_size: 0,
+        });
+        let solid = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("solid"),
+            layout: Some(&solid_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_solid"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("yuv"),
             address_mode_u: wgpu::AddressMode::ClampToEdge,
@@ -105,42 +152,62 @@ impl VideoRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
-        let params = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("yuv params"),
-            size: PARAMS_SIZE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let dummy = plane_texture(device, wgpu::TextureFormat::R8Unorm, 1, 1);
         Self {
             pipeline,
+            solid,
             layout,
             sampler,
-            params,
             dummy,
             target_srgb: target.is_srgb(),
-            textures: None,
+            tiles: Vec::new(),
         }
     }
 
-    /// Роздільність останнього завантаженого кадру.
-    pub fn frame_size(&self) -> Option<(u32, u32)> {
-        self.textures.as_ref().map(|t| (t.key.1, t.key.2))
+    /// Роздільність останнього кадру плитки.
+    pub fn frame_size(&self, tile: usize) -> Option<(u32, u32)> {
+        let t = self.tiles.get(tile)?.textures.as_ref()?;
+        Some((t.key.1, t.key.2))
     }
 
-    /// Завантажити кадр у текстури.
+    /// Забрати кадр плитки: вона показуватиметься порожньою. Текстури звільняються.
+    pub fn clear(&mut self, tile: usize) {
+        if let Some(t) = self.tiles.get_mut(tile) {
+            t.textures = None;
+        }
+    }
+
+    /// Завантажити кадр у текстури плитки `tile` (плитки створюються за потреби).
     pub fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        tile: usize,
         frame: &Frame,
     ) -> Result<(), FrameError> {
         frame.validate()?;
-        let key = (frame.format, frame.width, frame.height);
-        if self.textures.as_ref().is_none_or(|t| t.key != key) {
-            self.textures = Some(self.create_textures(device, key));
+        while self.tiles.len() <= tile {
+            self.tiles.push(Tile {
+                params: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("yuv params"),
+                    size: PARAMS_SIZE,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                }),
+                textures: None,
+            });
         }
-        let textures = self.textures.as_ref().expect("текстури створено вище");
+        let key = (frame.format, frame.width, frame.height);
+        if self.tiles[tile]
+            .textures
+            .as_ref()
+            .is_none_or(|t| t.key != key)
+        {
+            let textures = self.create_textures(device, &self.tiles[tile].params, key);
+            self.tiles[tile].textures = Some(textures);
+        }
+        let t = &self.tiles[tile];
+        let textures = t.textures.as_ref().expect("текстури створено вище");
         let sizes = frame.format.plane_sizes(frame.width, frame.height);
         for ((plane, size), texture) in frame.planes.iter().zip(&sizes).zip(&textures.planes) {
             let extent = texture.size();
@@ -177,11 +244,16 @@ impl VideoRenderer {
         for f in flags {
             bytes.extend_from_slice(&f.to_ne_bytes());
         }
-        queue.write_buffer(&self.params, 0, &bytes);
+        queue.write_buffer(&t.params, 0, &bytes);
         Ok(())
     }
 
-    fn create_textures(&self, device: &wgpu::Device, key: (PixelFormat, u32, u32)) -> Textures {
+    fn create_textures(
+        &self,
+        device: &wgpu::Device,
+        params: &wgpu::Buffer,
+        key: (PixelFormat, u32, u32),
+    ) -> Textures {
         let (format, w, h) = key;
         let sizes = format.plane_sizes(w, h);
         let planes: Vec<wgpu::Texture> = match format {
@@ -219,7 +291,7 @@ impl VideoRenderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.params.as_entire_binding(),
+                    resource: params.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -246,14 +318,15 @@ impl VideoRenderer {
         }
     }
 
-    /// Очистити ціль чорним і намалювати останній кадр (якщо є) зі збереженням пропорцій.
-    /// Повертає прямокутник кадру.
+    /// Очистити ціль кольором проміжків і намалювати плитки за один прохід: комірка
+    /// `cells[i]` заливається чорним, у неї вписується останній кадр плитки `i` (якщо є).
+    /// Повертає прямокутник кадру кожної комірки.
     pub fn draw(
         &self,
         encoder: &mut wgpu::CommandEncoder,
         target: &wgpu::TextureView,
-        target_size: (u32, u32),
-    ) -> Option<Rect> {
+        cells: &[Rect],
+    ) -> Vec<Option<Rect>> {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("video"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -261,29 +334,42 @@ impl VideoRenderer {
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    load: wgpu::LoadOp::Clear(GAP_COLOR),
                     store: wgpu::StoreOp::Store,
                 },
             })],
             ..Default::default()
         });
-        let textures = self.textures.as_ref()?;
-        let rect = fit(textures.key.1, textures.key.2, target_size.0, target_size.1);
-        if rect.w == 0 || rect.h == 0 {
-            return None;
-        }
-        pass.set_viewport(
-            rect.x as f32,
-            rect.y as f32,
-            rect.w as f32,
-            rect.h as f32,
-            0.0,
-            1.0,
-        );
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &textures.bind_group, &[]);
-        pass.draw(0..3, 0..1);
-        Some(rect)
+        let viewport = |pass: &mut wgpu::RenderPass, r: Rect| {
+            pass.set_viewport(r.x as f32, r.y as f32, r.w as f32, r.h as f32, 0.0, 1.0);
+        };
+        cells
+            .iter()
+            .enumerate()
+            .map(|(i, &cell)| {
+                if cell.w == 0 || cell.h == 0 {
+                    return None;
+                }
+                viewport(&mut pass, cell);
+                pass.set_pipeline(&self.solid);
+                pass.draw(0..3, 0..1);
+                let textures = self.tiles.get(i)?.textures.as_ref()?;
+                let fitted = fit(textures.key.1, textures.key.2, cell.w, cell.h);
+                if fitted.w == 0 || fitted.h == 0 {
+                    return None;
+                }
+                let rect = Rect {
+                    x: cell.x + fitted.x,
+                    y: cell.y + fitted.y,
+                    ..fitted
+                };
+                viewport(&mut pass, rect);
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &textures.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+                Some(rect)
+            })
+            .collect()
     }
 }
 
