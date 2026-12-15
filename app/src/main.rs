@@ -100,6 +100,8 @@ impl App {
         cfg.threads = self.args.threads;
         cfg.transport = self.args.transport.clone();
         cfg.timeout = self.args.timeout;
+        // Watchdog має бути довшим за таймаут читання: див. SourceConfig::watchdog.
+        cfg.watchdog = cfg.watchdog.max(self.args.timeout * 2);
         cfg.repeat = self.args.repeat;
         let proxy = self.proxy.clone();
         match Source::spawn(cfg, Arc::clone(&self.slot), move |e| {
@@ -154,7 +156,8 @@ impl App {
             self.redraw_time.add(started.elapsed());
         }
         let elapsed = self.title_at.elapsed();
-        if elapsed >= Duration::from_secs(1) {
+        // Під час перепідключення к/с не рахуємо: перерисовка старого кадру не є потоком.
+        if elapsed >= Duration::from_secs(1) && self.status.is_empty() {
             self.fps = self.shown_since as f64 / elapsed.as_secs_f64();
             self.shown_since = 0;
             self.title_at = Instant::now();
@@ -179,12 +182,13 @@ impl App {
     }
 
     fn summary(&self) -> String {
-        let decoded = self
-            .source
-            .as_ref()
-            .map_or(0, |s| s.stats().frames.load(Relaxed));
+        let (decoded, reconnects) = self.source.as_ref().map_or((0, 0), |s| {
+            let st = s.stats();
+            (st.frames.load(Relaxed), st.reconnects.load(Relaxed))
+        });
         format!(
-            "декодовано кадрів: {decoded}, показано: {}, відкинуто слотом: {}, декодування {}\n\
+            "декодовано кадрів: {decoded}, показано: {}, відкинуто слотом: {}, декодування {}, \
+             повторних спроб підключення: {reconnects}\n\
              перерисовка: {}\nочікування буфера екрана: {}",
             self.shown,
             self.slot.dropped(),
@@ -237,6 +241,14 @@ impl ApplicationHandler<UserEvent> for App {
                     gpu.window.request_redraw();
                 }
             }
+            UserEvent::Source(SourceEvent::Connecting { attempt }) => {
+                self.status = if attempt > 1 {
+                    format!("підключення, спроба {attempt}…")
+                } else {
+                    "підключення…".into()
+                };
+                self.update_title();
+            }
             UserEvent::Source(SourceEvent::Opened(info)) => {
                 eprintln!(
                     "відкрито: {}x{} {}, апаратний пристрій: {}",
@@ -246,11 +258,36 @@ impl ApplicationHandler<UserEvent> for App {
                     info.hw_device.as_deref().unwrap_or("немає")
                 );
                 self.info = Some(info);
+                self.status = "очікування кадру…".into();
+                self.update_title();
+            }
+            UserEvent::Source(SourceEvent::Running) => {
+                // Рахувати к/с заново від першого кадру нового сеансу.
+                self.shown_since = 0;
+                self.title_at = Instant::now();
                 self.status.clear();
                 self.update_title();
             }
-            UserEvent::Source(SourceEvent::Error(e)) => {
+            UserEvent::Source(SourceEvent::Retrying {
+                error,
+                attempt,
+                delay,
+            }) => {
+                eprintln!(
+                    "помилка джерела: {error}; спроба {attempt}, наступна через {:.1} с",
+                    delay.as_secs_f64()
+                );
+                // Кадр у вікні застарів: показуємо, що потік зупинився.
+                self.fps = 0.0;
+                self.status = format!(
+                    "перепідключення через {:.0} с: {error}",
+                    delay.as_secs_f64().ceil()
+                );
+                self.update_title();
+            }
+            UserEvent::Source(SourceEvent::Failed(e)) => {
                 eprintln!("помилка джерела: {e}");
+                self.fps = 0.0;
                 self.status = format!("помилка: {e}");
                 self.update_title();
             }

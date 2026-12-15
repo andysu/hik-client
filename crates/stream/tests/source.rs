@@ -35,7 +35,7 @@ fn run(config: SourceConfig) -> (Vec<Frame>, Vec<SourceEvent>) {
         }
         match rx.recv_timeout(Duration::from_millis(1)) {
             Ok(e) => {
-                let end = !matches!(e, SourceEvent::Opened(_));
+                let end = matches!(e, SourceEvent::Ended | SourceEvent::Failed(_));
                 events.push(e);
                 if end {
                     break;
@@ -66,15 +66,18 @@ fn check_file(name: &str, codec: &str) {
     let (frames, events) = run(cfg);
     let elapsed = started.elapsed();
 
-    match &events[0] {
+    assert_eq!(events[0], SourceEvent::Connecting { attempt: 1 });
+    match &events[1] {
         SourceEvent::Opened(info) => {
             assert_eq!((info.width, info.height), (64, 48));
             assert_eq!(info.codec, codec);
             assert_eq!(info.hw_device, None);
         }
-        other => panic!("перша подія {other:?}"),
+        other => panic!("друга подія {other:?}"),
     }
+    assert_eq!(events[2], SourceEvent::Running);
     assert_eq!(events.last(), Some(&SourceEvent::Ended));
+    assert_eq!(events.len(), 4, "{events:?}");
     assert_eq!(frames.len(), 10, "{name}: кадрів");
     // 10 кадрів по 0,1 с: від першого до останнього 0,9 с.
     assert!(
@@ -143,7 +146,7 @@ fn repeat_and_stop() {
     );
     assert!(!source.is_running());
     let events: Vec<_> = rx.try_iter().collect();
-    assert!(matches!(events[0], SourceEvent::Opened(_)));
+    assert!(matches!(events[1], SourceEvent::Opened(_)), "{events:?}");
     assert!(!events.contains(&SourceEvent::Ended), "{events:?}");
 }
 
@@ -151,8 +154,11 @@ fn repeat_and_stop() {
 fn missing_file_is_an_error() {
     let (frames, events) = run(SourceConfig::new(data("немає.mp4")));
     assert!(frames.is_empty());
-    assert!(
-        events == [SourceEvent::Error(StreamError::NotFound)],
-        "{events:?}"
+    assert_eq!(
+        events,
+        [
+            SourceEvent::Connecting { attempt: 1 },
+            SourceEvent::Failed(StreamError::NotFound)
+        ]
     );
 }

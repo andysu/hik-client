@@ -1,7 +1,12 @@
-//! Джерело кадрів: окремий потік «відкрити → декодувати → [`FrameSlot`]».
+//! Воркер потоку: окремий потік «відкрити → декодувати → [`FrameSlot`]» з перепідключенням.
 //!
-//! Перша частина воркера Фази 2.3: без перепідключення, автомата станів і watchdog.
-//! Помилка завершує потік подією [`SourceEvent::Error`].
+//! Після мережевої помилки, таймауту чи закритого з'єднання живе джерело перепідключається
+//! з паузою [`Backoff`]. Помилки, які повтор не виправить (логін, права, канал, формат),
+//! зупиняють воркер подією [`SourceEvent::Failed`]: часті спроби з невірним паролем
+//! можуть заблокувати користувача на реєстраторі. Виняток: якщо потік уже давав кадри,
+//! «немає каналу» і «немає відеопотоку» повторюються, бо реєстратор після перезавантаження
+//! може так відповідати, поки камера не піднялася; логін і права — ніколи.
+//! `Pause`/`Seek` для архіву — у Фазі 7.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,6 +16,7 @@ use std::time::{Duration, Instant};
 use ffmpeg::media::Type;
 use ffmpeg_next as ffmpeg;
 
+use crate::backoff::Backoff;
 use crate::convert::Converter;
 use crate::error::{Stage, StreamError};
 use crate::frame::Frame;
@@ -34,6 +40,20 @@ pub struct SourceConfig {
     pub realtime: bool,
     /// Після кінця файлу почати спочатку.
     pub repeat: bool,
+    /// Живе джерело: кінець потоку означає обрив, а не кінець запису.
+    /// За замовчуванням — для RTSP.
+    pub live: bool,
+    /// Перепідключатися після помилок, які має сенс повторити (за замовчуванням — для живих).
+    pub reconnect: bool,
+    /// Пауза перед першою повторною спробою і верхня межа паузи.
+    pub backoff_base: Duration,
+    pub backoff_max: Duration,
+    /// Перепідключитися, якщо декодер не видає кадрів довше цього часу (дані йдуть,
+    /// а кадрів немає; мовчання мережі ловить `timeout`). До першого ключового кадру
+    /// межа втричі більша: потік може початися посеред довгої групи кадрів (GOP).
+    /// Має бути більшим за `timeout`, інакше потік, що відновився після мовчання
+    /// мережі, буде розірвано як «немає кадрів».
+    pub watchdog: Duration,
 }
 
 impl SourceConfig {
@@ -48,6 +68,11 @@ impl SourceConfig {
             transport: "tcp".into(),
             realtime: !live,
             repeat: false,
+            live,
+            reconnect: live,
+            backoff_base: Duration::from_secs(1),
+            backoff_max: Duration::from_secs(30),
+            watchdog: Duration::from_secs(10),
         }
     }
 }
@@ -64,14 +89,24 @@ pub struct StreamInfo {
     pub hw_device: Option<String>,
 }
 
-/// Подія джерела.
+/// Подія воркера. Викликається з потоку воркера.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceEvent {
+    /// Початок спроби підключення; `attempt` — з одиниці, скидається після першого кадру.
+    Connecting { attempt: u32 },
     /// Джерело відкрито, декодер готовий.
     Opened(StreamInfo),
-    /// Робота зупинилася через помилку.
-    Error(StreamError),
-    /// Кінець файлу (без `repeat`).
+    /// Перший кадр після підключення: потік працює.
+    Running,
+    /// Помилка; наступна спроба через `delay`.
+    Retrying {
+        error: StreamError,
+        attempt: u32,
+        delay: Duration,
+    },
+    /// Помилка без повторів: воркер зупинився.
+    Failed(StreamError),
+    /// Кінець файлу (без `repeat`): воркер зупинився.
     Ended,
 }
 
@@ -84,6 +119,8 @@ pub struct SourceStats {
     pub hw_frames: AtomicU64,
     pub sw_frames: AtomicU64,
     pub decode_errors: AtomicU64,
+    /// Повторних спроб підключення (вдалих і невдалих).
+    pub reconnects: AtomicU64,
 }
 
 /// Запущене джерело. Зупиняється в [`Source::stop`] або при знищенні.
@@ -115,10 +152,7 @@ impl Source {
                         stop,
                         stats: &stats,
                     };
-                    match ctx.run(&events) {
-                        Ok(Some(event)) | Err(event) => events(event),
-                        Ok(None) => {}
-                    }
+                    ctx.run(&events);
                 })?
         };
         Ok(Self {
@@ -138,7 +172,7 @@ impl Source {
     }
 
     /// Зупинити і дочекатися завершення потоку. Блокуюче читання FFmpeg перериває
-    /// колбек переривання, тож очікування не довше одного кадру або таймауту сокета.
+    /// колбек переривання, паузу між спробами — перевірка прапорця щонайменше раз на 50 мс.
     pub fn stop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(t) = self.thread.take() {
@@ -186,6 +220,12 @@ struct Run<'a> {
     stats: &'a SourceStats,
 }
 
+/// Як закінчився сеанс без помилки.
+enum End {
+    Stopped,
+    Ended,
+}
+
 /// Темп відтворення файлу: кадр показується тоді, коли настає його час від першого кадру.
 #[derive(Default)]
 struct Pacer {
@@ -197,10 +237,75 @@ impl Run<'_> {
         self.stop.load(Ordering::Relaxed)
     }
 
-    /// `Ok(None)` — зупинено ззовні; `Ok(Some)` чи `Err` — подія завершення.
-    fn run(&mut self, events: &impl Fn(SourceEvent)) -> Result<Option<SourceEvent>, SourceEvent> {
+    /// Цикл перепідключення.
+    fn run(&mut self, events: &impl Fn(SourceEvent)) {
         let cfg = self.config;
-        let live = is_rtsp(&cfg.url);
+        let mut backoff = Backoff::new(cfg.backoff_base, cfg.backoff_max);
+        let mut first = true;
+        // Чи потік уже давав кадри: тоді 404 і «немає відеопотоку» — ймовірно, тимчасовий
+        // стан реєстратора після перезавантаження, і їх варто повторювати.
+        let mut was_running = false;
+        loop {
+            if self.stopped() {
+                return;
+            }
+            if !first {
+                self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+            }
+            first = false;
+            events(SourceEvent::Connecting {
+                attempt: backoff.attempt() + 1,
+            });
+            let error = match self.session(events, &mut backoff, &mut was_running) {
+                Ok(End::Stopped) => return,
+                Ok(End::Ended) => {
+                    events(SourceEvent::Ended);
+                    return;
+                }
+                Err(e) => e,
+            };
+            if self.stopped() {
+                return;
+            }
+            let retry = error.is_retryable()
+                || (was_running && matches!(error, StreamError::NotFound | StreamError::Format(_)));
+            if !cfg.reconnect || !retry {
+                events(SourceEvent::Failed(error));
+                return;
+            }
+            let delay = backoff.next_delay();
+            events(SourceEvent::Retrying {
+                error,
+                attempt: backoff.attempt(),
+                delay,
+            });
+            if !self.sleep(delay) {
+                return;
+            }
+        }
+    }
+
+    /// Пауза з перевіркою зупинки; `false` — зупинено.
+    fn sleep(&self, delay: Duration) -> bool {
+        let until = Instant::now() + delay;
+        while !self.stopped() {
+            let now = Instant::now();
+            if now >= until {
+                return true;
+            }
+            thread::sleep((until - now).min(Duration::from_millis(50)));
+        }
+        false
+    }
+
+    /// Один сеанс: відкрити джерело і декодувати до помилки, кінця або зупинки.
+    fn session(
+        &self,
+        events: &impl Fn(SourceEvent),
+        backoff: &mut Backoff,
+        was_running: &mut bool,
+    ) -> Result<End, StreamError> {
+        let cfg = self.config;
         let deadline = Arc::new(Deadline {
             base: Instant::now(),
             at_ms: AtomicU64::new(u64::MAX),
@@ -215,25 +320,23 @@ impl Run<'_> {
         let mut opts = ffmpeg::Dictionary::new();
         opts.set("probesize", "65536");
         opts.set("analyzeduration", "500000");
-        if live {
+        if is_rtsp(&cfg.url) {
             opts.set("rtsp_transport", &cfg.transport);
             opts.set("timeout", &cfg.timeout.as_micros().to_string());
             opts.set("max_delay", "0");
         }
-        let fail = |stage, e: &ffmpeg::Error| {
-            SourceEvent::Error(StreamError::classify(stage, e, cfg.timeout))
-        };
+        let fail = |stage, e: &ffmpeg::Error| StreamError::classify(stage, e, cfg.timeout);
 
         let opened = ffmpeg::format::input_with_interrupt_and_dictionary(&cfg.url, interrupt, opts);
         if self.stopped() {
-            return Ok(None);
+            return Ok(End::Stopped);
         }
         let mut ictx = opened.map_err(|e| fail(Stage::Open, &e))?;
 
         let video = ictx
             .streams()
             .best(Type::Video)
-            .ok_or_else(|| SourceEvent::Error(StreamError::Format("відеопотоку немає".into())))?;
+            .ok_or_else(|| StreamError::Format("відеопотоку немає".into()))?;
         let video_index = video.index();
         let time_base = video.time_base();
         let mut codec_ctx = ffmpeg::codec::context::Context::from_parameters(video.parameters())
@@ -253,6 +356,9 @@ impl Run<'_> {
             .decoder()
             .video()
             .map_err(|e| fail(Stage::Open, &e))?;
+        if self.stopped() {
+            return Ok(End::Stopped);
+        }
         events(SourceEvent::Opened(StreamInfo {
             width: decoder.width(),
             height: decoder.height(),
@@ -268,10 +374,31 @@ impl Run<'_> {
         let mut converter = Converter::new();
         let mut pacer = Pacer::default();
         let mut seen_key = false;
+        let mut running = false;
+        // Час останнього кадру з декодера (до першого — час відкриття) для watchdog.
+        // Рахується вихід декодера, а не переданий кадр: постійна помилка перетворення
+        // не має перетворюватися на нескінченні перепідключення.
+        let mut last_output = Instant::now();
+        let mut on_delivered = |running: &mut bool| {
+            if !*running {
+                *running = true;
+                *was_running = true;
+                backoff.reset();
+                events(SourceEvent::Running);
+            }
+        };
 
         loop {
             if self.stopped() {
-                return Ok(None);
+                return Ok(End::Stopped);
+            }
+            let limit = if seen_key {
+                cfg.watchdog
+            } else {
+                cfg.watchdog.saturating_mul(3)
+            };
+            if last_output.elapsed() > limit {
+                return Err(StreamError::NoFrames(limit));
             }
             deadline.arm(cfg.timeout);
             // Новий пакет на кожне читання: див. витік у Фазі 1.5 (FFmpeg 9.x не звільняє
@@ -281,35 +408,41 @@ impl Run<'_> {
                 Ok(()) => false,
                 Err(ffmpeg::Error::Eof) => true,
                 Err(ffmpeg::Error::InvalidData) => continue,
-                Err(_) if self.stopped() => return Ok(None),
+                Err(_) if self.stopped() => return Ok(End::Stopped),
                 Err(e) => return Err(fail(Stage::Read, &e)),
             };
 
             if eof {
-                if live {
-                    return Err(SourceEvent::Error(StreamError::Closed));
+                if cfg.live {
+                    return Err(StreamError::Closed);
                 }
                 // Забрати кадри, що лишилися в декодері.
                 if decoder.send_eof().is_ok() {
                     while decoder.receive_frame(&mut frame).is_ok() {
-                        self.deliver(
+                        if self.deliver(
                             &frame,
                             &hw,
                             &mut sw_frame,
                             &mut converter,
                             time_base,
                             &mut pacer,
-                        );
+                        ) {
+                            on_delivered(&mut running);
+                        }
                     }
                 }
+                if self.stopped() {
+                    return Ok(End::Stopped);
+                }
                 if !cfg.repeat {
-                    return Ok(Some(SourceEvent::Ended));
+                    return Ok(End::Ended);
                 }
                 deadline.arm(cfg.timeout);
                 ictx.seek(0, ..).map_err(|e| fail(Stage::Read, &e))?;
                 decoder.flush();
                 pacer = Pacer::default();
                 seen_key = false;
+                last_output = Instant::now();
                 continue;
             }
 
@@ -322,6 +455,7 @@ impl Run<'_> {
                     continue;
                 }
                 seen_key = true;
+                last_output = Instant::now();
             }
             if decoder.send_packet(&packet).is_err() {
                 self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
@@ -330,14 +464,17 @@ impl Run<'_> {
             loop {
                 match decoder.receive_frame(&mut frame) {
                     Ok(()) => {
-                        self.deliver(
+                        last_output = Instant::now();
+                        if self.deliver(
                             &frame,
                             &hw,
                             &mut sw_frame,
                             &mut converter,
                             time_base,
                             &mut pacer,
-                        );
+                        ) {
+                            on_delivered(&mut running);
+                        }
                     }
                     Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
                     Err(ffmpeg::Error::Eof) => break,
@@ -358,7 +495,7 @@ impl Run<'_> {
         converter: &mut Converter,
         time_base: ffmpeg::Rational,
         pacer: &mut Pacer,
-    ) {
+    ) -> bool {
         let is_hw = hw.as_ref().is_some_and(|h| h.is_hw_frame(frame));
         let counter = if is_hw {
             &self.stats.hw_frames
@@ -370,7 +507,7 @@ impl Run<'_> {
             Some(hw) if is_hw => {
                 if hw.transfer(frame, sw_frame).is_err() {
                     self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                    return;
+                    return false;
                 }
                 // Копія не несе позначок кольору й часу апаратного кадру.
                 copy_props(frame, sw_frame);
@@ -382,17 +519,18 @@ impl Run<'_> {
             Ok(out) => out,
             Err(_) => {
                 self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
         };
         if self.config.realtime {
             self.pace(pacer, out.pts);
             if self.stopped() {
-                return;
+                return false;
             }
         }
         self.stats.frames.fetch_add(1, Ordering::Relaxed);
         self.slot.publish(out);
+        true
     }
 
     /// Почекати до часу кадру, перевіряючи зупинку.
