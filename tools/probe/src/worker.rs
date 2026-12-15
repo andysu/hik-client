@@ -249,7 +249,6 @@ pub fn measure(
     let mut last_size = None;
     let measure_started = Instant::now();
     live.measuring.store(true, Ordering::Relaxed);
-    let mut packet = ffmpeg::Packet::empty();
     let mut end_reason = "досягнуто ліміту часу";
     let mut error = None;
 
@@ -267,6 +266,11 @@ pub fn measure(
         }
 
         deadline.arm(args.timeout);
+        // Новий пакет на кожне читання: av_read_frame у FFmpeg 9.x (libavcodec < 64) не звільняє
+        // буфер переданого пакета, а лише обнуляє вказівник на нього (ff_read_packet,
+        // FF_API_INIT_PACKET), тож повторне використання одного пакета губить буфер на кожному
+        // читанні. Старий пакет звільняє Drop (av_packet_unref).
+        let mut packet = ffmpeg::Packet::empty();
         match packet.read(&mut ictx) {
             Ok(()) => {}
             Err(ffmpeg::Error::Eof) => {
@@ -380,6 +384,13 @@ pub fn measure(
                 total.keyframes += 1;
             }
             gop.frame(key);
+            if let Some(hw) = &hw {
+                if hw.is_hw_frame(&frame) {
+                    hw_frames += 1;
+                } else {
+                    sw_fallback_frames += 1;
+                }
+            }
         }
     }
     *live.counters.lock().unwrap_or_else(|e| e.into_inner()) = total;
