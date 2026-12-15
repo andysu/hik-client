@@ -118,6 +118,22 @@ impl StreamError {
         }
     }
 
+    /// Помилка відкриття мережевого RTSP-потоку.
+    ///
+    /// Коли реєстратор розриває з'єднання під час підключення, FFmpeg повідомляє
+    /// «Invalid data found» замість скинутого з'єднання. Так DS-7108NI-Q1 відповідав
+    /// на підключення з невірним або відсутнім паролем (перевірено 2026-12-15). Це не
+    /// пошкоджений потік: помилку повторюємо з паузою і підказуємо перевірити пароль.
+    pub fn classify_rtsp_open(err: &ffmpeg::Error, timeout: Duration) -> Self {
+        if *err == ffmpeg::Error::InvalidData {
+            return Self::Network(format!(
+                "реєстратор розірвав з'єднання під час підключення \
+                 (перевірте логін і пароль HIK_PASS): {err}"
+            ));
+        }
+        Self::classify(Stage::Open, err, timeout)
+    }
+
     /// Чи має сенс перепідключатися автоматично.
     ///
     /// Помилки, які виправляє лише користувач (логін, права, номер каналу, кодек),
@@ -140,6 +156,23 @@ mod tests {
 
     fn c(stage: Stage, err: E) -> StreamError {
         StreamError::classify(stage, &err, T)
+    }
+
+    #[test]
+    fn rtsp_reset_on_open_is_retryable() {
+        let e = StreamError::classify_rtsp_open(&E::InvalidData, T);
+        assert!(matches!(&e, StreamError::Network(m) if m.contains("HIK_PASS")));
+        assert!(e.is_retryable());
+        // Решта кодів — як у звичайній класифікації.
+        assert_eq!(
+            StreamError::classify_rtsp_open(&E::HttpUnauthorized, T),
+            StreamError::Auth
+        );
+        // Для файлу «Invalid data» — справді пошкоджений потік.
+        assert!(matches!(
+            c(Stage::Open, E::InvalidData),
+            StreamError::Format(_)
+        ));
     }
 
     #[test]

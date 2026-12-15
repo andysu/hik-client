@@ -95,6 +95,16 @@ fn run(args: &Args) -> Result<(), Failure> {
             "увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL); пароль не використовується"
         );
     }
+    if password.is_none()
+        && args
+            .sources
+            .iter()
+            .any(|s| worker::is_rtsp(s) && rtsp::has_user(s))
+    {
+        eprintln!(
+            "увага: HIK_PASS не задано, підключення без пароля; задайте його: read -rs HIK_PASS && export HIK_PASS"
+        );
+    }
     let single = args.streams == 1;
     if args.streams < args.sources.len() {
         eprintln!(

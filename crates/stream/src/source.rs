@@ -337,7 +337,13 @@ impl Run<'_> {
         if self.stopped() {
             return Ok(End::Stopped);
         }
-        let mut ictx = opened.map_err(|e| fail(Stage::Open, &e))?;
+        let mut ictx = opened.map_err(|e| {
+            if is_rtsp(&cfg.url) {
+                StreamError::classify_rtsp_open(&e, cfg.timeout)
+            } else {
+                fail(Stage::Open, &e)
+            }
+        })?;
 
         let video = ictx
             .streams()

@@ -737,6 +737,16 @@ fn main() -> ExitCode {
     {
         eprintln!("увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL)");
     }
+    if password.is_none()
+        && args
+            .sources
+            .iter()
+            .any(|s| hikview_stream::source::is_rtsp(&s.source) && rtsp::has_user(&s.source))
+    {
+        eprintln!(
+            "увага: HIK_PASS не задано, підключення без пароля; задайте його: read -rs HIK_PASS && export HIK_PASS"
+        );
+    }
 
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,

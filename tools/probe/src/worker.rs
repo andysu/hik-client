@@ -153,6 +153,10 @@ pub fn measure(
     .map_err(|e| {
         let reason = if deadline.expired() {
             format!("таймаут {} мс", args.timeout.as_millis())
+        } else if e == ffmpeg::Error::InvalidData && is_rtsp(source) {
+            // Так FFmpeg повідомляє про розрив з'єднання реєстратором, зокрема при
+            // невірному або відсутньому паролі (DS-7108NI-Q1).
+            format!("{e} (реєстратор розірвав з'єднання: перевірте логін і пароль HIK_PASS)")
         } else {
             e.to_string()
         };
