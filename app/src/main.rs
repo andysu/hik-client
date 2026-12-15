@@ -74,7 +74,25 @@ enum UiAction {
     Zoom,
     /// Архів: перемотка на час (мс).
     Seek(i64),
+    /// Показати чи сховати список камер.
+    ToggleList,
+    /// Сітка зі стороною N (1, 2, 3, 4); `None` — усі камери на одній сторінці.
+    Layout(Option<u32>),
+    /// Сторінка сітки назад (-1) чи вперед (+1).
+    Page(i64),
+    Select(usize),
+    Maximize(usize),
+    ToggleMaximize,
+    /// Архів камери плитки.
+    Archive(usize),
+    ToggleInfo,
+    Fullscreen,
 }
+
+/// Скільки верхня панель лишається після останнього руху миші.
+const TOOLBAR_HIDE: Duration = Duration::from_secs(3);
+/// Відступ списку камер від верху вікна (точки): під верхньою панеллю.
+const TOOLBAR_ZONE: f32 = 52.0;
 
 /// Події з потоків джерел у головний цикл.
 enum UserEvent {
@@ -103,6 +121,18 @@ struct App {
     selected: usize,
     /// Плитка, розгорнута на все вікно.
     maximized: Option<usize>,
+    /// Сітка зі стороною N; `None` — усі камери на одній сторінці.
+    layout: Option<u32>,
+    /// Поточна сторінка сітки.
+    page: usize,
+    /// Відкритий список камер.
+    list_open: bool,
+    /// Останній рух миші: від нього рахується автоприховування верхньої панелі.
+    last_motion: Instant,
+    /// Чи панель є в останньому намальованому кадрі.
+    toolbar_drawn: std::cell::Cell<bool>,
+    /// Межі панелі в останньому кадрі (точки): поки курсор над нею, вона не ховається.
+    toolbar_rect: std::cell::Cell<Option<egui::Rect>>,
     /// Черга поступового запуску і час наступного запуску.
     start_queue: VecDeque<usize>,
     next_start: Instant,
@@ -175,9 +205,35 @@ impl App {
         }
     }
 
-    /// Стовпців сітки для поточної кількості плиток.
+    /// Стовпці і рядки сітки.
+    fn dims(&self) -> (u32, u32) {
+        match self.layout {
+            Some(side) => (side, side),
+            None => grid_dims(self.tiles.len()),
+        }
+    }
+
+    /// Стовпців сітки.
     fn cols(&self) -> usize {
-        grid_dims(self.tiles.len()).0 as usize
+        self.dims().0 as usize
+    }
+
+    /// Плиток на сторінці сітки.
+    fn per_page(&self) -> usize {
+        match self.layout {
+            Some(side) => (side * side) as usize,
+            None => self.tiles.len(),
+        }
+        .max(1)
+    }
+
+    fn pages(&self) -> usize {
+        grid::pages(self.tiles.len(), self.per_page())
+    }
+
+    /// Плитки поточної сторінки.
+    fn page_range(&self) -> std::ops::Range<usize> {
+        grid::page_range(self.page, self.tiles.len(), self.per_page())
     }
 
     /// Комірки плиток у пікселях вікна; при розгорнутій плитці решта — нульові.
@@ -199,15 +255,65 @@ impl App {
             cells[i] = Rect { x: 0, y: 0, w, h };
             return cells;
         }
-        let (cols, rows) = grid_dims(self.tiles.len());
+        let (cols, rows) = self.dims();
         let gap = (GAP * gpu.window.scale_factor()).round() as u32;
-        let mut cells = grid_cells(cols, rows, w, h, gap);
-        cells.truncate(self.tiles.len());
+        let grid = grid_cells(cols, rows, w, h, gap);
+        let mut cells = vec![
+            Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 0
+            };
+            self.tiles.len()
+        ];
+        for (i, cell) in self.page_range().zip(grid) {
+            cells[i] = cell;
+        }
         cells
     }
 
     fn visible(&self, i: usize) -> bool {
-        self.maximized.is_none_or(|m| m == i)
+        match self.maximized {
+            Some(m) => m == i,
+            None => self.page_range().contains(&i),
+        }
+    }
+
+    /// Позначити субпотоки невидимих плиток: їхні кадри відкидаються без показу.
+    fn update_hidden(&mut self) {
+        let archive_tile = self.archive.as_ref().map(|a| a.tile);
+        for i in 0..self.tiles.len() {
+            let hidden = !self.visible(i) || archive_tile == Some(i);
+            self.tiles[i].sub.set_hidden(hidden);
+        }
+    }
+
+    /// Перейти на сторінку сітки `page` (у межах).
+    fn set_page(&mut self, page: usize) {
+        let page = page.min(self.pages() - 1);
+        if page != self.page {
+            self.page = page;
+            let r = self.page_range();
+            if !r.contains(&self.selected) {
+                self.selected = r.start;
+            }
+            self.update_hidden();
+            self.update_title();
+            self.redraw_window();
+        }
+    }
+
+    /// Сітка зі стороною `side` (`None` — усі камери на одній сторінці).
+    fn set_layout(&mut self, side: Option<u32>) {
+        if self.maximized.is_some() {
+            self.set_maximized(None);
+        }
+        self.layout = side;
+        self.page = grid::page_of(self.selected, self.per_page());
+        self.update_hidden();
+        self.update_title();
+        self.redraw_window();
     }
 
     /// Поставити в чергу запуску плитки, які можна запускати.
@@ -412,7 +518,6 @@ impl App {
             let _ = a.feed.slot.take();
             a.feed.state = State::Paused;
         }
-        let archive_tile = self.archive.as_ref().map(|a| a.tile);
         self.stop_all();
         for (i, t) in self.tiles.iter_mut().enumerate() {
             // Помилку без повторів і кінець файлу лишаємо як є: після паузи їх не запускаємо.
@@ -426,14 +531,13 @@ impl App {
             t.main_live = false;
             t.sub_released = false;
             t.main_requested = None;
-            t.sub
-                .set_hidden(self.maximized.is_some_and(|m| m != i) || archive_tile == Some(i));
             t.last_frame = None;
             let _ = t.sub.slot.take();
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.clear(i);
             }
         }
+        self.update_hidden();
     }
 
     fn resume(&mut self) {
@@ -474,6 +578,10 @@ impl App {
     fn select(&mut self, i: usize) {
         if i < self.tiles.len() && i != self.selected {
             self.selected = i;
+            if self.maximized.is_none() && !self.page_range().contains(&i) {
+                self.page = grid::page_of(i, self.per_page());
+                self.update_hidden();
+            }
             self.update_title();
             self.redraw_window();
         }
@@ -496,9 +604,11 @@ impl App {
             self.end_main(j);
         }
         self.maximized = maximized;
-        for (i, t) in self.tiles.iter_mut().enumerate() {
-            t.sub.set_hidden(maximized.is_some_and(|m| m != i));
+        // Після згортання — сторінка вибраної (щойно розгорнутої) камери.
+        if maximized.is_none() && previous.is_some() {
+            self.page = grid::page_of(self.selected, self.per_page());
         }
+        self.update_hidden();
         if let Some(i) = maximized
             && !self.paused
         {
@@ -672,6 +782,19 @@ impl App {
                         egui::StrokeKind::Inside,
                     );
                 }
+            }
+            // Верхня панель і список камер — у живому перегляді; в архіві своя панель.
+            if self.archive.is_none() {
+                let screen = ui.ctx().viewport_rect();
+                let shown = self.toolbar_visible(ppp);
+                self.toolbar_drawn.set(shown);
+                self.toolbar_rect
+                    .set(shown.then(|| self.toolbar(ui.ctx(), &mut actions)));
+                if self.list_open {
+                    self.camera_list(ui.ctx(), screen, now, &mut actions);
+                }
+            } else {
+                self.toolbar_drawn.set(false);
             }
         });
         let overlay = Overlay {
@@ -898,11 +1021,15 @@ impl App {
         if self.archive.is_some() && self.archive_key(&logical, physical) {
             return;
         }
-        // A у розгорнутій плитці камери реєстратора — архів.
+        // A — архів розгорнутої або вибраної камери реєстратора.
         if physical == PhysicalKey::Code(KeyCode::KeyA) && self.modifiers.is_empty() {
-            if let Some(i) = self.maximized {
-                self.enter_archive(i, None, None);
-            }
+            let i = self.maximized.unwrap_or(self.selected);
+            self.enter_archive(i, None, None);
+            return;
+        }
+        if physical == PhysicalKey::Code(KeyCode::KeyC) && self.modifiers.is_empty() {
+            self.list_open = !self.list_open;
+            self.redraw_window();
             return;
         }
         let digit = match physical {
@@ -932,6 +1059,12 @@ impl App {
             Key::Named(NamedKey::Enter) if self.tiles.len() > 1 || self.tiles[0].main.is_some() => {
                 self.toggle_maximized()
             }
+            Key::Named(NamedKey::PageUp) if self.maximized.is_none() => {
+                self.set_page(self.page.saturating_sub(1))
+            }
+            Key::Named(NamedKey::PageDown) if self.maximized.is_none() => {
+                self.set_page(self.page + 1)
+            }
             Key::Named(n) => {
                 let dir = match n {
                     NamedKey::ArrowLeft => Dir::Left,
@@ -940,12 +1073,22 @@ impl App {
                     NamedKey::ArrowDown => Dir::Down,
                     _ => return,
                 };
-                let next = grid::step(self.selected, self.tiles.len(), self.cols(), dir);
-                self.select(next);
-                // У розгорнутому режимі стрілки перемикають розгорнуту камеру.
-                if self.maximized.is_some() {
-                    self.set_maximized(Some(next));
+                // У розгорнутому режимі стрілки перемикають камеру по черзі.
+                if let Some(m) = self.maximized {
+                    let next = match dir {
+                        Dir::Left | Dir::Up => m.checked_sub(1),
+                        Dir::Right | Dir::Down => Some(m + 1).filter(|&n| n < self.tiles.len()),
+                    };
+                    if let Some(next) = next {
+                        self.select(next);
+                        self.set_maximized(Some(next));
+                    }
+                    return;
                 }
+                let r = self.page_range();
+                let local = self.selected.saturating_sub(r.start);
+                let next = r.start + grid::step(local, r.len(), self.cols(), dir);
+                self.select(next);
             }
             _ => {
                 // У розгорнутому режимі цифра перемикає розгорнуту плитку.
@@ -1010,6 +1153,10 @@ impl App {
             && let Some(at) = self.egui_wake
         {
             earliest(at);
+        }
+        // Сховати верхню панель після бездіяльності миші.
+        if self.hidden_since.is_none() && self.last_motion.elapsed() < TOOLBAR_HIDE {
+            earliest(self.last_motion + TOOLBAR_HIDE + Duration::from_millis(20));
         }
         // Стан архіву (буферизація, перепідключення) і позиція в заголовку.
         if self.hidden_since.is_none() && self.archive.is_some() {
@@ -1356,6 +1503,183 @@ impl App {
         }
     }
 
+    /// Чи показувати верхню панель: список камер відкрито, миша рухалася нещодавно
+    /// або курсор над смугою панелі.
+    fn toolbar_visible(&self, ppp: f32) -> bool {
+        self.list_open
+            || self.last_motion.elapsed() < TOOLBAR_HIDE
+            || self.toolbar_rect.get().is_some_and(|r| {
+                r.expand(8.0).contains(egui::pos2(
+                    self.cursor.0 as f32 / ppp,
+                    self.cursor.1 as f32 / ppp,
+                ))
+            })
+    }
+
+    /// Верхня панель: список камер, сітка, сторінки, розгортання, архів, інформація,
+    /// повний екран.
+    fn toolbar(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) -> egui::Rect {
+        let fullscreen = self
+            .gpu
+            .as_ref()
+            .is_some_and(|g| g.window.fullscreen().is_some());
+        let target = self.maximized.unwrap_or(self.selected);
+        let can_archive = self.args.recorder.is_some()
+            && self
+                .tiles
+                .get(target)
+                .is_some_and(|t| t.spec.channel.is_some());
+        let pages = self.pages();
+        egui::Area::new(egui::Id::unique("toolbar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(8.0, 8.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PLATE)
+                    .corner_radius(4.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(self.list_open, "Камери")
+                                .on_hover_text("Список камер (C)")
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleList);
+                            }
+                            ui.separator();
+                            for (label, side, hint) in [
+                                ("Усі", None, "Усі камери на одній сторінці"),
+                                ("1", Some(1), "По одній камері"),
+                                ("4", Some(2), "Сітка 2×2"),
+                                ("9", Some(3), "Сітка 3×3"),
+                                ("16", Some(4), "Сітка 4×4"),
+                            ] {
+                                if ui
+                                    .selectable_label(self.layout == side, label)
+                                    .on_hover_text(hint)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::Layout(side));
+                                }
+                            }
+                            if pages > 1 && self.maximized.is_none() {
+                                if ui
+                                    .add_enabled(self.page > 0, egui::Button::new("‹"))
+                                    .on_hover_text("Попередня сторінка (PageUp)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::Page(-1));
+                                }
+                                ui.label(format!("{}/{}", self.page + 1, pages));
+                                if ui
+                                    .add_enabled(self.page + 1 < pages, egui::Button::new("›"))
+                                    .on_hover_text("Наступна сторінка (PageDown)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::Page(1));
+                                }
+                            }
+                            ui.separator();
+                            if self.tiles.len() > 1
+                                && ui
+                                    .selectable_label(self.maximized.is_some(), "Розгорнути")
+                                    .on_hover_text(
+                                        "Вибрана камера на все вікно (Enter, подвійний клік)",
+                                    )
+                                    .clicked()
+                            {
+                                actions.push(UiAction::ToggleMaximize);
+                            }
+                            if ui
+                                .add_enabled(can_archive, egui::Button::new("Архів"))
+                                .on_hover_text("Запис вибраної камери (A)")
+                                .on_disabled_hover_text("Архів є лише для камер реєстратора")
+                                .clicked()
+                            {
+                                actions.push(UiAction::Archive(target));
+                            }
+                            if ui
+                                .selectable_label(self.info_overlay, "Інфо")
+                                .on_hover_text("Технічна інформація на плитках (I)")
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleInfo);
+                            }
+                            if ui
+                                .selectable_label(fullscreen, "Повний екран")
+                                .on_hover_text("F, F11")
+                                .clicked()
+                            {
+                                actions.push(UiAction::Fullscreen);
+                            }
+                        });
+                    });
+            })
+            .response
+            .rect
+    }
+
+    /// Список камер зліва: стан, вибір, розгортання, архів.
+    fn camera_list(
+        &self,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        now: Instant,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let can_archive = self.args.recorder.is_some();
+        egui::Area::new(egui::Id::unique("camera_list"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(8.0, TOOLBAR_ZONE))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PLATE)
+                    .corner_radius(4.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(260.0);
+                        egui::ScrollArea::vertical()
+                            .max_height((screen.height() - TOOLBAR_ZONE - 24.0).max(60.0))
+                            .show(ui, |ui| {
+                                for (i, t) in self.tiles.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        let name = ui
+                                            .selectable_label(
+                                                i == self.selected,
+                                                format!("{}. {}", i + 1, t.spec.label),
+                                            )
+                                            .on_hover_text(
+                                                "Клік — вибрати, подвійний клік — розгорнути",
+                                            );
+                                        if name.double_clicked() {
+                                            actions.push(UiAction::Maximize(i));
+                                        } else if name.clicked() {
+                                            actions.push(UiAction::Select(i));
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(
+                                                t.short_state(now, self.visible(i)),
+                                            )
+                                            .small()
+                                            .weak(),
+                                        );
+                                        if can_archive
+                                            && t.spec.channel.is_some()
+                                            && ui
+                                                .small_button("Архів")
+                                                .on_hover_text("Запис цієї камери")
+                                                .clicked()
+                                        {
+                                            actions.push(UiAction::Archive(i));
+                                        }
+                                    });
+                                }
+                            });
+                    });
+            });
+    }
+
     /// Виконати дію з накладки.
     fn ui_action(&mut self, action: UiAction) {
         match action {
@@ -1363,7 +1687,25 @@ impl App {
             UiAction::Today => self.archive_today(),
             UiAction::Zoom => self.archive_zoom(),
             UiAction::Seek(t) => self.archive_seek(t, true),
+            UiAction::ToggleList => self.list_open = !self.list_open,
+            UiAction::Layout(side) => self.set_layout(side),
+            UiAction::Page(d) => self.set_page(self.page.saturating_add_signed(d as isize)),
+            // У розгорнутому режимі вибір камери в списку розгортає її.
+            UiAction::Select(i) if self.maximized.is_some() => {
+                self.select(i);
+                self.set_maximized(Some(i));
+            }
+            UiAction::Select(i) => self.select(i),
+            UiAction::Maximize(i) => {
+                self.select(i);
+                self.set_maximized(Some(i));
+            }
+            UiAction::ToggleMaximize => self.toggle_maximized(),
+            UiAction::Archive(i) => self.enter_archive(i, None, None),
+            UiAction::ToggleInfo => self.info_overlay = !self.info_overlay,
+            UiAction::Fullscreen => self.toggle_fullscreen(),
         }
+        self.redraw_window();
     }
 
     /// Подія воркера архіву.
@@ -1865,7 +2207,10 @@ impl ApplicationHandler<UserEvent> for App {
             } if !consumed => self.key(logical_key, physical_key),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
+                self.last_motion = Instant::now();
             }
+            // Курсор поза вікном: не над жодною плиткою і не над панеллю.
+            WindowEvent::CursorLeft { .. } => self.cursor = (f64::NAN, f64::NAN),
             WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
@@ -1884,6 +2229,16 @@ impl ApplicationHandler<UserEvent> for App {
         if self.egui_wake.is_some_and(|at| now >= at) {
             self.egui_wake = None;
             self.redraw_window();
+        }
+        // Панель намальована, а показувати її вже не треба: перемалювати без неї.
+        if self.toolbar_drawn.get() && self.gpu.is_some() {
+            let ppp = self
+                .gpu
+                .as_ref()
+                .map_or(1.0, |g| g.window.scale_factor() as f32);
+            if !self.toolbar_visible(ppp) {
+                self.redraw_window();
+            }
         }
         if self.hidden_since.is_some_and(|h| now >= h + HIDE_PAUSE) {
             self.pause();
@@ -2008,11 +2363,17 @@ fn main() -> ExitCode {
         egui_wake: None,
         selected: 0,
         maximized: None,
+        layout: None,
+        page: 0,
+        list_open: false,
+        last_motion: now,
+        toolbar_drawn: std::cell::Cell::new(false),
+        toolbar_rect: std::cell::Cell::new(None),
         start_queue: VecDeque::new(),
         next_start: now,
         hidden_since: None,
         paused: false,
-        cursor: (0.0, 0.0),
+        cursor: (f64::NAN, f64::NAN),
         modifiers: ModifiersState::empty(),
         last_click: None,
         close_at,

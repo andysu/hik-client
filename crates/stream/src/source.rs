@@ -352,6 +352,9 @@ struct ArchiveState {
     opened: bool,
     /// Кадрів показано в поточному сеансі.
     delivered: u64,
+    /// Пауза (`true`) чи продовження, надіслані між сеансами: застосовуються в
+    /// наступному сеансі, інакше застосунок показував би паузу під час відтворення.
+    deferred_pause: Option<bool>,
 }
 
 /// Темп показу: кадр показується тоді, коли настає його час від першого кадру, з
@@ -486,6 +489,14 @@ fn collapse_seeks(mut commands: Vec<Control>) -> Vec<Control> {
     commands
 }
 
+/// Чим закінчилася пауза перед повтором сеансу архіву.
+enum Wait {
+    Stopped,
+    Elapsed,
+    /// Перемотка: повторити одразу з нового часу.
+    Seek,
+}
+
 /// Що робити з кадром після декодування.
 enum Delivery {
     /// Показано.
@@ -517,6 +528,7 @@ impl Run<'_> {
             speed: Speed::Normal,
             opened: false,
             delivered: 0,
+            deferred_pause: None,
         });
         let mut silence = Silence::default();
         // Чи йшло відтворення після останньої перемотки: тоді тиша — кінець запису,
@@ -590,10 +602,56 @@ impl Run<'_> {
                 attempt: backoff.attempt(),
                 delay,
             });
-            if !self.sleep(delay) {
-                return;
+            match archive.as_mut() {
+                // В архіві команди, надіслані між сеансами, не губляться: перемотка
+                // перериває паузу перед повтором і відкриває сеанс з нового часу.
+                Some(a) => match self.wait_retry(delay, a) {
+                    Wait::Stopped => return,
+                    Wait::Elapsed => {}
+                    Wait::Seek => {
+                        silence.reset();
+                        played = false;
+                        first = true;
+                        backoff = Backoff::new(cfg.backoff_base, cfg.backoff_max);
+                    }
+                },
+                None => {
+                    if !self.sleep(delay) {
+                        return;
+                    }
+                }
             }
         }
+    }
+
+    /// Пауза перед повтором сеансу архіву з обробкою команд: швидкість запам'ятовується,
+    /// перемотка змінює час старту і перериває паузу, пауза і продовження відкладаються
+    /// до наступного сеансу (застосунок міг надіслати їх, поки сеанс уже обривався).
+    fn wait_retry(&self, delay: Duration, a: &mut ArchiveState) -> Wait {
+        let until = Instant::now() + delay;
+        let mut sought = false;
+        while !self.stopped() {
+            for command in collapse_seeks(self.commands.try_iter().collect()) {
+                match command {
+                    Control::Seek(t) => {
+                        a.start_ms = clamp_ms(t.seconds() * 1000, &a.archive);
+                        sought = true;
+                    }
+                    Control::Speed(speed) => a.speed = speed,
+                    Control::Pause => a.deferred_pause = Some(true),
+                    Control::Resume => a.deferred_pause = Some(false),
+                }
+            }
+            let now = Instant::now();
+            if sought {
+                return Wait::Seek;
+            }
+            if now >= until {
+                return Wait::Elapsed;
+            }
+            thread::sleep((until - now).min(Duration::from_millis(20)));
+        }
+        Wait::Stopped
     }
 
     /// Пауза з перевіркою зупинки; `false` — зупинено.
@@ -754,7 +812,12 @@ impl Run<'_> {
                 // RTSP-перемотка — перевідкриття: спершу дочитати пачку команд, щоб
                 // швидкість, задана разом з перемоткою, не загубилася.
                 let mut reopen = None;
-                for command in collapse_seeks(self.commands.try_iter().collect()) {
+                let mut batch: Vec<Control> = Vec::new();
+                if a.deferred_pause.take() == Some(true) {
+                    batch.push(Control::Pause);
+                }
+                batch.extend(self.commands.try_iter());
+                for command in collapse_seeks(batch) {
                     match command {
                         Control::Pause | Control::Resume if reopen.is_some() => {}
                         Control::Speed(speed) => {

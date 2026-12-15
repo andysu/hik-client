@@ -1,6 +1,25 @@
-//! Вибір плитки в сітці: стрілки і пошук плитки під курсором.
+//! Вибір плитки в сітці: стрілки, пошук плитки під курсором, сторінки сітки.
+
+use std::ops::Range;
 
 use hikview_render::Rect;
+
+/// Кількість сторінок для `n` плиток по `per_page` на сторінці (принаймні одна).
+pub fn pages(n: usize, per_page: usize) -> usize {
+    n.div_ceil(per_page.max(1)).max(1)
+}
+
+/// Сторінка, на якій плитка `i`.
+pub fn page_of(i: usize, per_page: usize) -> usize {
+    i / per_page.max(1)
+}
+
+/// Плитки сторінки `page` серед `n`.
+pub fn page_range(page: usize, n: usize, per_page: usize) -> Range<usize> {
+    let per_page = per_page.max(1);
+    let start = (page * per_page).min(n);
+    start..(start + per_page).min(n)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
@@ -53,6 +72,21 @@ mod tests {
         for d in [Dir::Left, Dir::Right, Dir::Up, Dir::Down] {
             assert_eq!(step(0, 1, 1, d), 0);
         }
+    }
+
+    #[test]
+    fn pages_cover_all_tiles() {
+        assert_eq!(pages(5, 4), 2);
+        assert_eq!(pages(4, 4), 1);
+        assert_eq!(pages(0, 4), 1);
+        assert_eq!(pages(16, 1), 16);
+        assert_eq!(page_of(4, 4), 1);
+        assert_eq!(page_of(3, 4), 0);
+        assert_eq!(page_range(0, 5, 4), 0..4);
+        assert_eq!(page_range(1, 5, 4), 4..5);
+        // Сторінка за межами — порожня.
+        assert_eq!(page_range(3, 5, 4), 5..5);
+        assert_eq!(page_range(0, 5, 9), 0..5);
     }
 
     #[test]

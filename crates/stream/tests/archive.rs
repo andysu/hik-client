@@ -200,3 +200,44 @@ fn speed_set_during_pause_applies_after_resume() {
         resumed.elapsed()
     );
 }
+
+#[test]
+fn seek_during_retry_wait_reconnects_at_once() {
+    // Порт 1 закритий: кожен сеанс — «немає зв'язку», далі пауза перед повтором.
+    let mut cfg = SourceConfig::archive(
+        "rtsp://127.0.0.1:1/Streaming/tracks/101/?starttime={start}&endtime={end}",
+        Archive {
+            start: t0(),
+            end: t0().add_seconds(3600),
+        },
+    );
+    cfg.backoff_base = Duration::from_secs(4);
+    cfg.backoff_max = Duration::from_secs(8);
+    let (tx, events) = mpsc::channel();
+    let mut source = Source::spawn(cfg, Arc::new(FrameSlot::new()), move |e| {
+        let _ = tx.send(e);
+    })
+    .expect("потік джерела");
+    let next = |want: fn(&SourceEvent) -> bool| loop {
+        match events.recv_timeout(Duration::from_secs(10)) {
+            Ok(e) if want(&e) => return e,
+            Ok(_) => {}
+            Err(e) => panic!("подію не отримано: {e}"),
+        }
+    };
+    let SourceEvent::Retrying { delay, .. } = next(|e| matches!(e, SourceEvent::Retrying { .. }))
+    else {
+        unreachable!()
+    };
+    assert!(delay >= Duration::from_secs(2), "{delay:?}");
+    let sent = Instant::now();
+    source.send(Control::Seek(t0().add_seconds(600)));
+    next(|e| matches!(e, SourceEvent::Connecting { .. }));
+    // Без обробки команд між сеансами повтор був би лише через `delay` (2–4 с).
+    assert!(
+        sent.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        sent.elapsed()
+    );
+    source.stop();
+}

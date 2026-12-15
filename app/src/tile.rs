@@ -420,6 +420,28 @@ impl Tile {
         }
     }
 
+    /// Короткий стан для списку камер. «Немає сигналу» — лише для видимої плитки (`visible`):
+    /// час останнього кадру оновлюється, коли кадр показано.
+    pub fn short_state(&self, now: Instant, visible: bool) -> &'static str {
+        match &self.shown_feed().state {
+            State::Running
+                if visible
+                    && self
+                        .last_frame
+                        .is_some_and(|t| now.duration_since(t) > NO_SIGNAL) =>
+            {
+                "немає сигналу"
+            }
+            State::Running => "відео",
+            State::Queued | State::Connecting { .. } | State::Opened => "підключення",
+            State::Retrying { .. } => "перепідключення",
+            State::Failed(_) => "помилка",
+            State::Ended => "кінець",
+            State::Paused => "пауза",
+            State::Idle => "—",
+        }
+    }
+
     /// Напис у куті розгорнутої плитки про основний потік, поки показується субпотік.
     pub fn main_badge(&self, now: Instant) -> Option<String> {
         if let Some(notice) = &self.main_notice {
