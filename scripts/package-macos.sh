@@ -2,16 +2,15 @@
 # Пакет HikView.app для macOS (Intel або Apple Silicon — за архітектурою цього Mac).
 #
 # Збирає `hikview` у release, кладе в пакет разом з бібліотеками FFmpeg з
-# third_party/ffmpeg (посилання на них переписуються на шлях усередині пакета),
-# додає запускач із діалогами macOS (адреса реєстратора, логін, пароль) і підписує
-# пакет локальним підписом (ad-hoc). Результат: dist/HikView.app і dist/HikView-<версія>-<арх>.zip.
+# third_party/ffmpeg (посилання на них переписуються на шлях усередині пакета) і
+# підписує пакет локальним підписом (ad-hoc). Результат: dist/HikView.app і
+# dist/HikView-<версія>-<арх>.zip.
 #
 # Використання (на Mac, після ./scripts/build-ffmpeg.sh):
 #   ./scripts/package-macos.sh
 #
-# Пароль у пакет і на диск не записується: запускач питає його щоразу і передає
-# застосунку через змінну середовища HIK_PASS. Адреса і логін запам'ятовуються в
-# ~/Library/Application Support/HikView/launcher.conf.
+# Пакет запускає hikview без аргументів: відкривається екран пристроїв (Фаза 8).
+# Паролі — у Keychain, журнал — ~/Library/Logs/HikView/hikview.log.
 #
 # Сумісно з bash 3.2 (стандартний на macOS).
 set -euo pipefail
@@ -95,7 +94,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>HikView</string>
   <key>CFBundleDisplayName</key><string>HikView</string>
   <key>CFBundleIdentifier</key><string>local.hikview.client</string>
-  <key>CFBundleExecutable</key><string>HikViewLauncher</string>
+  <key>CFBundleExecutable</key><string>hikview</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -105,78 +104,6 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# Запускач: діалоги macOS для адреси, логіна і пароля, далі hikview.
-# Ім'я відрізняється від `hikview` не лише регістром: файлова система macOS зазвичай
-# нечутлива до регістру, і `HikView` перезаписав би сам застосунок.
-cat > "$APP/Contents/MacOS/HikViewLauncher" <<'LAUNCHER'
-#!/bin/bash
-# Запускач HikView: питає адресу реєстратора, логін і пароль і запускає hikview.
-set -u
-DIR="$(cd "$(dirname "$0")" && pwd)"
-CONF_DIR="$HOME/Library/Application Support/HikView"
-CONF="$CONF_DIR/launcher.conf"
-LOG_DIR="$HOME/Library/Logs/HikView"
-LOG="$LOG_DIR/hikview.log"
-
-# Діалог із полем вводу; $1 — питання, $2 — типове значення, $3 = 1 — приховане поле.
-# Значення передаються аргументами, тож лапки в них не ламають AppleScript.
-ask() {
-  /usr/bin/osascript - "$1" "$2" "$3" <<'OSA'
-on run argv
-  set q to item 1 of argv
-  set d to item 2 of argv
-  if item 3 of argv is "1" then
-    set r to display dialog q default answer d with hidden answer with title "HikView" buttons {"Скасувати", "Далі"} default button "Далі" cancel button "Скасувати"
-  else
-    set r to display dialog q default answer d with title "HikView" buttons {"Скасувати", "Далі"} default button "Далі" cancel button "Скасувати"
-  end if
-  return text returned of r
-end run
-OSA
-}
-
-alert() {
-  /usr/bin/osascript - "$1" >/dev/null <<'OSA'
-on run argv
-  display dialog (item 1 of argv) with title "HikView" buttons {"OK"} default button "OK" with icon stop
-end run
-OSA
-}
-
-HOST=""
-USER_NAME="admin"
-if [ -f "$CONF" ]; then
-  HOST="$(sed -n 's/^host=//p' "$CONF" | head -1)"
-  USER_NAME="$(sed -n 's/^user=//p' "$CONF" | head -1)"
-fi
-
-HOST="$(ask "Адреса реєстратора (IP або ім'я, без http://):" "$HOST" 0)" || exit 0
-case "$HOST" in
-  ""|*[!A-Za-z0-9.:-]*) alert "Адреса може містити лише латинські літери, цифри, крапки, двокрапки і дефіси."; exit 1 ;;
-esac
-USER_NAME="$(ask "Логін на реєстраторі:" "$USER_NAME" 0)" || exit 0
-case "$USER_NAME" in
-  ""|*[[:cntrl:]]*) alert "Логін не може бути порожнім."; exit 1 ;;
-esac
-PASS="$(ask "Пароль користувача $USER_NAME:" "" 1)" || exit 0
-
-mkdir -p "$CONF_DIR" "$LOG_DIR"
-printf 'host=%s\nuser=%s\n' "$HOST" "$USER_NAME" > "$CONF"
-
-export HIK_PASS="$PASS"
-unset PASS
-"$DIR/hikview" --host "$HOST" --user "$USER_NAME" > "$LOG" 2>&1
-code=$?
-if [ "$code" -ne 0 ]; then
-  alert "HikView завершився з помилкою (код $code).
-
-$(tail -n 6 "$LOG")
-
-Повний журнал: $LOG"
-fi
-exit "$code"
-LAUNCHER
-chmod +x "$APP/Contents/MacOS/HikViewLauncher"
 
 # Застосунок має лишитися двійковим файлом Mach-O, а не скриптом.
 if ! file "$APP/Contents/MacOS/hikview" | grep -q 'Mach-O'; then

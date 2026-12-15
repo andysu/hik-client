@@ -3031,6 +3031,32 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
+/// Запуск із пакета HikView.app (Finder, Dock): виводу в термінал немає, тож журнал
+/// пишеться у `~/Library/Logs/HikView/hikview.log` (перезаписується при кожному запуску).
+#[cfg(target_os = "macos")]
+fn log_to_file_in_bundle() {
+    use std::os::fd::AsRawFd;
+    let in_bundle =
+        std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
+    let Some(home) = std::env::var_os("HOME").filter(|_| in_bundle) else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(home).join("Library/Logs/HikView");
+    let file =
+        std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(dir.join("hikview.log")));
+    if let Ok(f) = file {
+        // SAFETY: dup2 замінює дескриптори 1 і 2 копією відкритого файлу; `f` живе до
+        // кінця виклику, копії — до кінця процесу.
+        unsafe {
+            libc::dup2(f.as_raw_fd(), 1);
+            libc::dup2(f.as_raw_fd(), 2);
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn log_to_file_in_bundle() {}
+
 fn main() -> ExitCode {
     // Перевірка сховища паролів ОС (Фаза 8.2): запис, читання і видалення тестового запису.
     if std::env::args().nth(1).as_deref() == Some("--check-secrets") {
@@ -3042,7 +3068,14 @@ fn main() -> ExitCode {
             }
         };
     }
-    let argv: Vec<String> = std::env::args().skip(1).collect();
+    // Старі версії macOS передають застосунку з Finder аргумент `-psn_…`.
+    let argv: Vec<String> = std::env::args()
+        .skip(1)
+        .filter(|a| !a.starts_with("-psn_"))
+        .collect();
+    if argv.is_empty() {
+        log_to_file_in_bundle();
+    }
     if let Some((path, seconds)) = args::devices_mode(&argv) {
         return run(args::empty(), None, Some(path), seconds);
     }

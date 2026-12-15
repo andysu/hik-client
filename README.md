@@ -291,7 +291,7 @@ cargo run --release -p hikview-stream --example ffmpeg_info -- <файл або 
 ```bash
 cargo run -p hikview-render --example window -- --seconds 5
 ```
-Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md). Тестовий пакет `HikView.app` для Mac збирає `./scripts/package-macos.sh` (на Mac, після збірки FFmpeg): застосунок запускається подвійним кліком і питає адресу реєстратора, логін і пароль.
+Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md). Тестовий пакет `HikView.app` для Mac збирає `./scripts/package-macos.sh` (на Mac, після збірки FFmpeg): застосунок запускається подвійним кліком і відкриває екран пристроїв; журнал — у `~/Library/Logs/HikView/hikview.log`.
 
 Утиліта замірів `hikview-probe` (Фаза 1): підключення, декодування, лічильники кадрів, бітрейт, GOP, час декодування.
 ```bash
