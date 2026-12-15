@@ -64,6 +64,8 @@ pub struct SourceConfig {
     /// Архів: у `url` підставляються `{start}` і `{end}` (формат `YYYYMMDDTHHMMSSZ`)
     /// для кожного відкриття; файл перемотується за часом від `start`.
     pub archive: Option<Archive>,
+    /// Архів: з якого часу почати (у межах періоду); без нього — з `Archive::start`.
+    pub archive_from: Option<RecTime>,
 }
 
 /// Період архіву в часі реєстратора.
@@ -124,6 +126,7 @@ impl SourceConfig {
             backoff_max: Duration::from_secs(30),
             watchdog: Duration::from_secs(10),
             archive: None,
+            archive_from: None,
         }
     }
 
@@ -508,7 +511,9 @@ impl Run<'_> {
         let mut was_running = false;
         let mut archive = cfg.archive.map(|a| ArchiveState {
             archive: a,
-            start_ms: a.start.seconds() * 1000,
+            start_ms: cfg.archive_from.map_or(a.start.seconds() * 1000, |t| {
+                clamp_ms(t.seconds() * 1000, &a)
+            }),
             speed: Speed::Normal,
             opened: false,
             delivered: 0,
@@ -746,8 +751,12 @@ impl Run<'_> {
             }
             // Команди архіву.
             if let Some(a) = archive.as_deref_mut() {
+                // RTSP-перемотка — перевідкриття: спершу дочитати пачку команд, щоб
+                // швидкість, задана разом з перемоткою, не загубилася.
+                let mut reopen = None;
                 for command in collapse_seeks(self.commands.try_iter().collect()) {
                     match command {
+                        Control::Pause | Control::Resume if reopen.is_some() => {}
                         Control::Speed(speed) => {
                             a.speed = speed;
                             pacer = Pacer::new(resync);
@@ -756,7 +765,8 @@ impl Run<'_> {
                         Control::Seek(t) => {
                             let at = clamp_ms(t.seconds() * 1000, &a.archive);
                             if rtsp {
-                                return Ok(End::Reopen(at));
+                                reopen = Some(at);
+                                continue;
                             }
                             let zero = a.archive.start.seconds() * 1000;
                             deadline.arm(cfg.timeout);
@@ -767,23 +777,30 @@ impl Run<'_> {
                             pacer = Pacer::new(resync);
                             last_output = Instant::now();
                         }
-                        Control::Pause => match self.paused(&mut ictx, rtsp, &deadline) {
-                            Paused::Stopped => return Ok(End::Stopped),
-                            Paused::Reopen(t) => {
-                                let at = t
-                                    .map(|t| clamp_ms(t.seconds() * 1000, &a.archive))
-                                    .or_else(|| {
-                                        (a.delivered > 0).then(|| self.stats.position()).flatten()
-                                    })
-                                    .unwrap_or(a.start_ms);
-                                return Ok(End::Reopen(at));
+                        Control::Pause => {
+                            match self.paused(&mut ictx, rtsp, &deadline, &mut a.speed) {
+                                Paused::Stopped => return Ok(End::Stopped),
+                                Paused::Reopen(t) => {
+                                    let at = t
+                                        .map(|t| clamp_ms(t.seconds() * 1000, &a.archive))
+                                        .or_else(|| {
+                                            (a.delivered > 0)
+                                                .then(|| self.stats.position())
+                                                .flatten()
+                                        })
+                                        .unwrap_or(a.start_ms);
+                                    return Ok(End::Reopen(at));
+                                }
+                                Paused::Resumed => {
+                                    pacer = Pacer::new(resync);
+                                    last_output = Instant::now();
+                                }
                             }
-                            Paused::Resumed => {
-                                pacer = Pacer::new(resync);
-                                last_output = Instant::now();
-                            }
-                        },
+                        }
                     }
+                }
+                if let Some(at) = reopen {
+                    return Ok(End::Reopen(at));
                 }
             }
             let limit = if seen_key {
@@ -923,6 +940,7 @@ impl Run<'_> {
         ictx: &mut ffmpeg::format::context::Input,
         rtsp: bool,
         deadline: &Deadline,
+        speed: &mut Speed,
     ) -> Paused {
         const LONG: Duration = Duration::from_secs(30);
         let since = Instant::now();
@@ -961,7 +979,9 @@ impl Run<'_> {
                     };
                 }
                 Ok(Control::Seek(t)) => break Paused::Reopen(Some(t)),
-                Ok(Control::Pause | Control::Speed(_)) => {}
+                // Швидкість, задана на паузі, діє після продовження.
+                Ok(Control::Speed(s)) => *speed = s,
+                Ok(Control::Pause) => {}
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => break Paused::Stopped,
             }

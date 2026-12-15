@@ -1,15 +1,17 @@
 //! HikView: нативний клієнт для реєстраторів Hikvision.
 //!
 //! Фаза 4: сітка до 16 камер. Фаза 5: розгорнута плитка камери реєстратора
-//! перемикається на основний потік.
+//! перемикається на основний потік. Фаза 7.2: архів розгорнутої камери з шкалою часу.
 //!   HIK_PASS=... hikview --host IP --user USER --channels 1-16 --stream sub
 //!   hikview a.mp4 b.mp4 c.mp4 --loop
 
+mod archive;
 mod args;
 mod gpu;
 mod grid;
 mod recorder;
 mod tile;
+mod timeline;
 
 use std::collections::VecDeque;
 use std::process::ExitCode;
@@ -17,8 +19,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hikview_core::rtsp;
+use hikview_core::time::RecTime;
 use hikview_render::{Rect, grid as grid_cells, grid_dims};
-use hikview_stream::{FrameSlot, SourceConfig, SourceEvent};
+use hikview_stream::{Archive, Control, FrameSlot, SourceConfig, SourceEvent, Speed};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -26,6 +29,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy}
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
+use archive::{ArchiveView, Search, SearchResult, Start};
 use args::{Args, Parsed};
 use gpu::{Gpu, Overlay};
 use grid::Dir;
@@ -65,6 +69,12 @@ enum UserEvent {
     Frame(usize, Kind),
     /// Подія воркера потоку плитки з номером його запуску.
     Source(usize, Kind, u64, SourceEvent),
+    /// Новий кадр архіву.
+    ArchiveFrame,
+    /// Подія воркера архіву з номером його запуску.
+    Archive(u64, SourceEvent),
+    /// Результат пошуку відрізків з номером пошуку.
+    Search(u64, SearchResult),
 }
 
 struct App {
@@ -93,6 +103,16 @@ struct App {
     surface_wait: Timing,
     /// Технічна інформація на плитках (клавіша I).
     info_overlay: bool,
+    /// Архів розгорнутої камери.
+    archive: Option<ArchiveView>,
+    /// Воркери архіву попередніх переглядів: завершуються у фоні, лічильники — в підсумок.
+    archive_old: Vec<Feed>,
+    /// Номер останнього запущеного пошуку: результати старих пошуків відкидаються.
+    search_generation: u64,
+    /// Останній номер запуску воркера архіву: новий перегляд продовжує нумерацію, щоб
+    /// події воркера попереднього перегляду не пройшли перевірку.
+    archive_generation: u64,
+    password: Option<String>,
     error: Option<String>,
 }
 
@@ -175,8 +195,9 @@ impl App {
 
     /// Поставити в чергу запуску плитки, які можна запускати.
     fn queue_all(&mut self) {
+        let archive_tile = self.archive.as_ref().map(|a| a.tile);
         self.start_queue = (0..self.tiles.len())
-            .filter(|&i| self.tiles[i].sub.restartable())
+            .filter(|&i| self.tiles[i].sub.restartable() && archive_tile != Some(i))
             .collect();
         for &i in &self.start_queue {
             self.tiles[i].sub.state = State::Queued;
@@ -227,6 +248,12 @@ impl App {
     }
 
     fn stop_all(&mut self) {
+        if let Some(a) = self.archive.as_mut() {
+            a.feed.stop();
+        }
+        for f in &mut self.archive_old {
+            f.stop();
+        }
         for t in &self.tiles {
             t.sub.stop_async();
             if let Some(m) = &t.main {
@@ -243,6 +270,10 @@ impl App {
 
     /// Розгорнута плитка: запустити основний потік, поки показуючи субпотік.
     fn begin_main(&mut self, i: usize) {
+        // В архіві основний потік не потрібен: одна RTSP-сесія на камеру.
+        if self.archive.is_some() {
+            return;
+        }
         let t = &mut self.tiles[i];
         if t.main.is_none() {
             return;
@@ -349,6 +380,22 @@ impl App {
         );
         self.paused = true;
         self.start_queue.clear();
+        // Архів продовжиться з позиції, лише якщо відтворення йшло; кінець запису, помилку
+        // і очікування списку відрізків лишаємо як є.
+        if let Some(a) = self.archive.as_mut()
+            && matches!(
+                a.feed.state,
+                State::Running | State::Opened | State::Connecting { .. } | State::Retrying { .. }
+            )
+        {
+            a.resume_at = a.position().or(a.resume_at);
+            a.pending_pause = a.paused || a.pending_pause;
+            a.seek = None;
+            a.feed.stop_detached();
+            let _ = a.feed.slot.take();
+            a.feed.state = State::Paused;
+        }
+        let archive_tile = self.archive.as_ref().map(|a| a.tile);
         self.stop_all();
         for (i, t) in self.tiles.iter_mut().enumerate() {
             // Помилку без повторів і кінець файлу лишаємо як є: після паузи їх не запускаємо.
@@ -362,7 +409,8 @@ impl App {
             t.main_live = false;
             t.sub_released = false;
             t.main_requested = None;
-            t.sub.set_hidden(self.maximized.is_some_and(|m| m != i));
+            t.sub
+                .set_hidden(self.maximized.is_some_and(|m| m != i) || archive_tile == Some(i));
             t.last_frame = None;
             let _ = t.sub.slot.take();
             if let Some(gpu) = self.gpu.as_mut() {
@@ -379,7 +427,15 @@ impl App {
         eprintln!("вікно знову видно: потоки запускаються");
         self.paused = false;
         self.queue_all();
-        if let Some(i) = self.maximized {
+        if let Some(at) = self.archive.as_mut().and_then(|a| a.resume_at.take()) {
+            let pause = self.archive.as_ref().is_some_and(|a| a.pending_pause);
+            self.archive_play(at);
+            if let Some(a) = self.archive.as_mut() {
+                a.pending_pause = pause;
+            }
+        } else if self.archive.is_some() {
+            // Архів не відтворювався (кінець, помилка, пошук): живий потік не потрібен.
+        } else if let Some(i) = self.maximized {
             self.begin_main(i);
         }
         self.redraw_window();
@@ -441,6 +497,15 @@ impl App {
 
     fn update_title(&self) {
         let Some(gpu) = &self.gpu else { return };
+        if let Some(a) = &self.archive {
+            let pos = a.position().map(clock).unwrap_or_default();
+            gpu.window.set_title(&format!(
+                "HikView — архів · {} · {} {pos}",
+                self.tiles[a.tile].spec.label,
+                a.day_time().isapi().get(..10).unwrap_or_default()
+            ));
+            return;
+        }
         let t = &self.tiles[self.selected];
         let mut parts = Vec::new();
         if self.tiles.len() > 1 {
@@ -492,6 +557,26 @@ impl App {
                 let font = egui::FontId::proportional(13.0);
                 // Усе, що належить плитці, малюється лише в її межах.
                 let painter = painter.with_clip_rect(r);
+                if let Some(a) = self.archive.as_ref().filter(|a| a.tile == i) {
+                    if let Some(text) = a.status_text() {
+                        painter.rect_filled(r, 0.0, STALE_DIM);
+                        let pad = egui::vec2(6.0, 3.0);
+                        let mut job = egui::text::LayoutJob::simple(
+                            text,
+                            font,
+                            egui::Color32::WHITE,
+                            (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
+                        );
+                        job.halign = egui::Align::Center;
+                        let galley = painter.layout_job(job);
+                        let pos = r.center() - galley.rect.center().to_vec2();
+                        let plate = galley.rect.translate(pos.to_vec2()).expand2(pad);
+                        painter.rect_filled(plate, 3.0, PLATE);
+                        painter.galley(pos, galley, egui::Color32::WHITE);
+                    }
+                    self.draw_archive_panel(&painter, a, r.width(), r.height());
+                    continue;
+                }
                 let status = tile.status_text(now);
                 if status.is_some() {
                     // Застиглий або порожній кадр затемнено, щоб його не сприйняли за живе відео.
@@ -594,6 +679,21 @@ impl App {
             // і під час його перепідключення показується субпотік.
             // Кадр основного потоку беремо лише з працюючого сеансу: до події
             // Running і під час перепідключення показується субпотік.
+            if let Some(a) = self.archive.as_mut().filter(|a| a.tile == i) {
+                let Some(stamped) = a.feed.slot.take() else {
+                    continue;
+                };
+                let gpu = self.gpu.as_mut().expect("перевірено вище");
+                match gpu.upload(i, &stamped.frame) {
+                    Ok(()) => {
+                        a.feed.shown += 1;
+                        self.tiles[i].shown_since += 1;
+                        self.tiles[i].last_frame = Some(started);
+                    }
+                    Err(e) => eprintln!("архів: кадр відкинуто: {e}"),
+                }
+                continue;
+            }
             let main_frame = match &self.tiles[i].main {
                 Some(m)
                     if self.maximized == Some(i) && m.running() && m.state == State::Running =>
@@ -709,6 +809,24 @@ impl App {
             }
         }
         lines.extend(mains);
+        let feeds: Vec<&Feed> = self
+            .archive_old
+            .iter()
+            .chain(self.archive.as_ref().map(|a| &a.feed))
+            .collect();
+        if !feeds.is_empty() {
+            let c = feeds
+                .iter()
+                .fold(tile::Counters::default(), |c, f| c + f.counters());
+            lines.push(format!(
+                "  архів: переглядів {}, декодовано {}, показано {}, повторних спроб {}, декодування {}",
+                feeds.len(),
+                c.frames,
+                feeds.iter().map(|f| f.shown).sum::<u64>(),
+                c.reconnects,
+                feeds.last().map(|f| f.decode_mode()).unwrap_or_default()
+            ));
+        }
         let mode = if self.tiles.len() == 1 {
             format!(", декодування {}", self.tiles[0].sub.decode_mode())
                 + &self.tiles[0]
@@ -733,6 +851,16 @@ impl App {
     }
 
     fn key(&mut self, logical: Key, physical: PhysicalKey) {
+        if self.archive.is_some() && self.archive_key(&logical, physical) {
+            return;
+        }
+        // A у розгорнутій плитці камери реєстратора — архів.
+        if physical == PhysicalKey::Code(KeyCode::KeyA) && self.modifiers.is_empty() {
+            if let Some(i) = self.maximized {
+                self.enter_archive(i, None, None);
+            }
+            return;
+        }
         let digit = match physical {
             PhysicalKey::Code(c) => digit(c),
             _ => None,
@@ -788,6 +916,10 @@ impl App {
     }
 
     fn click(&mut self) {
+        if self.archive.is_some() {
+            self.archive_click();
+            return;
+        }
         let now = Instant::now();
         let cells = self.cells();
         let hit = grid::hit(&cells, self.tiles.len(), self.cursor.0, self.cursor.1);
@@ -830,6 +962,15 @@ impl App {
         if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
             earliest(self.next_tick);
         }
+        // Стан архіву (буферизація, перепідключення) і позиція в заголовку.
+        if self.hidden_since.is_none() && self.archive.is_some() {
+            earliest(self.next_tick);
+        }
+        if self.archive.as_ref().is_some_and(|a| a.feed.retiring())
+            || self.archive_old.iter().any(Feed::retiring)
+        {
+            earliest(Instant::now() + REAP);
+        }
         // Зупинені воркери завершуються у фоні: перевіряти, чи їх можна прибрати.
         let retiring = |t: &Tile| t.sub.retiring() || t.main.as_ref().is_some_and(Feed::retiring);
         if self.tiles.iter().any(retiring) {
@@ -837,6 +978,581 @@ impl App {
         }
         at
     }
+}
+
+/// Архів розгорнутої камери (Фаза 7.2).
+impl App {
+    /// Налаштування ISAPI для пошуку відрізків; `None` — без пароля чи з `--no-isapi`.
+    fn isapi_config(&self) -> Option<hikview_isapi::Config> {
+        let rec = self.args.recorder.as_ref().filter(|r| r.isapi)?;
+        let mut cfg =
+            hikview_isapi::Config::new(rec.host.clone(), rec.user.clone()?, self.password.clone()?);
+        cfg.port = rec.isapi_port;
+        cfg.https = rec.https;
+        cfg.accept_invalid_certs = rec.insecure_tls;
+        cfg.timeout = self.args.timeout;
+        Some(cfg)
+    }
+
+    /// Відкрити архів камери плитки `i`: доба `date` (без неї — сьогодні), час `at`
+    /// (секунд від початку доби; без нього — 2 хв тому для сьогодні, інакше перший запис).
+    fn enter_archive(&mut self, i: usize, date: Option<RecTime>, at: Option<i64>) {
+        if self.archive.is_some() {
+            return;
+        }
+        let (Some(channel), Some(rec)) = (self.tiles[i].spec.channel, self.args.recorder.as_ref())
+        else {
+            eprintln!(
+                "{}: архів є лише для камер реєстратора (--host)",
+                self.tiles[i].spec.label
+            );
+            return;
+        };
+        let template =
+            rtsp::playback_template(&rec.host, rec.rtsp_port, rec.user.as_deref(), channel);
+        let url = match &self.password {
+            Some(p) => rtsp::with_password(&template, p),
+            None => template,
+        };
+        let slot = {
+            let proxy = self.proxy.clone();
+            Arc::new(FrameSlot::with_notify(move || {
+                let _ = proxy.send_event(UserEvent::ArchiveFrame);
+            }))
+        };
+        let mut feed = Feed::new(url, slot, State::Idle);
+        feed.generation = self.archive_generation;
+        // В архіві одна сесія на камеру: основний потік і субпотік плитки зупиняються.
+        if self.maximized == Some(i) {
+            self.end_main(i);
+        }
+        let today = archive::local_now().day_start();
+        let day = match date {
+            Some(d) if d.seconds() > today.seconds() => {
+                eprintln!(
+                    "архів: доба {} ще не настала, показується сьогодні",
+                    &d.isapi()[..10]
+                );
+                today
+            }
+            Some(d) => d,
+            None => today,
+        };
+        self.archive = Some(ArchiveView::new(i, channel, day.seconds() * 1000, feed));
+        self.select(i);
+        self.set_maximized(Some(i));
+        self.start_queue.retain(|&q| q != i);
+        let t = &mut self.tiles[i];
+        t.sub.stop_detached();
+        t.sub.state = State::Idle;
+        t.sub.set_hidden(true);
+        let _ = t.sub.slot.take();
+        eprintln!("{}: архів", self.tiles[i].spec.label);
+        self.archive_open_day(day, at);
+    }
+
+    /// Назад до живого відео розгорнутої камери.
+    fn exit_archive(&mut self) {
+        let Some(mut a) = self.archive.take() else {
+            return;
+        };
+        a.feed.stop_detached();
+        let _ = a.feed.slot.take();
+        self.archive_generation = a.feed.generation;
+        self.archive_old.push(a.feed);
+        let i = a.tile;
+        self.tiles[i].sub.set_hidden(false);
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear(i);
+        }
+        eprintln!("{}: архів закрито, живе відео", self.tiles[i].spec.label);
+        if !self.paused {
+            self.start_feed(i, Kind::Sub);
+            if self.maximized == Some(i) {
+                self.begin_main(i);
+            }
+        }
+        self.update_title();
+        self.redraw_window();
+    }
+
+    /// Показати добу `day`: новий пошук відрізків і старт з `at` (див. `enter_archive`).
+    fn archive_open_day(&mut self, day: RecTime, at: Option<i64>) {
+        let now = archive::local_now();
+        let today = now.day_start();
+        let day = day.day_start();
+        if day.seconds() > today.seconds() {
+            return;
+        }
+        let Some(a) = self.archive.as_mut() else {
+            return;
+        };
+        a.feed.stop_detached();
+        let _ = a.feed.slot.take();
+        a.feed.state = State::Idle;
+        a.day = day.seconds() * 1000;
+        a.today = day == today;
+        a.records.clear();
+        a.seek = None;
+        a.resume_at = None;
+        a.paused = false;
+        a.pending_pause = false;
+        a.waiting = None;
+        let tile = a.tile;
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.clear(tile);
+        }
+        eprintln!("архів: доба {}", &day.isapi()[..10]);
+        let start = match at {
+            Some(s) => Start::At((day.seconds() + s) * 1000),
+            None if day == today => Start::Recent((now.seconds() - archive::TODAY_LAG_S) * 1000),
+            None => Start::First,
+        };
+        // Старт чекає на список відрізків (~0,6 с), щоб не почати в прогалині;
+        // без ISAPI — одразу.
+        if let Some(a) = self.archive.as_mut() {
+            a.waiting = Some(start);
+        }
+        if !self.start_search() {
+            let t = self.archive.as_mut().and_then(|a| {
+                a.waiting.take();
+                a.start_time(start)
+            });
+            if let Some(t) = t {
+                self.archive_play(t);
+            }
+        }
+        self.update_title();
+        self.redraw_window();
+    }
+
+    /// Запустити пошук відрізків доби; `false` — пошуку не буде (без ISAPI чи потоку).
+    fn start_search(&mut self) -> bool {
+        self.search_generation += 1;
+        let generation = self.search_generation;
+        let cfg = self.isapi_config();
+        let Some(a) = self.archive.as_mut() else {
+            return false;
+        };
+        a.search_generation = generation;
+        let Some(cfg) = cfg else {
+            a.search = Search::Unavailable;
+            return false;
+        };
+        a.search = Search::Running;
+        let proxy = self.proxy.clone();
+        let started = archive::spawn_search(cfg, a.channel, a.day_time(), move |r| {
+            let _ = proxy.send_event(UserEvent::Search(generation, r));
+        });
+        if !started {
+            a.search = Search::Failed("потік пошуку не запустився".into());
+        }
+        started
+    }
+
+    /// Запустити воркер архіву з часу `t` (мс).
+    fn archive_play(&mut self, t: i64) {
+        let Some(a) = self.archive.as_ref() else {
+            return;
+        };
+        let day = a.day_time();
+        let mut cfg = self.config(a.feed.url(), Kind::Main);
+        cfg.live = false;
+        cfg.repeat = false;
+        cfg.archive = Some(Archive {
+            start: day,
+            end: day.next_day(),
+        });
+        cfg.archive_from = Some(RecTime::from_seconds(t.div_euclid(1000)));
+        let proxy = self.proxy.clone();
+        let paused = self.paused;
+        let a = self.archive.as_mut().expect("перевірено вище");
+        a.waiting = None;
+        a.paused = false;
+        a.pending_pause = false;
+        // Вікно приховане: почати, коли його знову буде видно.
+        if paused {
+            a.resume_at = Some(t);
+            a.feed.state = State::Paused;
+            return;
+        }
+        a.seek = Some((t, Instant::now()));
+        a.resume_at = None;
+        a.feed.stop_detached();
+        let _ = a.feed.slot.take();
+        a.feed.start(cfg, move |generation, e| {
+            let _ = proxy.send_event(UserEvent::Archive(generation, e));
+        });
+        if a.speed != Speed::Normal
+            && let Some(s) = a.feed.source()
+        {
+            s.send(Control::Speed(a.speed));
+        }
+        eprintln!("архів: відтворення з {}", clock(t));
+        self.redraw_window();
+    }
+
+    /// Перейти до часу `t` (мс) з урахуванням прогалин.
+    fn archive_seek(&mut self, t: i64, forward: bool) {
+        let Some(a) = self.archive.as_mut() else {
+            return;
+        };
+        let Some(t) = a.snap(t, forward) else {
+            eprintln!(
+                "архів: {} запису за цю добу немає",
+                if forward { "далі" } else { "раніше" }
+            );
+            return;
+        };
+        let live = matches!(
+            a.feed.state,
+            State::Running | State::Opened | State::Connecting { .. } | State::Retrying { .. }
+        );
+        match a.feed.source() {
+            Some(source) if live => {
+                source.send(Control::Seek(RecTime::from_seconds(t.div_euclid(1000))));
+                a.seek = Some((t, Instant::now()));
+                a.paused = false;
+                eprintln!("архів: перемотка на {}", clock(t));
+                self.redraw_window();
+            }
+            // Воркер завершився (кінець запису, немає запису): запустити заново.
+            _ => self.archive_play(t),
+        }
+    }
+
+    fn archive_toggle_pause(&mut self) {
+        let Some(a) = self.archive.as_mut() else {
+            return;
+        };
+        match (&a.feed.state, a.feed.source()) {
+            (State::Running, Some(s)) if a.seek.is_none() => {
+                a.paused = !a.paused;
+                s.send(if a.paused {
+                    Control::Pause
+                } else {
+                    Control::Resume
+                });
+            }
+            // Після кінця запису чи помилки пробіл запускає відтворення знову.
+            (State::Ended | State::Failed(_), _) => {
+                if let Some(t) = a.position() {
+                    self.archive_play(t);
+                }
+                return;
+            }
+            // Буферизація: пауза поставиться з першим кадром.
+            _ => a.pending_pause = !a.pending_pause,
+        }
+        self.redraw_window();
+    }
+
+    fn archive_speed(&mut self, speed: Speed) {
+        let Some(a) = self.archive.as_mut() else {
+            return;
+        };
+        a.speed = speed;
+        if let Some(s) = a.feed.source() {
+            s.send(Control::Speed(speed));
+        }
+        self.redraw_window();
+    }
+
+    /// Клавіші архіву; `false` — клавішу обробляє звичайний режим (F, F11, I).
+    fn archive_key(&mut self, logical: &Key, physical: PhysicalKey) -> bool {
+        let PhysicalKey::Code(code) = physical else {
+            return true;
+        };
+        let shift = self.modifiers.shift_key();
+        let plain = self.modifiers.is_empty() || self.modifiers == ModifiersState::SHIFT;
+        let step = if shift { 60_000 } else { 10_000 };
+        let position = self.archive.as_ref().and_then(|a| a.position());
+        let day = self.archive.as_ref().map_or(0, |a| a.day);
+        match code {
+            KeyCode::KeyF | KeyCode::KeyI | KeyCode::F11 => return false,
+            KeyCode::Escape | KeyCode::KeyA if plain => self.exit_archive(),
+            KeyCode::Space => self.archive_toggle_pause(),
+            KeyCode::ArrowLeft => self.archive_seek(position.unwrap_or(day) - step, false),
+            KeyCode::ArrowRight => self.archive_seek(position.unwrap_or(day) + step, true),
+            KeyCode::BracketLeft => self.archive_speed(Speed::Half),
+            KeyCode::BracketRight => self.archive_speed(Speed::Normal),
+            KeyCode::PageUp => self.archive_shift_day(-1),
+            KeyCode::PageDown => self.archive_shift_day(1),
+            KeyCode::Home => self.archive_today(),
+            KeyCode::KeyZ if plain => self.archive_zoom(),
+            _ => {}
+        }
+        // Escape без розпізнаної фізичної клавіші (рідкісні розкладки) — за логічною.
+        if *logical == Key::Named(NamedKey::Escape) && self.archive.is_some() {
+            self.exit_archive();
+        }
+        true
+    }
+
+    fn archive_shift_day(&mut self, days: i64) {
+        if let Some(a) = self.archive.as_ref() {
+            let day = a.day_time().add_seconds(days * 86_400);
+            self.archive_open_day(day, None);
+        }
+    }
+
+    fn archive_today(&mut self) {
+        self.archive_open_day(archive::local_now().day_start(), None);
+    }
+
+    fn archive_zoom(&mut self) {
+        if let Some(a) = self.archive.as_mut() {
+            a.zoom = a.zoom.toggle();
+            self.redraw_window();
+        }
+    }
+
+    /// Клік у режимі архіву: шкала і кнопки панелі.
+    fn archive_click(&mut self) {
+        let Some(gpu) = &self.gpu else { return };
+        let ppp = gpu.window.scale_factor() as f32;
+        let (w, h) = gpu.size();
+        let l = timeline::layout(w as f32 / ppp, h as f32 / ppp);
+        let (x, y) = (self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp);
+        let Some(a) = self.archive.as_ref() else {
+            return;
+        };
+        if l.bar.contains(x, y) || l.labels.contains(x, y) {
+            let win = timeline::window(a.day, a.zoom, a.position());
+            let t = timeline::time_at(x, l.bar.x, l.bar.w, win);
+            self.archive_seek(t, true);
+        } else if l.prev.contains(x, y) {
+            self.archive_shift_day(-1);
+        } else if l.next.contains(x, y) {
+            self.archive_shift_day(1);
+        } else if l.today.contains(x, y) {
+            self.archive_today();
+        } else if l.zoom.contains(x, y) {
+            self.archive_zoom();
+        }
+    }
+
+    /// Подія воркера архіву.
+    fn archive_event(&mut self, generation: u64, event: SourceEvent) {
+        let Some(a) = self.archive.as_mut() else {
+            return;
+        };
+        if self.paused || !a.feed.running() || a.feed.generation != generation {
+            return;
+        }
+        match &event {
+            SourceEvent::Opened(info) => eprintln!(
+                "архів: відкрито {}x{} {}, апаратний пристрій: {}",
+                info.width,
+                info.height,
+                info.codec,
+                info.hw_device.as_deref().unwrap_or("немає")
+            ),
+            SourceEvent::Running => {
+                if a.pending_pause
+                    && let Some(s) = a.feed.source()
+                {
+                    s.send(Control::Pause);
+                    a.paused = true;
+                    a.pending_pause = false;
+                }
+                if let Some((t, since)) = a.seek.take() {
+                    eprintln!(
+                        "архів: перший кадр через {:.0} мс (ціль {})",
+                        since.elapsed().as_secs_f64() * 1000.0,
+                        clock(t)
+                    );
+                }
+            }
+            SourceEvent::Retrying {
+                error,
+                attempt,
+                delay,
+            } => eprintln!(
+                "архів: {error}; спроба {attempt}, наступна через {:.1} с",
+                delay.as_secs_f64()
+            ),
+            SourceEvent::Failed(e) => {
+                a.seek = None;
+                eprintln!("архів: {e}");
+            }
+            SourceEvent::Ended => {
+                a.seek = None;
+                eprintln!(
+                    "архів: кінець запису, позиція {}",
+                    a.position().map(clock).unwrap_or_default()
+                );
+            }
+            SourceEvent::Connecting { .. } => {}
+        }
+        a.feed.apply(event);
+        self.update_title();
+        self.redraw_window();
+    }
+
+    /// Результат пошуку відрізків.
+    fn archive_search_done(&mut self, generation: u64, result: SearchResult) {
+        let Some(a) = self.archive.as_mut() else {
+            return;
+        };
+        if a.search_generation != generation {
+            return;
+        }
+        match result {
+            Ok(found) => {
+                eprintln!(
+                    "архів: пошук: відрізків {}, проміжків запису {}, за {} мс{}",
+                    found.segments,
+                    found.records.len(),
+                    found.took.as_millis(),
+                    found
+                        .incomplete
+                        .as_deref()
+                        .map(|n| format!("; неповно: {n}"))
+                        .unwrap_or_default()
+                );
+                a.records = found.records.clone();
+                a.search = Search::Done(found);
+            }
+            Err(e) => {
+                eprintln!("архів: пошук не вдався: {e}");
+                a.search = Search::Failed(e);
+            }
+        }
+        if let Some(start) = a.waiting.take() {
+            // `None` — записів за добу немає: нічого не відкривати.
+            if let Some(t) = a.start_time(start) {
+                self.archive_play(t);
+            }
+        }
+        self.redraw_window();
+    }
+
+    /// Панель архіву внизу вікна.
+    fn draw_archive_panel(
+        &self,
+        painter: &egui::Painter,
+        a: &ArchiveView,
+        width: f32,
+        height: f32,
+    ) {
+        let l = timeline::layout(width, height);
+        let rect = |r: timeline::Area| {
+            egui::Rect::from_min_size(egui::pos2(r.x, r.y), egui::vec2(r.w, r.h))
+        };
+        let font = egui::FontId::proportional(13.0);
+        let small = egui::FontId::proportional(11.0);
+        let white = egui::Color32::WHITE;
+        painter.rect_filled(rect(l.panel), 0.0, PLATE);
+        let button = |r: timeline::Area, text: &str| {
+            painter.rect_filled(rect(r), 3.0, egui::Color32::from_white_alpha(28));
+            painter.text(
+                rect(r).center(),
+                egui::Align2::CENTER_CENTER,
+                text,
+                font.clone(),
+                white,
+            );
+        };
+        button(l.prev, "<");
+        button(l.date, a.day_time().isapi().get(..10).unwrap_or_default());
+        button(l.next, ">");
+        button(l.today, "Сьогодні");
+        button(l.zoom, a.zoom.label());
+        // Рядок стану: камера, позиція, швидкість, пауза, пошук.
+        let mut parts = vec![self.tiles[a.tile].spec.label.clone()];
+        parts.push(a.position().map(clock).unwrap_or_else(|| "—".into()));
+        if a.speed == Speed::Half {
+            parts.push("x0.5".into());
+        }
+        if a.paused || a.pending_pause {
+            parts.push("пауза".into());
+        }
+        parts.push(a.search_text());
+        let mut job =
+            egui::text::LayoutJob::simple_singleline(parts.join(" · "), font.clone(), white);
+        job.wrap = egui::text::TextWrapping::truncate_at_width(l.status.w.max(1.0));
+        let galley = painter.layout_job(job);
+        painter.galley(
+            egui::pos2(
+                l.status.x,
+                l.status.y + (l.status.h - galley.size().y) / 2.0,
+            ),
+            galley,
+            white,
+        );
+        // Смуга: фон, відрізки запису, позиція.
+        let bar = rect(l.bar);
+        painter.rect_filled(bar, 2.0, egui::Color32::from_gray(55));
+        let win = timeline::window(a.day, a.zoom, a.position());
+        let x = |t: i64| timeline::x_at(t, l.bar.x, l.bar.w, win);
+        let bar_painter = painter.with_clip_rect(bar);
+        for s in a
+            .records
+            .iter()
+            .filter(|s| s.end > win.start && s.start < win.end)
+        {
+            let (x0, x1) = (x(s.start.max(win.start)), x(s.end.min(win.end)));
+            bar_painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(x0, bar.top() + 3.0),
+                    egui::pos2((x1).max(x0 + 1.0), bar.bottom() - 3.0),
+                ),
+                0.0,
+                SELECTED,
+            );
+        }
+        if let Some(p) = a.position().filter(|&p| win.contains(p)) {
+            let px = x(p);
+            bar_painter.rect_filled(
+                egui::Rect::from_min_max(
+                    egui::pos2(px - 1.0, bar.top()),
+                    egui::pos2(px + 1.0, bar.bottom()),
+                ),
+                0.0,
+                white,
+            );
+        }
+        // Позначки і підписи під смугою.
+        for (t, label) in timeline::ticks(win, a.day) {
+            let tx = x(t);
+            painter.line_segment(
+                [
+                    egui::pos2(tx, bar.bottom()),
+                    egui::pos2(tx, bar.bottom() + 3.0),
+                ],
+                egui::Stroke::new(1.0, egui::Color32::from_gray(170)),
+            );
+            let align = if tx <= l.bar.x + 1.0 {
+                egui::Align2::LEFT_TOP
+            } else if tx >= l.bar.x + l.bar.w - 1.0 {
+                egui::Align2::RIGHT_TOP
+            } else {
+                egui::Align2::CENTER_TOP
+            };
+            painter.text(
+                egui::pos2(tx, l.labels.y + 2.0),
+                align,
+                label,
+                small.clone(),
+                egui::Color32::from_gray(210),
+            );
+        }
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            "Пробіл — пауза · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · PageUp/PageDown — доба · Z — масштаб · Esc — живе відео".into(),
+            small,
+            egui::Color32::from_gray(190),
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(l.hint.w.max(1.0));
+        let galley = painter.layout_job(job);
+        painter.galley(egui::pos2(l.hint.x, l.hint.y + 2.0), galley, white);
+    }
+}
+
+/// Час доби `HH:MM:SS` для мс від 1970-01-01.
+fn clock(ms: i64) -> String {
+    let t = RecTime::from_seconds(ms.div_euclid(1000)).isapi();
+    t.get(11..19).unwrap_or(&t).to_string()
 }
 
 /// Технічна інформація про показуваний потік плитки (клавіша I).
@@ -903,6 +1619,16 @@ impl ApplicationHandler<UserEvent> for App {
                     self.select(i);
                     self.set_maximized(Some(i));
                 }
+                if let Some(start) = self.args.archive {
+                    match self
+                        .tiles
+                        .iter()
+                        .position(|t| t.spec.channel == Some(start.channel))
+                    {
+                        Some(i) => self.enter_archive(i, start.date, start.at),
+                        None => eprintln!("--archive: каналу {} немає серед плиток", start.channel),
+                    }
+                }
                 self.update_title();
                 self.redraw_window();
             }
@@ -915,11 +1641,20 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::ArchiveFrame => {
+                if self.archive.is_some() {
+                    self.redraw_window();
+                }
+            }
+            UserEvent::Archive(generation, e) => self.archive_event(generation, e),
+            UserEvent::Search(generation, r) => self.archive_search_done(generation, r),
             UserEvent::Frame(i, kind) => {
-                let wanted = match kind {
-                    Kind::Main => self.maximized == Some(i),
-                    Kind::Sub => self.visible(i) && !self.tiles[i].main_live,
-                };
+                let in_archive = self.archive.as_ref().is_some_and(|a| a.tile == i);
+                let wanted = !in_archive
+                    && match kind {
+                        Kind::Main => self.maximized == Some(i),
+                        Kind::Sub => self.visible(i) && !self.tiles[i].main_live,
+                    };
                 if wanted {
                     self.redraw_window();
                 }
@@ -1027,9 +1762,19 @@ impl ApplicationHandler<UserEvent> for App {
                 m.reap();
             }
         }
+        if let Some(a) = self.archive.as_mut() {
+            a.feed.reap();
+        }
+        for f in &mut self.archive_old {
+            f.reap();
+        }
         if now >= self.next_tick {
             self.next_tick = now + TICK;
             if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
+                self.redraw_window();
+            }
+            if self.hidden_since.is_none() && self.archive.is_some() {
+                self.update_title();
                 self.redraw_window();
             }
         }
@@ -1139,6 +1884,11 @@ fn main() -> ExitCode {
         redraw_time: Timing::default(),
         surface_wait: Timing::default(),
         info_overlay: false,
+        archive: None,
+        archive_old: Vec::new(),
+        search_generation: 0,
+        archive_generation: 0,
+        password,
         error: None,
     };
     if let Err(e) = event_loop.run_app(&mut app) {

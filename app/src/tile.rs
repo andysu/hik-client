@@ -127,6 +127,11 @@ impl Feed {
         self.source.is_some()
     }
 
+    /// Запущений воркер (для команд архіву і позиції).
+    pub fn source(&self) -> Option<&Source> {
+        self.source.as_ref()
+    }
+
     /// Зупинити воркер (з очікуванням його потоку і зупинених раніше).
     pub fn stop(&mut self) {
         self.stop_detached();
@@ -464,6 +469,7 @@ mod tests {
                 source: "a.mp4".into(),
                 label: "a.mp4".into(),
                 main: None,
+                channel: None,
             },
             feed("sub", State::Queued),
             main.then(|| feed("main", State::Idle)),

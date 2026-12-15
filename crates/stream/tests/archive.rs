@@ -39,6 +39,10 @@ struct Run {
 }
 
 fn start(end_offset_s: i64, realtime: bool) -> Run {
+    start_at(end_offset_s, realtime, None)
+}
+
+fn start_at(end_offset_s: i64, realtime: bool, from: Option<RecTime>) -> Run {
     let mut cfg = SourceConfig::archive(
         data(),
         Archive {
@@ -47,6 +51,7 @@ fn start(end_offset_s: i64, realtime: bool) -> Run {
         },
     );
     cfg.realtime = realtime;
+    cfg.archive_from = from;
     let times = Arc::new(Mutex::new(Vec::new()));
     let cell: Arc<OnceLock<Weak<FrameSlot<Frame>>>> = Arc::new(OnceLock::new());
     let slot = {
@@ -104,6 +109,13 @@ fn time_of_frames_and_end_of_file() {
     assert_eq!(times[0], ms(0));
     assert_eq!(times[99], ms(9900));
     assert!(times.windows(2).all(|w| w[1] - w[0] == 100));
+}
+
+#[test]
+fn starts_from_given_time() {
+    let times = start_at(60, false, Some(t0().add_seconds(6))).finish(Duration::from_secs(20));
+    assert_eq!(times.first(), Some(&ms(6000)));
+    assert_eq!(times.len(), 40);
 }
 
 #[test]
@@ -168,4 +180,23 @@ fn half_speed_doubles_time() {
     let half = measure(Speed::Half);
     assert!(normal < Duration::from_millis(2600), "{normal:?}");
     assert!(half > Duration::from_millis(3200), "{half:?}");
+}
+
+#[test]
+fn speed_set_during_pause_applies_after_resume() {
+    let run = start(60, true);
+    run.source.send(Control::Seek(t0().add_seconds(8)));
+    std::thread::sleep(Duration::from_millis(200));
+    run.source.send(Control::Pause);
+    std::thread::sleep(Duration::from_millis(200));
+    run.source.send(Control::Speed(Speed::Half));
+    let resumed = Instant::now();
+    run.source.send(Control::Resume);
+    run.finish(Duration::from_secs(10));
+    // Лишалося ≈1,8 с запису: x1 — ≈1,8 с, x0,5 — ≈3,6 с.
+    assert!(
+        resumed.elapsed() > Duration::from_millis(2800),
+        "{:?}",
+        resumed.elapsed()
+    );
 }

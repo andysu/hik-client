@@ -1006,6 +1006,7 @@ dependencies = [
  "hikview-isapi",
  "hikview-render",
  "hikview-stream",
+ "libc",
  "pollster",
  "wgpu",
  "winit",

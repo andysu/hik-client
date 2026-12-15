@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use hikview_core::rtsp::{self, StreamKind};
+use hikview_core::time::RecTime;
 
 /// Найбільше плиток у сітці (4×4).
 pub const MAX_SOURCES: usize = 16;
@@ -42,6 +43,10 @@ hikview: перегляд камер у сітці до 16 плиток
   --loop              файли відтворювати по колу
   --fullscreen        відкрити на весь екран
   --maximized N       одразу розгорнути плитку N (з 1)
+  --archive N         одразу відкрити архів каналу N (потрібен --host)
+  --date YYYY-MM-DD   з --archive: доба архіву (за замовчуванням сьогодні)
+  --at HH:MM[:SS]     з --archive: з якого часу (за замовчуванням з першого запису доби,
+                      для сьогодні — 2 хв тому)
   --seconds N         закрити вікно через N секунд і надрукувати підсумок (для перевірок)
   -h, --help          ця довідка
 
@@ -53,7 +58,17 @@ hikview: перегляд камер у сітці до 16 плиток
   стрілки, 1–9 (розгорнуто) перемкнути камеру
   I                         технічна інформація: кодек, роздільність, к/с, бітрейт
   F, F11                    повний екран
-  Esc                       з розгорнутої плитки — до сітки, інакше вийти з повного екрана";
+  Esc                       з розгорнутої плитки — до сітки, інакше вийти з повного екрана
+  A (розгорнуто)            архів камери реєстратора і назад до живого відео
+
+В архіві:
+  пробіл                    пауза і продовження
+  ←, →                      назад, вперед на 10 с (з Shift — на 1 хв)
+  [, ]                      швидкість x0.5, x1
+  PageUp, PageDown, Home    попередня, наступна доба, сьогодні
+  Z                         масштаб шкали: доба або година
+  клік по шкалі             перейти до часу; кнопки над шкалою — доба і масштаб
+  Esc, A                    назад до живого відео";
 
 /// Джерело плитки.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -64,6 +79,8 @@ pub struct Spec {
     pub label: String,
     /// Основний потік тієї самої камери (без пароля), якщо плитка показує субпотік.
     pub main: Option<String>,
+    /// Канал реєстратора (для архіву); для файлу чи URL — немає.
+    pub channel: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -82,6 +99,18 @@ pub struct Args {
     pub seconds: Option<u64>,
     /// Реєстратор, якщо джерела задано через `--host`.
     pub recorder: Option<Recorder>,
+    /// Відкрити архів одразу після запуску.
+    pub archive: Option<ArchiveStart>,
+}
+
+/// `--archive N [--date D] [--at T]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ArchiveStart {
+    pub channel: u32,
+    /// Початок доби; без нього — сьогодні.
+    pub date: Option<RecTime>,
+    /// Секунд від початку доби.
+    pub at: Option<i64>,
 }
 
 /// Реєстратор із `--host`: потрібен, щоб після ISAPI перебудувати джерела.
@@ -110,6 +139,7 @@ impl Recorder {
             label,
             main: (self.kind != StreamKind::Main)
                 .then(|| rtsp::live_url(&self.host, self.rtsp_port, user, n, StreamKind::Main)),
+            channel: Some(n),
         }
     }
 }
@@ -156,7 +186,11 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         maximized: None,
         seconds: None,
         recorder: None,
+        archive: None,
     };
+    let mut archive_channel: Option<u32> = None;
+    let mut archive_date: Option<RecTime> = None;
+    let mut archive_at: Option<i64> = None;
 
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -199,6 +233,22 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                 );
             }
             "--seconds" => out.seconds = Some(number(&value("--seconds")?, "--seconds")?),
+            "--archive" => archive_channel = Some(number(&value("--archive")?, "--archive")?),
+            "--date" => {
+                let v = value("--date")?;
+                archive_date = Some(
+                    RecTime::parse(&v)
+                        .filter(|t| t.seconds() == t.day_start().seconds())
+                        .ok_or_else(|| format!("--date: очікується YYYY-MM-DD, отримано {v}"))?,
+                );
+            }
+            "--at" => {
+                let v = value("--at")?;
+                archive_at =
+                    Some(time_of_day(&v).ok_or_else(|| {
+                        format!("--at: очікується HH:MM або HH:MM:SS, отримано {v}")
+                    })?);
+            }
             s if s.starts_with('-') => return Err(format!("невідома опція: {s}")),
             _ => urls.push(arg),
         }
@@ -218,6 +268,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                     label: label_for(&source),
                     main: main.clone().or_else(|| main_of(&source)),
                     source,
+                    channel: None,
                 })
                 .collect()
         }
@@ -267,6 +318,21 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     }
     if out.threads == 0 {
         return Err("--threads має бути більше 0".into());
+    }
+    if let Some(channel) = archive_channel {
+        if out.recorder.is_none() {
+            return Err("--archive працює лише з --host".into());
+        }
+        if channel == 0 {
+            return Err("--archive: номер каналу починається з 1".into());
+        }
+        out.archive = Some(ArchiveStart {
+            channel,
+            date: archive_date,
+            at: archive_at,
+        });
+    } else if archive_date.is_some() || archive_at.is_some() {
+        return Err("--date і --at працюють лише з --archive".into());
     }
     if insecure_tls && !https {
         return Err("--insecure-tls працює лише з --https".into());
@@ -375,6 +441,20 @@ fn rtsp_channel(source: &str) -> Option<u32> {
     (id >= 100).then_some(id / 100)
 }
 
+/// `HH:MM` або `HH:MM:SS` → секунд від початку доби.
+fn time_of_day(s: &str) -> Option<i64> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if !(2..=3).contains(&parts.len()) {
+        return None;
+    }
+    let n: Vec<i64> = parts
+        .iter()
+        .map(|p| (p.len() == 2).then(|| p.parse().ok()).flatten())
+        .collect::<Option<_>>()?;
+    let (h, m, sec) = (n[0], n[1], n.get(2).copied().unwrap_or(0));
+    (h < 24 && m < 60 && sec < 60).then_some(h * 3600 + m * 60 + sec)
+}
+
 fn number<T: std::str::FromStr>(s: &str, name: &str) -> Result<T, String> {
     s.parse()
         .map_err(|_| format!("{name}: очікується число, отримано `{s}`"))
@@ -410,6 +490,7 @@ mod tests {
                 source: "rtsp://viewer@10.0.0.5:554/Streaming/Channels/301".into(),
                 label: "Канал 3".into(),
                 main: None,
+                channel: Some(3),
             }]
         );
         assert_eq!(a.main_hwaccel.as_deref(), Some("auto"));
@@ -562,5 +643,47 @@ mod tests {
         );
         assert!(run(&["a.mp4", "--maximized", "0"]).is_err());
         assert!(run(&["a.mp4", "b.mp4", "--maximized", "3"]).is_err());
+    }
+
+    #[test]
+    fn archive_options() {
+        let a = run(&[
+            "--host",
+            "h",
+            "--archive",
+            "2",
+            "--date",
+            "2026-12-14",
+            "--at",
+            "07:05",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.archive,
+            Some(ArchiveStart {
+                channel: 2,
+                date: RecTime::parse("2026-12-14"),
+                at: Some(7 * 3600 + 5 * 60),
+            })
+        );
+        let a = run(&["--host", "h", "--archive", "1"]).unwrap();
+        assert_eq!(a.archive.unwrap().date, None);
+        assert!(run(&["a.mp4", "--archive", "1"]).is_err());
+        assert!(run(&["--host", "h", "--date", "2026-12-14"]).is_err());
+        assert!(run(&["--host", "h", "--archive", "0"]).is_err());
+        assert!(
+            run(&[
+                "--host",
+                "h",
+                "--archive",
+                "1",
+                "--date",
+                "2026-12-14T08:00:00"
+            ])
+            .is_err()
+        );
+        assert!(run(&["--host", "h", "--archive", "1", "--at", "24:00"]).is_err());
+        assert!(run(&["--host", "h", "--archive", "1", "--at", "7:5"]).is_err());
+        assert_eq!(time_of_day("23:59:59"), Some(86399));
     }
 }

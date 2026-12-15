@@ -81,6 +81,17 @@ pub fn playback_path(channel: u32, from: &RecTime, to: &RecTime) -> String {
     )
 }
 
+/// Шаблон URL архіву без пароля: `starttime={start}&endtime={end}`; воркер архіву
+/// (`hikview_stream::SourceConfig::archive`) підставляє час на кожне відкриття.
+pub fn playback_template(host: &str, port: u16, user: Option<&str>, channel: u32) -> String {
+    let live = live_url(host, port, user, channel, StreamKind::Main);
+    let base = live.split("/Streaming/").next().unwrap_or(&live);
+    format!(
+        "{base}/Streaming/tracks/{}/?starttime={{start}}&endtime={{end}}",
+        channel * 100 + 1
+    )
+}
+
 /// URL архіву без пароля: `rtsp://user@host:port/Streaming/tracks/N01/?starttime=…&endtime=…`.
 pub fn playback_url(
     host: &str,
@@ -181,6 +192,10 @@ mod tests {
         assert_eq!(
             playback_url("fe80::1", 554, None, 1, &from, &to),
             "rtsp://[fe80::1]:554/Streaming/tracks/101/?starttime=20261215T080000Z&endtime=20261215T081000Z"
+        );
+        assert_eq!(
+            playback_template("10.0.0.1", 554, Some("admin"), 12),
+            "rtsp://admin@10.0.0.1:554/Streaming/tracks/1201/?starttime={start}&endtime={end}"
         );
     }
 
