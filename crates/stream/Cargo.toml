@@ -8,12 +8,12 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hikview-core.workspace = true
 ffmpeg-next.workspace = true
 thiserror.workspace = true
 arc-swap.workspace = true
 
 [dev-dependencies]
-hikview-core.workspace = true
 
 [lints]
 workspace = true

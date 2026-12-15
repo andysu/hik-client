@@ -59,6 +59,7 @@ fn solid(
         format,
         planes,
         pts: None,
+        time_ms: None,
         key: true,
         range,
         matrix: ColorMatrix::Bt601,

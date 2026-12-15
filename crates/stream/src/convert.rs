@@ -107,6 +107,7 @@ impl Converter {
             format,
             planes,
             pts,
+            time_ms: None,
             key,
             range,
             matrix,

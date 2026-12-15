@@ -67,6 +67,7 @@ fn set_ffmpeg_log(level: FfmpegLog) {
         FfmpegLog::Error => Level::Error,
         FfmpegLog::Warning => Level::Warning,
         FfmpegLog::Info => Level::Info,
+        FfmpegLog::Trace => Level::Trace,
     });
 }
 

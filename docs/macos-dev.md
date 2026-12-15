@@ -216,6 +216,15 @@ target/release/examples/isapi_info --host IP --user USER --search 1 --date $(dat
 ```
 Очікується: «пошук: канал 1 … відрізків N, сторінок M», без «увага»; завантаження «зупинено за лімітом --max-mb». Файл після перевірки видаліть (`rm /tmp/hik-test.bin`): у ньому запис з камери.
 
+### Архів: воркер відтворення (Фаза 7.1)
+
+```bash
+cargo build --release -p hikview-stream --example archive_play
+target/release/examples/archive_play --host IP --user USER --channel 1 --from "$(date -v-3H +%Y-%m-%dT%H:%M:%S)" --seconds 34 | grep -E 'команда|подія|позиція'
+target/release/examples/archive_play --host IP --user USER --channel 1 --from "$(date -v+1H +%Y-%m-%dT%H:%M:%S)" --seconds 10 --plain | grep -E 'подія'
+```
+Очікується в першій команді: позиція росте на 1 с за секунду; на 6–11 с пауза (позиція стоїть, «пауза»); на 16 с перемотка на +10 хв — «перший кадр через N мс»; з 22 до 28 с x0.5 (позиція росте на 0,5 с за секунду); після 28 с знову 1 с за секунду без стрибка. У другій (старт у майбутньому): `Failed(NoRecord)` за 1–2 с.
+
 ## 4. Що надіслати у звіті
 
 - Вивід команди з розділу 2.

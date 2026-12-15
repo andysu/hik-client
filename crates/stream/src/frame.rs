@@ -113,6 +113,9 @@ pub struct Frame {
     pub planes: Vec<Plane>,
     /// Час кадру в потоці (PTS у секундах від початку потоку), якщо відомий.
     pub pts: Option<Duration>,
+    /// Архів: час запису кадру, мс від 1970-01-01 у часі реєстратора
+    /// (`RecTime::seconds() * 1000`); для live — `None`.
+    pub time_ms: Option<i64>,
     pub key: bool,
     pub range: ColorRange,
     pub matrix: ColorMatrix,
@@ -140,6 +143,7 @@ impl Frame {
             format,
             planes,
             pts: None,
+            time_ms: None,
             key: true,
             range,
             matrix: ColorMatrix::default(),

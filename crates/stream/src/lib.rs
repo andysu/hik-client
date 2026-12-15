@@ -13,7 +13,9 @@ pub use convert::{ConvertError, Converter};
 pub use error::{Stage, StreamError};
 pub use frame::{ColorMatrix, ColorRange, Frame, FrameError, PixelFormat, Plane};
 pub use slot::{FrameSlot, Stamped};
-pub use source::{Source, SourceConfig, SourceEvent, SourceStats, StreamInfo};
+pub use source::{
+    Archive, Control, Source, SourceConfig, SourceEvent, SourceStats, Speed, StreamInfo,
+};
 
 /// Ініціалізувати FFmpeg один раз на процес і залишити в журналі FFmpeg лише помилки
 /// (Hikvision на початку кожного потоку дає попередження `PPS id out of range`).

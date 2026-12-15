@@ -1,0 +1,171 @@
+//! Архівний режим джерела на синтетичному файлі `smpte-64x48-10s-h264.mp4`
+//! (64×48, 100 кадрів, 10 к/с, ключовий кадр щосекунди; GStreamer `videotestsrc`, `x264enc`).
+
+use std::path::PathBuf;
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::time::{Duration, Instant};
+
+use hikview_core::time::RecTime;
+use hikview_stream::{
+    Archive, Control, Frame, FrameSlot, Source, SourceConfig, SourceEvent, Speed,
+};
+
+fn data() -> String {
+    let p: PathBuf = [
+        env!("CARGO_MANIFEST_DIR"),
+        "tests",
+        "data",
+        "smpte-64x48-10s-h264.mp4",
+    ]
+    .iter()
+    .collect();
+    p.to_string_lossy().into_owned()
+}
+
+fn t0() -> RecTime {
+    RecTime::parse("2026-12-15T08:00:00").unwrap()
+}
+
+fn ms(offset_ms: i64) -> i64 {
+    t0().seconds() * 1000 + offset_ms
+}
+
+/// Запущене джерело, що збирає час кожного кадру (через колбек слота, без втрат).
+struct Run {
+    source: Source,
+    times: Arc<Mutex<Vec<i64>>>,
+    events: mpsc::Receiver<SourceEvent>,
+}
+
+fn start(end_offset_s: i64, realtime: bool) -> Run {
+    let mut cfg = SourceConfig::archive(
+        data(),
+        Archive {
+            start: t0(),
+            end: t0().add_seconds(end_offset_s),
+        },
+    );
+    cfg.realtime = realtime;
+    let times = Arc::new(Mutex::new(Vec::new()));
+    let cell: Arc<OnceLock<Weak<FrameSlot<Frame>>>> = Arc::new(OnceLock::new());
+    let slot = {
+        let (cell, times) = (Arc::clone(&cell), Arc::clone(&times));
+        Arc::new(FrameSlot::with_notify(move || {
+            if let Some(slot) = cell.get().and_then(Weak::upgrade)
+                && let Some(f) = slot.take()
+            {
+                times
+                    .lock()
+                    .unwrap()
+                    .push(f.frame.time_ms.expect("час кадру"));
+            }
+        }))
+    };
+    let _ = cell.set(Arc::downgrade(&slot));
+    let (tx, events) = mpsc::channel();
+    let source = Source::spawn(cfg, slot, move |e| {
+        let _ = tx.send(e);
+    })
+    .expect("потік джерела");
+    Run {
+        source,
+        times,
+        events,
+    }
+}
+
+impl Run {
+    /// Дочекатися `Ended` (або `Failed`) і повернути час кадрів.
+    fn finish(mut self, limit: Duration) -> Vec<i64> {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.events.recv_timeout(Duration::from_millis(10)) {
+                Ok(SourceEvent::Ended) => break,
+                Ok(SourceEvent::Failed(e)) => panic!("помилка джерела: {e}"),
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+            assert!(Instant::now() < deadline, "джерело не завершилося");
+        }
+        self.source.stop();
+        std::mem::take(&mut *self.times.lock().unwrap())
+    }
+
+    fn frames(&self) -> usize {
+        self.times.lock().unwrap().len()
+    }
+}
+
+#[test]
+fn time_of_frames_and_end_of_file() {
+    let times = start(60, false).finish(Duration::from_secs(20));
+    assert_eq!(times.len(), 100);
+    assert_eq!(times[0], ms(0));
+    assert_eq!(times[99], ms(9900));
+    assert!(times.windows(2).all(|w| w[1] - w[0] == 100));
+}
+
+#[test]
+fn stops_at_end_of_period() {
+    let times = start(5, false).finish(Duration::from_secs(20));
+    assert_eq!(times.first(), Some(&ms(0)));
+    assert_eq!(times.last(), Some(&ms(4900)));
+}
+
+#[test]
+fn seek_skips_to_exact_time() {
+    let run = start(60, true);
+    // Ключовий кадр — щосекунди; показ має початися рівно з 7 с.
+    run.source.send(Control::Seek(t0().add_seconds(7)));
+    let times = run.finish(Duration::from_secs(10));
+    let after: Vec<_> = times.iter().filter(|&&t| t >= ms(7000)).collect();
+    assert_eq!(after.first(), Some(&&ms(7000)));
+    assert_eq!(times.last(), Some(&ms(9900)));
+    // До перемотки встиг показатися щонайбільше перший кадр.
+    assert!(times.len() <= 31, "{}", times.len());
+}
+
+#[test]
+fn pause_and_resume() {
+    let run = start(60, true);
+    std::thread::sleep(Duration::from_millis(500));
+    run.source.send(Control::Pause);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        run.source
+            .stats()
+            .paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    let paused_at = run.frames();
+    std::thread::sleep(Duration::from_millis(600));
+    assert_eq!(run.frames(), paused_at, "на паузі кадри не йдуть");
+    let position = run.source.stats().position().unwrap();
+    run.source.send(Control::Resume);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(run.frames() > paused_at, "після паузи кадри йдуть");
+    // Продовжує з того ж місця, а не з урахуванням часу паузи.
+    let times = run.times.lock().unwrap().clone();
+    assert_eq!(times[paused_at], position + 100);
+    run.source.send(Control::Seek(t0().add_seconds(9)));
+    run.finish(Duration::from_secs(10));
+}
+
+#[test]
+fn half_speed_doubles_time() {
+    // Остання секунда файлу: x1 — ~1 с, x0,5 — ~2 с.
+    let measure = |speed| {
+        let run = start(60, true);
+        run.source.send(Control::Speed(speed));
+        run.source.send(Control::Seek(t0().add_seconds(8)));
+        let started = Instant::now();
+        let times = run.finish(Duration::from_secs(10));
+        assert_eq!(times.iter().filter(|&&t| t >= ms(8000)).count(), 20);
+        started.elapsed()
+    };
+    let normal = measure(Speed::Normal);
+    let half = measure(Speed::Half);
+    assert!(normal < Duration::from_millis(2600), "{normal:?}");
+    assert!(half > Duration::from_millis(3200), "{half:?}");
+}

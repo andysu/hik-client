@@ -6,15 +6,22 @@
 //! можуть заблокувати користувача на реєстраторі. Виняток: якщо потік уже давав кадри,
 //! «немає каналу» і «немає відеопотоку» повторюються, бо реєстратор після перезавантаження
 //! може так відповідати, поки камера не піднялася; логін і права — ніколи.
-//! `Pause`/`Seek` для архіву — у Фазі 7.
+//!
+//! Архів ([`SourceConfig::archive`], Фаза 7): позиція — час запису кадру ([`Frame::time_ms`]),
+//! керування — [`Source::send`] ([`Control`]). Після мережевої помилки архів відкривається
+//! знову з поточної позиції. Реєстратор після кінця запису чи `endtime` просто перестає
+//! надсилати дані, тож кінець запису — два сеанси поспіль, що замовкли, не просунувшись
+//! ([`Silence`]); один такий сеанс може бути обривом або пробудженням диска.
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ffmpeg::media::Type;
 use ffmpeg_next as ffmpeg;
+
+use hikview_core::time::RecTime;
 
 use crate::backoff::Backoff;
 use crate::convert::Converter;
@@ -54,6 +61,49 @@ pub struct SourceConfig {
     /// Має бути більшим за `timeout`, інакше потік, що відновився після мовчання
     /// мережі, буде розірвано як «немає кадрів».
     pub watchdog: Duration,
+    /// Архів: у `url` підставляються `{start}` і `{end}` (формат `YYYYMMDDTHHMMSSZ`)
+    /// для кожного відкриття; файл перемотується за часом від `start`.
+    pub archive: Option<Archive>,
+}
+
+/// Період архіву в часі реєстратора.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Archive {
+    /// Час початку файлу або запиту; з нього починається відтворення.
+    pub start: RecTime,
+    /// Кінець періоду: кадри після нього не показуються, воркер завершується `Ended`.
+    pub end: RecTime,
+}
+
+/// Команда архіву.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Control {
+    /// Перейти до часу запису.
+    Seek(RecTime),
+    /// Пауза (RTSP PAUSE; для файлу — зупинка читання).
+    Pause,
+    /// Продовжити після паузи.
+    Resume,
+    /// Швидкість відтворення.
+    Speed(Speed),
+}
+
+/// Швидкість відтворення архіву. Швидше за x1 реєстратор не віддає (Фаза 7.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Speed {
+    Half,
+    #[default]
+    Normal,
+}
+
+impl Speed {
+    /// У скільки разів сповільнено час показу.
+    fn stretch(self) -> f64 {
+        match self {
+            Self::Half => 2.0,
+            Self::Normal => 1.0,
+        }
+    }
 }
 
 impl SourceConfig {
@@ -73,7 +123,17 @@ impl SourceConfig {
             backoff_base: Duration::from_secs(1),
             backoff_max: Duration::from_secs(30),
             watchdog: Duration::from_secs(10),
+            archive: None,
         }
+    }
+
+    /// Архів: `url` — RTSP-адреса з `{start}` і `{end}` або файл. Живим джерелом не є:
+    /// кінець потоку — кінець запису; RTSP-архів після обриву відкривається з позиції.
+    pub fn archive(url: impl Into<String>, archive: Archive) -> Self {
+        let mut cfg = Self::new(url);
+        cfg.live = false;
+        cfg.archive = Some(archive);
+        cfg
     }
 }
 
@@ -111,7 +171,7 @@ pub enum SourceEvent {
 }
 
 /// Лічильники джерела.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SourceStats {
     /// Кадрів передано в слот.
     pub frames: AtomicU64,
@@ -123,12 +183,41 @@ pub struct SourceStats {
     pub bytes: AtomicU64,
     /// Повторних спроб підключення (вдалих і невдалих).
     pub reconnects: AtomicU64,
+    /// Архів: час запису останнього показаного кадру, мс ([`Frame::time_ms`]);
+    /// `i64::MIN` — ще немає.
+    pub position_ms: AtomicI64,
+    /// Архів на паузі.
+    pub paused: AtomicBool,
+}
+
+impl Default for SourceStats {
+    fn default() -> Self {
+        Self {
+            frames: AtomicU64::new(0),
+            hw_frames: AtomicU64::new(0),
+            sw_frames: AtomicU64::new(0),
+            decode_errors: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            reconnects: AtomicU64::new(0),
+            position_ms: AtomicI64::new(i64::MIN),
+            paused: AtomicBool::new(false),
+        }
+    }
+}
+
+impl SourceStats {
+    /// Позиція архіву, якщо вже був кадр.
+    pub fn position(&self) -> Option<i64> {
+        let p = self.position_ms.load(Ordering::Relaxed);
+        (p != i64::MIN).then_some(p)
+    }
 }
 
 /// Запущене джерело. Зупиняється в [`Source::stop`] або при знищенні.
 pub struct Source {
     stop: Arc<AtomicBool>,
     stats: Arc<SourceStats>,
+    control: mpsc::Sender<Control>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -143,6 +232,7 @@ impl Source {
         crate::init();
         let stop = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(SourceStats::default());
+        let (control, commands) = mpsc::channel();
         let thread = {
             let (stop, stats) = (Arc::clone(&stop), Arc::clone(&stats));
             thread::Builder::new()
@@ -153,6 +243,7 @@ impl Source {
                         slot: &slot,
                         stop,
                         stats: &stats,
+                        commands,
                     };
                     ctx.run(&events);
                 })?
@@ -160,8 +251,14 @@ impl Source {
         Ok(Self {
             stop,
             stats,
+            control,
             thread: Some(thread),
         })
+    }
+
+    /// Команда архіву; для живого джерела ігнорується.
+    pub fn send(&self, command: Control) {
+        let _ = self.control.send(command);
     }
 
     pub fn stats(&self) -> &SourceStats {
@@ -231,18 +328,169 @@ struct Run<'a> {
     slot: &'a FrameSlot<Frame>,
     stop: Arc<AtomicBool>,
     stats: &'a SourceStats,
+    commands: mpsc::Receiver<Control>,
 }
 
 /// Як закінчився сеанс без помилки.
 enum End {
     Stopped,
     Ended,
+    /// Архів: відкрити знову з часу (мс), без паузи і без події `Retrying`.
+    Reopen(i64),
 }
 
-/// Темп відтворення файлу: кадр показується тоді, коли настає його час від першого кадру.
+/// Стан архіву між сеансами.
+struct ArchiveState {
+    archive: Archive,
+    /// З якого часу (мс) відкривати наступний сеанс.
+    start_ms: i64,
+    speed: Speed,
+    /// Поточний сеанс відкрився (до першого кадру).
+    opened: bool,
+    /// Кадрів показано в поточному сеансі.
+    delivered: u64,
+}
+
+/// Темп показу: кадр показується тоді, коли настає його час від першого кадру, з
+/// урахуванням швидкості. Стрибок PTS назад чи вперед більше ніж на секунду (прогалина
+/// запису, скидання відліку після PLAY) починає відлік заново.
+///
+/// Стрибки враховуються лише в архіві (`resync`): у звичайному файлі пауза між кадрами
+/// витримується як є.
 #[derive(Default)]
 struct Pacer {
+    resync: bool,
     start: Option<(Duration, Instant)>,
+    last: Option<Duration>,
+}
+
+impl Pacer {
+    fn new(resync: bool) -> Self {
+        Self {
+            resync,
+            ..Self::default()
+        }
+    }
+
+    fn due(&mut self, pts: Duration, stretch: f64, now: Instant) -> Instant {
+        if self.resync
+            && let Some(last) = self.last
+            && (pts < last || pts - last > Duration::from_secs(1))
+        {
+            self.start = None;
+        }
+        self.last = Some(pts);
+        let (pts0, t0) = *self.start.get_or_insert((pts, now));
+        t0 + pts.saturating_sub(pts0).mul_f64(stretch)
+    }
+}
+
+/// Час запису кадру з PTS.
+///
+/// Файл: `початок + PTS` (точно). RTSP: реєстратор не передає абсолютного часу (Фаза 7.0),
+/// тож перший кадр сеансу прив'язується до часу запиту, далі — `+ ΔPTS` (PTS іде за часом
+/// запису, зокрема через прогалини). Стрибок PTS назад (FFmpeg скидає відлік після
+/// RTSP PLAY) прив'язує відлік до часу останнього кадру.
+struct Clock {
+    /// Файл: час нуля PTS, мс.
+    exact: Option<i64>,
+    /// RTSP: час першого кадру сеансу, мс.
+    base: i64,
+    anchor: Option<(Duration, i64)>,
+    last: Option<(Duration, i64)>,
+}
+
+impl Clock {
+    fn file(zero_ms: i64) -> Self {
+        Self {
+            exact: Some(zero_ms),
+            base: zero_ms,
+            anchor: None,
+            last: None,
+        }
+    }
+
+    fn stream(start_ms: i64) -> Self {
+        Self {
+            exact: None,
+            base: start_ms,
+            anchor: None,
+            last: None,
+        }
+    }
+
+    fn time(&mut self, pts: Option<Duration>) -> Option<i64> {
+        let pts = pts?;
+        if let Some(zero) = self.exact {
+            let t = zero + pts.as_millis() as i64;
+            self.last = Some((pts, t));
+            return Some(t);
+        }
+        match (self.anchor, self.last) {
+            (Some(_), Some((prev, at))) if pts < prev => self.anchor = Some((pts, at)),
+            (None, _) => self.anchor = Some((pts, self.base)),
+            _ => {}
+        }
+        let (p0, t0) = self.anchor?;
+        let t = t0 + (pts - p0).as_millis() as i64;
+        self.last = Some((pts, t));
+        Some(t)
+    }
+}
+
+/// Визначення кінця запису за сеансами, що замовкли (таймаут читання).
+///
+/// Реєстратор після кінця запису мовчить, як і при обриві мережі чи пробудженні диска.
+/// Кінець — коли два сеанси поспіль замовкли, не просунувшись далі ніж на [`PROGRESS`]
+/// від часу, з якого їх відкрито: повтор з позиції починається з ключового кадру до
+/// одного GOP раніше (до 4 с на DS-7108NI-Q1), і ці кадри прогресом не вважаються.
+#[derive(Debug, Default)]
+struct Silence {
+    stalls: u32,
+}
+
+/// Скільки має просунутися сеанс, щоб його тишу вважати обривом, а не кінцем запису, мс.
+const PROGRESS: i64 = 5_000;
+
+impl Silence {
+    /// Сеанс, відкритий з `from` (мс), замовк; `reached` — час його останнього кадру.
+    /// `true` — кінець запису.
+    fn silent(&mut self, from: i64, reached: Option<i64>) -> bool {
+        if reached.is_some_and(|r| r > from + PROGRESS) {
+            self.stalls = 0;
+            return false;
+        }
+        self.stalls += 1;
+        self.stalls >= 2
+    }
+
+    fn reset(&mut self) {
+        self.stalls = 0;
+    }
+}
+
+/// З кількох `Seek` у черзі лишити останній (перетягування шкали дає серію перемоток);
+/// порядок інших команд зберігається.
+fn collapse_seeks(mut commands: Vec<Control>) -> Vec<Control> {
+    if let Some(last) = commands.iter().rposition(|c| matches!(c, Control::Seek(_))) {
+        let mut i = 0;
+        commands.retain(|c| {
+            let keep = !matches!(c, Control::Seek(_)) || i == last;
+            i += 1;
+            keep
+        });
+    }
+    commands
+}
+
+/// Що робити з кадром після декодування.
+enum Delivery {
+    /// Показано.
+    Shown,
+    /// Не показано (до цільового часу перемотки, помилка перетворення, зупинка).
+    Skipped,
+    /// Архів дійшов до кінця періоду.
+    PastEnd,
 }
 
 impl Run<'_> {
@@ -258,6 +506,17 @@ impl Run<'_> {
         // Чи потік уже давав кадри: тоді 404 і «немає відеопотоку» — ймовірно, тимчасовий
         // стан реєстратора після перезавантаження, і їх варто повторювати.
         let mut was_running = false;
+        let mut archive = cfg.archive.map(|a| ArchiveState {
+            archive: a,
+            start_ms: a.start.seconds() * 1000,
+            speed: Speed::Normal,
+            opened: false,
+            delivered: 0,
+        });
+        let mut silence = Silence::default();
+        // Чи йшло відтворення після останньої перемотки: тоді тиша — кінець запису,
+        // інакше — запису з цього часу немає.
+        let mut played = false;
         loop {
             if self.stopped() {
                 return;
@@ -269,16 +528,50 @@ impl Run<'_> {
             events(SourceEvent::Connecting {
                 attempt: backoff.attempt() + 1,
             });
-            let error = match self.session(events, &mut backoff, &mut was_running) {
+            let from = archive.as_ref().map(|a| a.start_ms);
+            if let Some(a) = archive.as_mut() {
+                a.opened = false;
+                a.delivered = 0;
+            }
+            let error = match self.session(events, &mut backoff, &mut was_running, archive.as_mut())
+            {
                 Ok(End::Stopped) => return,
                 Ok(End::Ended) => {
                     events(SourceEvent::Ended);
                     return;
                 }
+                Ok(End::Reopen(at)) => {
+                    if let Some(a) = archive.as_mut() {
+                        a.start_ms = at;
+                    }
+                    silence.reset();
+                    played = false;
+                    first = true;
+                    continue;
+                }
                 Err(e) => e,
             };
             if self.stopped() {
                 return;
+            }
+            if let Some(a) = archive.as_mut() {
+                // Позиція — лише з сеансу, який дав кадри: інакше вона від попереднього
+                // сеансу, а `start_ms` уже містить ціль перемотки.
+                let reached = (a.delivered > 0).then(|| self.stats.position()).flatten();
+                played |= reached.is_some();
+                let silent = (a.opened && matches!(error, StreamError::Timeout(_)))
+                    || error == StreamError::NoRecord;
+                if silent && silence.silent(from.unwrap_or(a.start_ms), reached) {
+                    events(if played {
+                        SourceEvent::Ended
+                    } else {
+                        SourceEvent::Failed(StreamError::NoRecord)
+                    });
+                    return;
+                }
+                if let Some(p) = reached {
+                    a.start_ms = p;
+                }
             }
             let retry = error.is_retryable()
                 || (was_running && matches!(error, StreamError::NotFound | StreamError::Format(_)));
@@ -311,14 +604,32 @@ impl Run<'_> {
         false
     }
 
+    /// Адреса сеансу: для архіву з підставленими `{start}` і `{end}`.
+    fn url(&self, archive: Option<&ArchiveState>) -> String {
+        match archive {
+            Some(a) => self
+                .config
+                .url
+                .replace(
+                    "{start}",
+                    &RecTime::from_seconds(a.start_ms.div_euclid(1000)).compact(),
+                )
+                .replace("{end}", &a.archive.end.compact()),
+            None => self.config.url.clone(),
+        }
+    }
+
     /// Один сеанс: відкрити джерело і декодувати до помилки, кінця або зупинки.
     fn session(
         &self,
         events: &impl Fn(SourceEvent),
         backoff: &mut Backoff,
         was_running: &mut bool,
+        mut archive: Option<&mut ArchiveState>,
     ) -> Result<End, StreamError> {
         let cfg = self.config;
+        let url = self.url(archive.as_deref());
+        let rtsp = is_rtsp(&url);
         let deadline = Arc::new(Deadline {
             base: Instant::now(),
             at_ms: AtomicU64::new(u64::MAX),
@@ -333,19 +644,21 @@ impl Run<'_> {
         let mut opts = ffmpeg::Dictionary::new();
         opts.set("probesize", "65536");
         opts.set("analyzeduration", "500000");
-        if is_rtsp(&cfg.url) {
+        if rtsp {
             opts.set("rtsp_transport", &cfg.transport);
             opts.set("timeout", &cfg.timeout.as_micros().to_string());
             opts.set("max_delay", "0");
         }
         let fail = |stage, e: &ffmpeg::Error| StreamError::classify(stage, e, cfg.timeout);
 
-        let opened = ffmpeg::format::input_with_interrupt_and_dictionary(&cfg.url, interrupt, opts);
+        let opened = ffmpeg::format::input_with_interrupt_and_dictionary(&url, interrupt, opts);
         if self.stopped() {
             return Ok(End::Stopped);
         }
         let mut ictx = opened.map_err(|e| {
-            if is_rtsp(&cfg.url) {
+            if archive.is_some() && e == ffmpeg::Error::HttpBadRequest {
+                StreamError::NoRecord
+            } else if rtsp {
                 StreamError::classify_rtsp_open(&e, cfg.timeout)
             } else {
                 fail(Stage::Open, &e)
@@ -378,6 +691,25 @@ impl Run<'_> {
         if self.stopped() {
             return Ok(End::Stopped);
         }
+
+        // Архів: годинник, кінець періоду і (для файлу) перемотка до часу старту.
+        let mut clock = None;
+        let mut skip_before = None;
+        let end_ms = archive.as_deref().map(|a| a.archive.end.seconds() * 1000);
+        if let Some(a) = archive.as_deref_mut() {
+            a.opened = true;
+            let zero = a.archive.start.seconds() * 1000;
+            if rtsp {
+                clock = Some(Clock::stream(a.start_ms));
+            } else {
+                clock = Some(Clock::file(zero));
+                if a.start_ms > zero {
+                    seek_file(&mut ictx, a.start_ms - zero).map_err(|e| fail(Stage::Read, &e))?;
+                    skip_before = Some(a.start_ms);
+                }
+            }
+        }
+
         events(SourceEvent::Opened(StreamInfo {
             width: decoder.width(),
             height: decoder.height(),
@@ -391,7 +723,8 @@ impl Run<'_> {
         let mut frame = ffmpeg::frame::Video::empty();
         let mut sw_frame = ffmpeg::frame::Video::empty();
         let mut converter = Converter::new();
-        let mut pacer = Pacer::default();
+        let resync = archive.is_some();
+        let mut pacer = Pacer::new(resync);
         let mut seen_key = false;
         let mut running = false;
         // Час останнього кадру з декодера (до першого — час відкриття) для watchdog.
@@ -410,6 +743,48 @@ impl Run<'_> {
         loop {
             if self.stopped() {
                 return Ok(End::Stopped);
+            }
+            // Команди архіву.
+            if let Some(a) = archive.as_deref_mut() {
+                for command in collapse_seeks(self.commands.try_iter().collect()) {
+                    match command {
+                        Control::Speed(speed) => {
+                            a.speed = speed;
+                            pacer = Pacer::new(resync);
+                        }
+                        Control::Resume => {}
+                        Control::Seek(t) => {
+                            let at = clamp_ms(t.seconds() * 1000, &a.archive);
+                            if rtsp {
+                                return Ok(End::Reopen(at));
+                            }
+                            let zero = a.archive.start.seconds() * 1000;
+                            deadline.arm(cfg.timeout);
+                            seek_file(&mut ictx, at - zero).map_err(|e| fail(Stage::Read, &e))?;
+                            decoder.flush();
+                            skip_before = Some(at);
+                            seen_key = false;
+                            pacer = Pacer::new(resync);
+                            last_output = Instant::now();
+                        }
+                        Control::Pause => match self.paused(&mut ictx, rtsp, &deadline) {
+                            Paused::Stopped => return Ok(End::Stopped),
+                            Paused::Reopen(t) => {
+                                let at = t
+                                    .map(|t| clamp_ms(t.seconds() * 1000, &a.archive))
+                                    .or_else(|| {
+                                        (a.delivered > 0).then(|| self.stats.position()).flatten()
+                                    })
+                                    .unwrap_or(a.start_ms);
+                                return Ok(End::Reopen(at));
+                            }
+                            Paused::Resumed => {
+                                pacer = Pacer::new(resync);
+                                last_output = Instant::now();
+                            }
+                        },
+                    }
+                }
             }
             let limit = if seen_key {
                 cfg.watchdog
@@ -431,35 +806,65 @@ impl Run<'_> {
                 Err(e) => return Err(fail(Stage::Read, &e)),
             };
 
+            // RTSP-архів показується в темпі за PTS і на x1: реєстратор шле в темпі x1, але
+            // після x0,5 у буфері TCP лишається запас, який інакше пішов би пачкою.
+            // Файл без `realtime` (тести) читається без темпу, якщо швидкість x1.
+            let pace = match archive.as_deref() {
+                Some(a) if rtsp || cfg.realtime || a.speed != Speed::Normal => {
+                    Some(a.speed.stretch())
+                }
+                Some(_) => None,
+                None => cfg.realtime.then_some(1.0),
+            };
+            let mut deliver = |frame: &ffmpeg::frame::Video,
+                               clock: &mut Option<Clock>,
+                               pacer: &mut Pacer|
+             -> Delivery {
+                self.deliver(
+                    frame,
+                    &hw,
+                    &mut sw_frame,
+                    &mut converter,
+                    time_base,
+                    pacer,
+                    clock.as_mut(),
+                    &mut skip_before,
+                    end_ms,
+                    pace,
+                )
+            };
+
             if eof {
-                if cfg.live {
+                // RTSP-архів на `endtime` не закінчується (дані просто припиняються),
+                // тож кінець потоку — обрив з'єднання.
+                if cfg.live || (rtsp && archive.is_some()) {
                     return Err(StreamError::Closed);
                 }
                 // Забрати кадри, що лишилися в декодері.
                 if decoder.send_eof().is_ok() {
                     while decoder.receive_frame(&mut frame).is_ok() {
-                        if self.deliver(
-                            &frame,
-                            &hw,
-                            &mut sw_frame,
-                            &mut converter,
-                            time_base,
-                            &mut pacer,
-                        ) {
-                            on_delivered(&mut running);
+                        match deliver(&frame, &mut clock, &mut pacer) {
+                            Delivery::Shown => {
+                                on_delivered(&mut running);
+                                if let Some(a) = archive.as_deref_mut() {
+                                    a.delivered += 1;
+                                }
+                            }
+                            Delivery::PastEnd => return Ok(End::Ended),
+                            Delivery::Skipped => {}
                         }
                     }
                 }
                 if self.stopped() {
                     return Ok(End::Stopped);
                 }
-                if !cfg.repeat {
+                if !cfg.repeat || archive.is_some() {
                     return Ok(End::Ended);
                 }
                 deadline.arm(cfg.timeout);
                 ictx.seek(0, ..).map_err(|e| fail(Stage::Read, &e))?;
                 decoder.flush();
-                pacer = Pacer::default();
+                pacer = Pacer::new(resync);
                 seen_key = false;
                 last_output = Instant::now();
                 continue;
@@ -487,15 +892,15 @@ impl Run<'_> {
                 match decoder.receive_frame(&mut frame) {
                     Ok(()) => {
                         last_output = Instant::now();
-                        if self.deliver(
-                            &frame,
-                            &hw,
-                            &mut sw_frame,
-                            &mut converter,
-                            time_base,
-                            &mut pacer,
-                        ) {
-                            on_delivered(&mut running);
+                        match deliver(&frame, &mut clock, &mut pacer) {
+                            Delivery::Shown => {
+                                on_delivered(&mut running);
+                                if let Some(a) = archive.as_deref_mut() {
+                                    a.delivered += 1;
+                                }
+                            }
+                            Delivery::PastEnd => return Ok(End::Ended),
+                            Delivery::Skipped => {}
                         }
                     }
                     Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
@@ -509,6 +914,63 @@ impl Run<'_> {
         }
     }
 
+    /// Пауза архіву до `Resume`, `Seek` або зупинки.
+    ///
+    /// RTSP: PAUSE і PLAY. Після довгої паузи (сеанс міг закритися за таймаутом
+    /// реєстратора) або невдалого PLAY — відкрити знову з позиції.
+    fn paused(
+        &self,
+        ictx: &mut ffmpeg::format::context::Input,
+        rtsp: bool,
+        deadline: &Deadline,
+    ) -> Paused {
+        const LONG: Duration = Duration::from_secs(30);
+        let since = Instant::now();
+        let mut rtsp_paused = false;
+        if rtsp {
+            deadline.arm(self.config.timeout);
+            rtsp_paused = ictx.pause().is_ok();
+        }
+        self.stats.paused.store(true, Ordering::Relaxed);
+        let result = loop {
+            if self.stopped() {
+                break Paused::Stopped;
+            }
+            let command = match self.commands.recv_timeout(Duration::from_millis(50)) {
+                // Із серії перемоток узяти останню.
+                Ok(Control::Seek(t)) => Ok(collapse_seeks(self.commands.try_iter().collect())
+                    .into_iter()
+                    .rev()
+                    .find(|c| matches!(c, Control::Seek(_)))
+                    .unwrap_or(Control::Seek(t))),
+                other => other,
+            };
+            match command {
+                Ok(Control::Resume) => {
+                    if !rtsp {
+                        break Paused::Resumed;
+                    }
+                    if !rtsp_paused || since.elapsed() > LONG {
+                        break Paused::Reopen(None);
+                    }
+                    deadline.arm(self.config.timeout);
+                    break if ictx.play().is_ok() {
+                        Paused::Resumed
+                    } else {
+                        Paused::Reopen(None)
+                    };
+                }
+                Ok(Control::Seek(t)) => break Paused::Reopen(Some(t)),
+                Ok(Control::Pause | Control::Speed(_)) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break Paused::Stopped,
+            }
+        };
+        self.stats.paused.store(false, Ordering::Relaxed);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn deliver(
         &self,
         frame: &ffmpeg::frame::Video,
@@ -517,7 +979,11 @@ impl Run<'_> {
         converter: &mut Converter,
         time_base: ffmpeg::Rational,
         pacer: &mut Pacer,
-    ) -> bool {
+        clock: Option<&mut Clock>,
+        skip_before: &mut Option<i64>,
+        end_ms: Option<i64>,
+        pace: Option<f64>,
+    ) -> Delivery {
         let is_hw = hw.as_ref().is_some_and(|h| h.is_hw_frame(frame));
         let counter = if is_hw {
             &self.stats.hw_frames
@@ -529,7 +995,7 @@ impl Run<'_> {
             Some(hw) if is_hw => {
                 if hw.transfer(frame, sw_frame).is_err() {
                     self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                    return false;
+                    return Delivery::Skipped;
                 }
                 // Копія не несе позначок кольору й часу апаратного кадру.
                 copy_props(frame, sw_frame);
@@ -537,29 +1003,43 @@ impl Run<'_> {
             }
             _ => frame,
         };
-        let out = match converter.convert(src, time_base) {
+        let mut out = match converter.convert(src, time_base) {
             Ok(out) => out,
             Err(_) => {
                 self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                return false;
+                return Delivery::Skipped;
             }
         };
-        if self.config.realtime {
-            self.pace(pacer, out.pts);
-            if self.stopped() {
-                return false;
+        if let Some(clock) = clock {
+            out.time_ms = clock.time(out.pts);
+            if let Some(t) = out.time_ms {
+                // Файл після перемотки: кадри від ключового до цільового часу не показувати.
+                if skip_before.is_some_and(|s| t < s) {
+                    return Delivery::Skipped;
+                }
+                *skip_before = None;
+                if end_ms.is_some_and(|e| t >= e) {
+                    return Delivery::PastEnd;
+                }
             }
+        }
+        if let (Some(stretch), Some(pts)) = (pace, out.pts) {
+            let due = pacer.due(pts, stretch, Instant::now());
+            self.wait_until(due);
+            if self.stopped() {
+                return Delivery::Skipped;
+            }
+        }
+        if let Some(t) = out.time_ms {
+            self.stats.position_ms.store(t, Ordering::Relaxed);
         }
         self.stats.frames.fetch_add(1, Ordering::Relaxed);
         self.slot.publish(out);
-        true
+        Delivery::Shown
     }
 
-    /// Почекати до часу кадру, перевіряючи зупинку.
-    fn pace(&self, pacer: &mut Pacer, pts: Option<Duration>) {
-        let Some(pts) = pts else { return };
-        let (pts0, t0) = *pacer.start.get_or_insert((pts, Instant::now()));
-        let due = t0 + pts.saturating_sub(pts0);
+    /// Почекати до `due`, перевіряючи зупинку.
+    fn wait_until(&self, due: Instant) {
         while !self.stopped() {
             let now = Instant::now();
             if now >= due {
@@ -570,11 +1050,140 @@ impl Run<'_> {
     }
 }
 
+/// Результат паузи архіву.
+enum Paused {
+    Resumed,
+    /// Відкрити знову: з часу `Seek` або з поточної позиції.
+    Reopen(Option<RecTime>),
+    Stopped,
+}
+
+/// Час у межах періоду архіву, мс.
+fn clamp_ms(ms: i64, archive: &Archive) -> i64 {
+    let start = archive.start.seconds() * 1000;
+    let last = (archive.end.seconds() * 1000 - 1000).max(start);
+    ms.clamp(start, last)
+}
+
+/// Перемотати файл до `offset_ms` від початку (до ключового кадру не пізніше цього часу).
+fn seek_file(
+    ictx: &mut ffmpeg::format::context::Input,
+    offset_ms: i64,
+) -> Result<(), ffmpeg::Error> {
+    let ts = offset_ms.max(0) * 1000;
+    ictx.seek(ts, ..ts + 1)
+}
+
 /// Перенести позначки кольору, час і ознаку ключового кадру з апаратного кадру в його копію
 /// (`av_hwframe_transfer_data` їх не копіює).
 fn copy_props(src: &ffmpeg::frame::Video, dst: &mut ffmpeg::frame::Video) {
     // SAFETY: обидва кадри живі; функція копіює лише метадані, буфери не чіпає.
     unsafe {
         ffmpeg::ffi::av_frame_copy_props(dst.as_mut_ptr(), src.as_ptr());
+    }
+}
+
+#[cfg(test)]
+mod archive_tests {
+    use super::*;
+
+    fn s(ms: u64) -> Option<Duration> {
+        Some(Duration::from_millis(ms))
+    }
+
+    #[test]
+    fn rtsp_clock_follows_pts_and_gaps() {
+        // Перший кадр — час запиту, незалежно від початкового PTS.
+        let mut c = Clock::stream(1_000_000);
+        assert_eq!(c.time(s(5_000)), Some(1_000_000));
+        assert_eq!(c.time(s(5_050)), Some(1_000_050));
+        // Прогалина запису: PTS стрибає вперед, час — теж.
+        assert_eq!(c.time(s(81_550)), Some(1_076_550));
+        // Скидання відліку після PLAY: продовжити від останнього кадру.
+        assert_eq!(c.time(s(0)), Some(1_076_550));
+        assert_eq!(c.time(s(50)), Some(1_076_600));
+        assert_eq!(c.time(None), None);
+    }
+
+    #[test]
+    fn file_clock_is_exact() {
+        let mut c = Clock::file(2_000);
+        assert_eq!(c.time(s(700)), Some(2_700));
+        assert_eq!(c.time(s(100)), Some(2_100));
+    }
+
+    #[test]
+    fn pacer_stretches_and_restarts_on_jumps() {
+        let now = Instant::now();
+        let mut p = Pacer::new(true);
+        assert_eq!(p.due(Duration::from_millis(0), 2.0, now), now);
+        assert_eq!(
+            p.due(Duration::from_millis(100), 2.0, now),
+            now + Duration::from_millis(200)
+        );
+        // Прогалина: відлік заново, без очікування тривалості прогалини.
+        let later = now + Duration::from_millis(250);
+        assert_eq!(p.due(Duration::from_secs(80), 1.0, later), later);
+        // Стрибок назад — так само.
+        assert_eq!(p.due(Duration::from_millis(10), 1.0, later), later);
+    }
+
+    #[test]
+    fn archive_bounds() {
+        let a = Archive {
+            start: RecTime::parse("2026-12-15T08:00:00").unwrap(),
+            end: RecTime::parse("2026-12-15T09:00:00").unwrap(),
+        };
+        let start = a.start.seconds() * 1000;
+        let end = a.end.seconds() * 1000;
+        assert_eq!(clamp_ms(start - 5, &a), start);
+        assert_eq!(clamp_ms(end + 5, &a), end - 1000);
+        assert_eq!(clamp_ms(start + 10, &a), start + 10);
+        // Період коротший за секунду не панікує.
+        let short = Archive {
+            start: a.start,
+            end: a.start,
+        };
+        assert_eq!(clamp_ms(start + 10, &short), start);
+    }
+
+    #[test]
+    fn pacer_waits_gaps_outside_archive() {
+        let now = Instant::now();
+        let mut p = Pacer::new(false);
+        p.due(Duration::ZERO, 1.0, now);
+        assert_eq!(
+            p.due(Duration::from_secs(5), 1.0, now),
+            now + Duration::from_secs(5)
+        );
+    }
+
+    #[test]
+    fn end_of_recording_needs_two_silent_sessions() {
+        let mut s = Silence::default();
+        // Пробудження диска чи обрив одразу після відкриття: ще не кінець.
+        assert!(!s.silent(0, None));
+        // Далі сеанс пішов і замовк на краю запису: прогрес є — повтор з позиції.
+        assert!(!s.silent(0, Some(60_000)));
+        // Повтор з позиції дав лише останній GOP (до 4 с): тиша без прогресу, двічі — кінець.
+        assert!(!s.silent(60_000, Some(63_900)));
+        assert!(s.silent(60_000, Some(63_900)));
+        // Перемотка скидає лічильник.
+        s.reset();
+        assert!(!s.silent(0, None));
+    }
+
+    #[test]
+    fn only_last_seek_is_kept() {
+        let t = |s: i64| Control::Seek(RecTime::from_seconds(s));
+        let got = collapse_seeks(vec![
+            t(1),
+            Control::Pause,
+            t(2),
+            Control::Speed(Speed::Half),
+            t(3),
+        ]);
+        assert_eq!(got, vec![Control::Pause, Control::Speed(Speed::Half), t(3)]);
+        assert_eq!(collapse_seeks(vec![Control::Resume]), vec![Control::Resume]);
     }
 }

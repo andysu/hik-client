@@ -37,7 +37,8 @@ hikview-probe: RTSP → декодування → метрики
   --pause-at N        через N с заміру поставити потік на паузу (RTSP PAUSE)
   --pause-for N       тривалість паузи, с (за замовчуванням 5)
   --interval N        період проміжної статистики, с (за замовчуванням 1; 0 — вимкнути)
-  --ffmpeg-log LEVEL  журнал FFmpeg: quiet, error, warning, info (за замовчуванням warning)
+  --ffmpeg-log LEVEL  журнал FFmpeg: quiet, error, warning, info, trace (за замовчуванням
+                      warning; trace показує і заголовки RTSP, зокрема Authorization)
   -h, --help          ця довідка";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +47,8 @@ pub enum FfmpegLog {
     Error,
     Warning,
     Info,
+    /// Рівень `trace`: зокрема рядки відповідей RTSP (`line='…'`).
+    Trace,
 }
 
 #[derive(Debug, Clone)]
@@ -150,6 +153,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                     "error" => FfmpegLog::Error,
                     "warning" => FfmpegLog::Warning,
                     "info" => FfmpegLog::Info,
+                    "trace" => FfmpegLog::Trace,
                     other => return Err(format!("невідомий рівень журналу FFmpeg: {other}")),
                 }
             }
