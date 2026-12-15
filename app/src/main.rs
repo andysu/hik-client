@@ -7,6 +7,7 @@
 
 mod archive;
 mod args;
+mod devices_ui;
 mod gpu;
 mod grid;
 mod recorder;
@@ -90,6 +91,8 @@ enum UiAction {
     Fullscreen,
     /// Розгорнута камера: попередня (-1) чи наступна (+1).
     Step(i64),
+    /// Назад до списку пристроїв.
+    Devices,
 }
 
 /// Скільки верхня панель лишається після останнього руху миші.
@@ -109,6 +112,49 @@ enum UserEvent {
     Archive(u64, SourceEvent),
     /// Результат пошуку відрізків з номером пошуку.
     Search(u64, SearchResult),
+    /// Результат фонової дії екрана пристроїв.
+    Devices(DevEvent),
+}
+
+/// Результати фонових дій екрана пристроїв (мережа, сховище паролів).
+enum DevEvent {
+    /// Перевірка підключення з форми.
+    Checked {
+        token: u64,
+        id: Option<String>,
+        result: Result<String, String>,
+    },
+    /// Пристрій опитано: можна відкривати перегляд.
+    Opened {
+        id: String,
+        args: Box<Args>,
+        password: String,
+        remember: Remember,
+        /// Опис пристрою або помилка ISAPI (не фатальна).
+        info: Result<String, String>,
+    },
+    /// Потрібен пароль: його немає, сховище недоступне або він невірний.
+    NeedPassword { id: String, reason: String },
+    /// Пристрій не відповідає: перегляд не відкрито.
+    Unreachable { id: String, message: String },
+    /// Пароль збережено (або лише на час роботи).
+    SecretSaved { name: String, saved: secrets::Saved },
+    /// Пароль видалено зі сховища (або ні).
+    SecretRemoved {
+        name: String,
+        result: Result<(), String>,
+    },
+}
+
+/// Що робити з паролем, введеним у запиті, після вдалого відкриття.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Remember {
+    /// Пароль зі сховища: нічого.
+    Stored,
+    /// Зберегти в сховищі.
+    Save,
+    /// Лише до кінця роботи.
+    Session,
 }
 
 struct App {
@@ -160,6 +206,8 @@ struct App {
     archive: Option<ArchiveView>,
     /// Воркери архіву попередніх переглядів: завершуються у фоні, лічильники — в підсумок.
     archive_old: Vec<Feed>,
+    /// Потоки плиток попереднього пристрою, що ще завершуються (див. `stop_view`).
+    retired_feeds: Vec<Feed>,
     /// Номер останнього запущеного пошуку: результати старих пошуків відкидаються.
     search_generation: u64,
     /// Останній номер запуску воркера архіву: новий перегляд продовжує нумерацію, щоб
@@ -167,6 +215,33 @@ struct App {
     archive_generation: u64,
     password: Option<String>,
     error: Option<String>,
+    /// Екран пристроїв, коли він показаний (тоді плиток немає).
+    devices: Option<devices_ui::Screen>,
+    /// Застосунок запущено зі списком пристроїв: на панелі є кнопка «Пристрої».
+    devices_mode: bool,
+    /// Екран пристроїв на час перегляду пристрою (зберігає стан і опис пристроїв).
+    devices_hidden: Option<devices_ui::Screen>,
+    /// Паролі пристроїв.
+    passwords: Arc<secrets::Passwords>,
+    /// Файл пристроїв (для повернення до списку).
+    devices_path: Option<std::path::PathBuf>,
+    /// Черга дій зі сховищем паролів (див. `secret_job`).
+    secret_jobs: std::sync::mpsc::Sender<SecretJob>,
+}
+
+type SecretJob = Box<dyn FnOnce() + Send>;
+
+/// Потік, що виконує дії зі сховищем паролів по черзі. Запускається при першій дії.
+fn secret_queue() -> std::sync::mpsc::Sender<SecretJob> {
+    let (tx, rx) = std::sync::mpsc::channel::<SecretJob>();
+    let _ = std::thread::Builder::new()
+        .name("secrets".into())
+        .spawn(move || {
+            for job in rx {
+                job();
+            }
+        });
+    tx
 }
 
 /// Підсумок тривалостей без збереження окремих вимірів.
@@ -381,6 +456,9 @@ impl App {
             a.feed.stop();
         }
         for f in &mut self.archive_old {
+            f.stop();
+        }
+        for f in &mut self.retired_feeds {
             f.stop();
         }
         for t in &self.tiles {
@@ -635,6 +713,10 @@ impl App {
 
     fn update_title(&self) {
         let Some(gpu) = &self.gpu else { return };
+        if self.devices.is_some() || self.tiles.is_empty() {
+            gpu.window.set_title("HikView — пристрої");
+            return;
+        }
         if let Some(a) = &self.archive {
             let pos = a.position().map(clock).unwrap_or_default();
             gpu.window.set_title(&format!(
@@ -914,7 +996,14 @@ impl App {
             .as_mut()
             .expect("стан вводу створюється разом з вікном")
             .take_egui_input(&window);
-        let (overlay, output, actions) = self.overlay(&cells, input);
+        let mut device_actions = Vec::new();
+        let (overlay, output, actions) = if self.devices.is_some() {
+            let (overlay, output, a) = self.devices_overlay(input);
+            device_actions = a;
+            (overlay, output, Vec::new())
+        } else {
+            self.overlay(&cells, input)
+        };
         // Клавіатуру `egui` бере лише для поля вводу. Фокус кнопки (після Tab) знімаємо,
         // інакше пробіл натискав би кнопку, а стрілки водили б фокусом замість перемотки.
         if !self.egui.text_edit_focused()
@@ -939,6 +1028,9 @@ impl App {
             .map(|d| Instant::now() + d);
         for action in actions {
             self.ui_action(action);
+        }
+        for action in device_actions {
+            self.device_action(action);
         }
         let elapsed = self.title_at.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -1198,6 +1290,7 @@ impl App {
         }
         if self.archive.as_ref().is_some_and(|a| a.feed.retiring())
             || self.archive_old.iter().any(Feed::retiring)
+            || !self.retired_feeds.is_empty()
         {
             earliest(Instant::now() + REAP);
         }
@@ -1572,6 +1665,14 @@ impl App {
                     .inner_margin(6.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            if self.devices_mode
+                                && ui
+                                    .button("Пристрої")
+                                    .on_hover_text("Список пристроїв")
+                                    .clicked()
+                            {
+                                actions.push(UiAction::Devices);
+                            }
                             if ui
                                 .selectable_label(self.list_open, "Камери")
                                 .on_hover_text("Список камер (C)")
@@ -1821,6 +1922,7 @@ impl App {
             UiAction::Archive(i) => self.enter_archive(i, None, None),
             UiAction::ToggleInfo => self.info_overlay = !self.info_overlay,
             UiAction::Fullscreen => self.toggle_fullscreen(),
+            UiAction::Devices => self.show_devices(),
             UiAction::Step(d) => {
                 if let Some(m) = self.maximized
                     && let Some(next) = m.checked_add_signed(d as isize)
@@ -2168,6 +2270,420 @@ fn digit(code: KeyCode) -> Option<usize> {
     Some(n - 1)
 }
 
+/// Плитки для джерел `args`: пароль додається в URL лише тут, у пам'яті.
+fn build_tiles(
+    args: &Args,
+    password: &Option<String>,
+    proxy: &EventLoopProxy<UserEvent>,
+) -> Vec<Tile> {
+    args.sources
+        .iter()
+        .enumerate()
+        .map(|(i, spec)| {
+            let url = |source: &str| match password {
+                Some(p) => rtsp::with_password(source, p),
+                None => source.to_string(),
+            };
+            let slot = |kind| {
+                let proxy = proxy.clone();
+                Arc::new(FrameSlot::with_notify(move || {
+                    let _ = proxy.send_event(UserEvent::Frame(i, kind));
+                }))
+            };
+            let sub = Feed::new(url(&spec.source), slot(Kind::Sub), State::Queued);
+            let main = spec
+                .main
+                .as_deref()
+                .map(|m| Feed::new(url(m), slot(Kind::Main), State::Idle));
+            Tile::new(spec.clone(), sub, main)
+        })
+        .collect()
+}
+
+/// Екран пристроїв і перемикання між ним і переглядом пристрою (Фаза 8.3).
+impl App {
+    /// Накладка з екраном пристроїв замість плиток.
+    fn devices_overlay(
+        &mut self,
+        input: egui::RawInput,
+    ) -> (Overlay, egui::FullOutput, Vec<devices_ui::Action>) {
+        let mut screen = self.devices.take().expect("перевірено викликачем");
+        let mut actions = Vec::new();
+        let mut output = self.egui.run_ui(input, |ui| actions = screen.draw(ui));
+        self.devices = Some(screen);
+        let overlay = Overlay {
+            primitives: self
+                .egui
+                .tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point),
+            textures: std::mem::take(&mut output.textures_delta),
+            pixels_per_point: output.pixels_per_point,
+        };
+        (overlay, output, actions)
+    }
+
+    /// Дія зі сховищем паролів. Усі такі дії виконуються по черзі в одному потоці:
+    /// пароль, збережений раніше, видно наступному читанню, а видалення не обжене запис.
+    fn secret_job(
+        &self,
+        job: impl FnOnce(&secrets::Passwords, &EventLoopProxy<UserEvent>) + Send + 'static,
+    ) {
+        let passwords = Arc::clone(&self.passwords);
+        let proxy = self.proxy.clone();
+        let _ = self
+            .secret_jobs
+            .send(Box::new(move || job(&passwords, &proxy)));
+    }
+
+    fn device_action(&mut self, action: devices_ui::Action) {
+        let Some(screen) = self.devices.as_mut() else {
+            return;
+        };
+        match action {
+            devices_ui::Action::Open(id) => self.open_device(id, None, Remember::Stored),
+            devices_ui::Action::Password {
+                id,
+                password,
+                remember,
+            } => {
+                let remember = if remember {
+                    Remember::Save
+                } else {
+                    Remember::Session
+                };
+                self.open_device(id, Some(password), remember);
+            }
+            devices_ui::Action::Save {
+                device,
+                is_new,
+                password,
+            } => match screen.store(device, is_new) {
+                Ok(d) => {
+                    screen.saved();
+                    screen.set_status(format!("Збережено «{}»", d.name), false);
+                    if let Some(p) = password {
+                        self.secret_job(move |passwords, proxy| {
+                            let saved = passwords.save(&d.id, &p);
+                            let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
+                                saved,
+                                name: d.name,
+                            }));
+                        });
+                    }
+                }
+                Err(m) => screen.save_failed(m),
+            },
+            devices_ui::Action::Delete(id) => match screen.remove(&id) {
+                Ok(d) => {
+                    screen.set_status(format!("Видалено «{}»", d.name), false);
+                    self.secret_job(move |passwords, proxy| {
+                        let result = passwords.remove(&d.id).map_err(|e| e.to_string());
+                        let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretRemoved {
+                            result,
+                            name: d.name,
+                        }));
+                    });
+                }
+                Err(m) => screen.set_status(format!("Не видалено: {m}"), true),
+            },
+            devices_ui::Action::Check {
+                device,
+                password,
+                stored,
+                token,
+            } => {
+                let timeout = self.args.timeout;
+                self.secret_job(move |passwords, proxy| {
+                    let password = password.or_else(|| {
+                        stored.as_deref().and_then(|id| match passwords.lookup(id) {
+                            secrets::Lookup::Found(p) => Some(p),
+                            _ => None,
+                        })
+                    });
+                    let proxy = proxy.clone();
+                    // Мережа — окремим потоком, щоб не затримувати чергу сховища.
+                    std::thread::spawn(move || {
+                        let result = match password {
+                            Some(p) => check_device(&device, &p, timeout),
+                            None => Err("введіть пароль".into()),
+                        };
+                        let _ = proxy.send_event(UserEvent::Devices(DevEvent::Checked {
+                            token,
+                            id: stored,
+                            result,
+                        }));
+                    });
+                });
+            }
+        }
+        self.redraw_window();
+    }
+
+    /// Відкрити пристрій: пароль (переданий або зі сховища), опитування ISAPI у фоні.
+    fn open_device(&mut self, id: String, password: Option<String>, remember: Remember) {
+        let Some(screen) = self.devices.as_mut() else {
+            return;
+        };
+        let Some(device) = screen.list.get(&id).cloned() else {
+            return;
+        };
+        let args = match args::for_device(&device) {
+            Ok(a) => a,
+            Err(e) => {
+                screen.set_status(format!("«{}»: {e}", device.name), true);
+                return;
+            }
+        };
+        screen.status = None;
+        screen.opening = Some(id.clone());
+        self.secret_job(move |passwords, proxy| {
+            let send = |e| {
+                let _ = proxy.send_event(UserEvent::Devices(e));
+            };
+            let password = match password {
+                Some(p) => p,
+                None => match passwords.lookup(&id) {
+                    secrets::Lookup::Found(p) => p,
+                    secrets::Lookup::Missing => {
+                        return send(DevEvent::NeedPassword {
+                            id,
+                            reason: "Пароль ще не збережено.".into(),
+                        });
+                    }
+                    secrets::Lookup::Unavailable(e) => {
+                        return send(DevEvent::NeedPassword {
+                            id,
+                            reason: format!("{e}. Пароль діятиме до закриття застосунку."),
+                        });
+                    }
+                },
+            };
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                let event = query_device(id, args, password, remember);
+                let _ = proxy.send_event(UserEvent::Devices(event));
+            });
+        });
+    }
+}
+
+/// Опитати пристрій перед відкриттям перегляду (у фоновому потоці).
+fn query_device(id: String, mut args: Args, password: String, remember: Remember) -> DevEvent {
+    match recorder::query(&mut args, Some(&password)) {
+        Err(hikview_isapi::IsapiError::Unauthorized) => DevEvent::NeedPassword {
+            id,
+            reason: "Невірний логін або пароль.".into(),
+        },
+        // Хост недоступний: сітка з каналом 1 нічого б не показала.
+        Err(
+            e @ (hikview_isapi::IsapiError::Timeout(_) | hikview_isapi::IsapiError::Network(_)),
+        ) => DevEvent::Unreachable {
+            id,
+            message: e.to_string(),
+        },
+        result => DevEvent::Opened {
+            id,
+            args: Box::new(args),
+            password,
+            remember,
+            info: result.map_err(|e| e.to_string()),
+        },
+    }
+}
+
+impl App {
+    fn device_event(&mut self, event: DevEvent) {
+        match event {
+            DevEvent::Opened {
+                id,
+                args,
+                password,
+                remember,
+                info,
+            } => {
+                // Користувач тим часом відкрив інший пристрій або закрив екран.
+                let Some(screen) = self
+                    .devices
+                    .as_mut()
+                    .filter(|s| s.opening.as_deref() == Some(id.as_str()))
+                else {
+                    return;
+                };
+                screen.opening = None;
+                let name = screen
+                    .list
+                    .get(&id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                match &info {
+                    Ok(text) if !text.is_empty() => screen.set_info(&id, text.clone()),
+                    Ok(_) => {}
+                    Err(e) => eprintln!("{name}: ISAPI: {e}; відкрито з каналом 1"),
+                }
+                match remember {
+                    Remember::Stored => {}
+                    Remember::Session => self.passwords.remember_for_session(&id, &password),
+                    Remember::Save => {
+                        let (pid, pw, n) = (id.clone(), password.clone(), name.clone());
+                        self.secret_job(move |passwords, proxy| {
+                            let saved = passwords.save(&pid, &pw);
+                            let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
+                                saved,
+                                name: n,
+                            }));
+                        });
+                    }
+                }
+                eprintln!("{name}: відкрито");
+                self.devices_hidden = self.devices.take();
+                self.start_view(*args, Some(password));
+            }
+            DevEvent::NeedPassword { id, reason } => {
+                if let Some(screen) = self
+                    .devices
+                    .as_mut()
+                    .filter(|s| s.opening.as_deref() == Some(id.as_str()))
+                {
+                    screen.ask_password(&id, reason);
+                }
+            }
+            DevEvent::Unreachable { id, message } => {
+                if let Some(screen) = self
+                    .devices
+                    .as_mut()
+                    .filter(|s| s.opening.as_deref() == Some(id.as_str()))
+                {
+                    screen.opening = None;
+                    let name = screen.list.get(&id).map(|d| d.name.clone()).unwrap_or(id);
+                    screen.set_status(format!("«{name}» не відповідає: {message}"), true);
+                }
+            }
+            DevEvent::Checked { token, id, result } => {
+                if let Some(screen) = self.devices.as_mut().or(self.devices_hidden.as_mut()) {
+                    screen.check_done(token, id.as_deref(), result);
+                }
+            }
+            DevEvent::SecretSaved { name, saved } => {
+                let text = match saved {
+                    secrets::Saved::Stored => None,
+                    secrets::Saved::SessionOnly(e) => Some(format!(
+                        "Пароль «{name}» не збережено ({e}); він діятиме до закриття застосунку"
+                    )),
+                };
+                if let Some(text) = text {
+                    eprintln!("{text}");
+                    if let Some(s) = self.devices.as_mut().or(self.devices_hidden.as_mut()) {
+                        s.set_status(text, true);
+                    }
+                }
+            }
+            DevEvent::SecretRemoved { name, result } => {
+                if let Err(e) = result
+                    && let Some(s) = self.devices.as_mut().or(self.devices_hidden.as_mut())
+                {
+                    s.set_status(
+                        format!("«{name}» видалено, але пароль лишився в сховищі: {e}"),
+                        true,
+                    );
+                }
+            }
+        }
+        self.redraw_window();
+    }
+
+    /// Показати плитки пристрою з параметрами `args`.
+    fn start_view(&mut self, args: Args, password: Option<String>) {
+        self.stop_view();
+        self.tiles = build_tiles(&args, &password, &self.proxy);
+        self.args = args;
+        self.password = password;
+        self.queue_all();
+        // Вікно приховане: потоки запустить `resume`.
+        if !self.paused {
+            self.start_due();
+        }
+        self.update_title();
+        self.redraw_window();
+    }
+
+    /// Зупинити всі потоки поточного пристрою і прибрати його плитки.
+    fn stop_view(&mut self) {
+        if let Some(mut a) = self.archive.take() {
+            a.feed.stop_detached();
+            let _ = a.feed.slot.take();
+            self.archive_generation = a.feed.generation;
+            self.archive_old.push(a.feed);
+        }
+        // Результати пошуку записів попереднього пристрою відкидаються.
+        self.search_generation += 1;
+        // Без очікування: FFmpeg може довго завершувати відкриття, вікно не має завмирати.
+        // Потоки завершуються у фоні, `about_to_wait` прибирає їх.
+        let old = self.tiles.len();
+        for t in self.tiles.drain(..) {
+            for mut f in std::iter::once(t.sub).chain(t.main) {
+                f.stop_detached();
+                if f.retiring() {
+                    self.retired_feeds.push(f);
+                }
+            }
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            for i in 0..old {
+                gpu.clear(i);
+            }
+        }
+        // Стан накладки попереднього пристрою: індекси його плиток уже недійсні.
+        self.buttons_rect.set(None);
+        self.buttons_tile.set(None);
+        self.toolbar_rect.set(None);
+        self.toolbar_drawn.set(false);
+        self.last_click = None;
+        self.start_queue.clear();
+        self.selected = 0;
+        self.maximized = None;
+        self.layout = None;
+        self.page = 0;
+        self.list_open = false;
+    }
+
+    /// Назад до списку пристроїв.
+    fn show_devices(&mut self) {
+        if !self.devices_mode {
+            return;
+        }
+        self.stop_view();
+        self.password = None;
+        let mut screen = self
+            .devices_hidden
+            .take()
+            .unwrap_or_else(|| devices_ui::Screen::load(self.devices_path.clone()));
+        // Файл могли змінити вручну чи з іншого вікна: показати і змінювати актуальний.
+        screen.reload();
+        self.devices = Some(screen);
+        self.update_title();
+        self.redraw_window();
+    }
+}
+
+/// Перевірка підключення з форми: deviceInfo і кількість каналів.
+fn check_device(
+    device: &hikview_core::devices::Device,
+    password: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let mut cfg = hikview_isapi::Config::new(device.host.clone(), device.user.clone(), password);
+    cfg.port = device.http_port;
+    cfg.https = device.https;
+    cfg.accept_invalid_certs = device.insecure_tls;
+    cfg.timeout = timeout;
+    let client = hikview_isapi::Client::new(cfg).map_err(|e| e.to_string())?;
+    let info = client.device_info().map_err(|e| e.to_string())?;
+    let mut text = recorder::describe(&info);
+    if let Ok(found) = client.channels() {
+        text.push_str(&format!(", каналів {}", found.channels.len()));
+    }
+    Ok(text)
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.gpu.is_some() {
@@ -2233,6 +2749,9 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Archive(generation, e) => self.archive_event(generation, e),
             UserEvent::Search(generation, r) => self.archive_search_done(generation, r),
+            // Події плиток попереднього пристрою після переходу до списку.
+            UserEvent::Frame(i, _) | UserEvent::Source(i, ..) if i >= self.tiles.len() => {}
+            UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Frame(i, kind) => {
                 let in_archive = self.archive.as_ref().is_some_and(|a| a.tile == i);
                 let wanted = !in_archive
@@ -2330,7 +2849,7 @@ impl ApplicationHandler<UserEvent> for App {
                         ..
                     },
                 ..
-            } if !consumed => self.key(logical_key, physical_key),
+            } if !consumed && self.devices.is_none() => self.key(logical_key, physical_key),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
                 self.last_motion = Instant::now();
@@ -2341,7 +2860,7 @@ impl ApplicationHandler<UserEvent> for App {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } if !consumed => self.click(),
+            } if !consumed && self.devices.is_none() => self.click(),
             _ => {}
         }
     }
@@ -2384,6 +2903,10 @@ impl ApplicationHandler<UserEvent> for App {
         for f in &mut self.archive_old {
             f.reap();
         }
+        for f in &mut self.retired_feeds {
+            f.reap();
+        }
+        self.retired_feeds.retain(Feed::retiring);
         if now >= self.next_tick {
             self.next_tick = now + TICK;
             if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
@@ -2412,7 +2935,11 @@ fn main() -> ExitCode {
             }
         };
     }
-    let mut args = match args::parse(std::env::args().skip(1)) {
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    if let Some((path, seconds)) = args::devices_mode(&argv) {
+        return run(args::empty(), None, Some(path), seconds);
+    }
+    let mut args = match args::parse(argv) {
         Ok(Parsed::Run(a)) => *a,
         Ok(Parsed::Help) => {
             println!("{}", args::USAGE);
@@ -2446,12 +2973,23 @@ fn main() -> ExitCode {
 
     // Назви і список каналів з реєстратора — до відкриття вікна. Кілька запитів, кожен
     // з таймаутом --timeout-ms; недоступний хост зупиняє опитування на першому запиті.
-    recorder::query(&mut args, password.as_deref());
+    let _ = recorder::query(&mut args, password.as_deref());
     if let Err(e) = args::check_maximized(&args) {
         eprintln!("помилка: {e}");
         return ExitCode::from(1);
     }
+    let seconds = args.seconds;
+    run(args, password, None, seconds)
+}
 
+/// Вікно і цикл подій: з джерелами `args` або зі списком пристроїв (`devices` — шлях
+/// до файлу пристроїв; усередині `None` — каталог налаштувань невідомий).
+fn run(
+    args: Args,
+    password: Option<String>,
+    devices: Option<Option<std::path::PathBuf>>,
+    seconds: Option<u64>,
+) -> ExitCode {
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
@@ -2462,32 +3000,9 @@ fn main() -> ExitCode {
     // Перерисовка за подіями: нові кадри, зміна розміру, таймер накладки.
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
-    let tiles = args
-        .sources
-        .iter()
-        .enumerate()
-        .map(|(i, spec)| {
-            let url = |source: &str| match &password {
-                Some(p) => rtsp::with_password(source, p),
-                None => source.to_string(),
-            };
-            let slot = |kind| {
-                let proxy = proxy.clone();
-                Arc::new(FrameSlot::with_notify(move || {
-                    let _ = proxy.send_event(UserEvent::Frame(i, kind));
-                }))
-            };
-            let sub = Feed::new(url(&spec.source), slot(Kind::Sub), State::Queued);
-            let main = spec
-                .main
-                .as_deref()
-                .map(|m| Feed::new(url(m), slot(Kind::Main), State::Idle));
-            Tile::new(spec.clone(), sub, main)
-        })
-        .collect();
-    let close_at = args
-        .seconds
-        .map(|s| Instant::now() + Duration::from_secs(s));
+    let tiles = build_tiles(&args, &password, &proxy);
+    let close_at = seconds.map(|s| Instant::now() + Duration::from_secs(s));
+    let devices_path = devices.clone().flatten();
     let now = Instant::now();
     let mut app = App {
         args,
@@ -2522,10 +3037,17 @@ fn main() -> ExitCode {
         info_overlay: false,
         archive: None,
         archive_old: Vec::new(),
+        retired_feeds: Vec::new(),
         search_generation: 0,
         archive_generation: 0,
         password,
         error: None,
+        devices_mode: devices.is_some(),
+        devices: devices.map(devices_ui::Screen::load),
+        devices_hidden: None,
+        devices_path,
+        passwords: Arc::new(secrets::Passwords::os()),
+        secret_jobs: secret_queue(),
     };
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("помилка циклу подій: {e}");

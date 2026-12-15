@@ -8,10 +8,6 @@
 //! Виклики сховища можуть блокуватися (розблокування сховища, запит дозволу ОС), тож
 //! інтерфейс викликає їх не з потоку малювання.
 
-// Passwords і MemoryStore під'єднує екран пристроїв (Фаза 8.3); тоді цей рядок прибрати.
-#![cfg_attr(not(test), expect(dead_code))]
-#![cfg_attr(test, allow(dead_code))]
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 

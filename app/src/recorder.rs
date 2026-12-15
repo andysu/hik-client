@@ -2,24 +2,25 @@
 
 use std::collections::HashMap;
 
-use hikview_isapi::{Channel, Client, Config};
+use hikview_isapi::{Channel, Client, Config, IsapiError};
 
 use crate::args::{Args, MAX_SOURCES, Recorder};
 
 /// Опитати реєстратор і оновити джерела. Помилки ISAPI не фатальні: застосунок
-/// працює далі з каналами з командного рядка.
-pub fn query(args: &mut Args, password: Option<&str>) {
+/// працює далі з каналами з командного рядка. Повертає помилку deviceInfo (перший запит:
+/// недоступний хост, невірний пароль), щоб екран пристроїв міг її показати.
+pub fn query(args: &mut Args, password: Option<&str>) -> Result<String, IsapiError> {
     let Some(rec) = args.recorder.clone().filter(|r| r.isapi) else {
-        return;
+        return Ok(String::new());
     };
     let Some(user) = rec.user.clone() else {
         eprintln!("ISAPI: не вказано --user, назви і список каналів не отримано");
-        return;
+        return Ok(String::new());
     };
     // Без пароля вхід гарантовано невдалий, а невдалі спроби наближають блокування користувача.
     let Some(password) = password else {
         eprintln!("ISAPI: HIK_PASS не задано, назви і список каналів не отримано");
-        return;
+        return Ok(String::new());
     };
     let mut cfg = Config::new(rec.host.clone(), user, password);
     cfg.port = rec.isapi_port;
@@ -33,7 +34,7 @@ pub fn query(args: &mut Args, password: Option<&str>) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("ISAPI недоступний: {e}");
-            return;
+            return Err(e);
         }
     };
     // Спершу deviceInfo: невірний пароль чи недоступний хост — більше запитів не робимо.
@@ -44,7 +45,7 @@ pub fn query(args: &mut Args, password: Option<&str>) {
                 "ISAPI недоступний ({}): {e}; канали — з командного рядка",
                 client.base_url()
             );
-            return;
+            return Err(e);
         }
     };
     eprintln!(
@@ -56,8 +57,10 @@ pub fn query(args: &mut Args, password: Option<&str>) {
             .auth_scheme()
             .unwrap_or_else(|| "без автентифікації".into())
     );
+    let mut summary = describe(&info);
     match client.channels() {
         Ok(found) => {
+            summary.push_str(&format!(", каналів {}", found.channels.len()));
             eprintln!(
                 "ISAPI: каналів {} ({})",
                 found.channels.len(),
@@ -69,6 +72,17 @@ pub fn query(args: &mut Args, password: Option<&str>) {
         }
         Err(e) => eprintln!("ISAPI: список каналів не отримано: {e}; канали — з командного рядка"),
     }
+    Ok(summary)
+}
+
+/// Короткий опис пристрою для списку пристроїв: тип, модель, прошивка.
+pub fn describe(info: &hikview_isapi::DeviceInfo) -> String {
+    format!(
+        "{} {}, прошивка {}",
+        info.device_type.as_deref().unwrap_or("пристрій"),
+        info.model.as_deref().unwrap_or("модель невідома"),
+        info.firmware_version.as_deref().unwrap_or("невідома"),
+    )
 }
 
 /// Перебудувати джерела за каналами з ISAPI. Повертає рядки для журналу.

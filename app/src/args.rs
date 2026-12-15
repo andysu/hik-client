@@ -13,6 +13,7 @@ hikview: перегляд камер у сітці до 16 плиток
 
 Використання:
   hikview <URL або файл> [<URL або файл>...] [опції]
+  hikview [--devices-file PATH]  (без джерел: список пристроїв)
   hikview --host IP [--port 554] [--user USER] [--channels 1-16 | --channel N]
           [--stream sub|main] [опції]
 
@@ -156,6 +157,66 @@ pub fn check_maximized(args: &Args) -> Result<(), String> {
     }
 }
 
+/// Параметри перегляду пристрою зі списку: ті самі, що й з `--host`, канали — з ISAPI.
+pub fn for_device(d: &hikview_core::devices::Device) -> Result<Args, String> {
+    let mut argv = vec![
+        "--host".to_string(),
+        d.host.clone(),
+        "--port".into(),
+        d.rtsp_port.to_string(),
+        "--user".into(),
+        d.user.clone(),
+    ];
+    if let Some(p) = d.http_port {
+        argv.push("--isapi-port".into());
+        argv.push(p.to_string());
+    }
+    if d.https {
+        argv.push("--https".into());
+    }
+    if d.insecure_tls {
+        argv.push("--insecure-tls".into());
+    }
+    match parse(argv)? {
+        Parsed::Run(a) => Ok(*a),
+        Parsed::Help => Err("неочікувана довідка".into()),
+    }
+}
+
+/// Параметри без джерел із типовими значеннями (екран пристроїв до вибору пристрою).
+pub fn empty() -> Args {
+    Args {
+        sources: Vec::new(),
+        hwaccel: None,
+        main_hwaccel: Some("auto".into()),
+        threads: 1,
+        transport: "tcp".into(),
+        timeout: Duration::from_millis(5000),
+        repeat: false,
+        fullscreen: false,
+        maximized: None,
+        seconds: None,
+        recorder: None,
+        archive: None,
+    }
+}
+
+/// Запуск зі списком пристроїв: без аргументів або лише `--devices-file PATH` і `--seconds N`.
+/// Повертає шлях до файлу пристроїв (`None` — каталог налаштувань невідомий) і `--seconds`.
+pub fn devices_mode(argv: &[String]) -> Option<(Option<std::path::PathBuf>, Option<u64>)> {
+    let mut path = None;
+    let mut seconds = None;
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--devices-file" => path = Some(std::path::PathBuf::from(it.next()?)),
+            "--seconds" => seconds = Some(it.next()?.parse().ok()?),
+            _ => return None,
+        }
+    }
+    Some((path.or_else(hikview_core::devices::default_path), seconds))
+}
+
 pub enum Parsed {
     Run(Box<Args>),
     Help,
@@ -174,20 +235,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     let mut isapi_port = None;
     let mut https = false;
     let mut insecure_tls = false;
-    let mut out = Args {
-        sources: Vec::new(),
-        hwaccel: None,
-        main_hwaccel: Some("auto".into()),
-        threads: 1,
-        transport: "tcp".into(),
-        timeout: Duration::from_millis(5000),
-        repeat: false,
-        fullscreen: false,
-        maximized: None,
-        seconds: None,
-        recorder: None,
-        archive: None,
-    };
+    let mut out = empty();
     let mut archive_channel: Option<u32> = None;
     let mut archive_date: Option<RecTime> = None;
     let mut archive_at: Option<i64> = None;
@@ -463,6 +511,41 @@ fn number<T: std::str::FromStr>(s: &str, name: &str) -> Result<T, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn devices_mode_only_without_sources() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(devices_mode(&v(&[])).is_some());
+        let (p, s) =
+            devices_mode(&v(&["--devices-file", "/tmp/d.toml", "--seconds", "5"])).unwrap();
+        assert_eq!(p, Some(std::path::PathBuf::from("/tmp/d.toml")));
+        assert_eq!(s, Some(5));
+        assert!(devices_mode(&v(&["--host", "h"])).is_none());
+        assert!(devices_mode(&v(&["--devices-file"])).is_none());
+        assert!(devices_mode(&v(&["file.mp4"])).is_none());
+    }
+
+    #[test]
+    fn device_becomes_recorder_args() {
+        let mut d = hikview_core::devices::Device::new("d1", "Офіс", "nvr.local", "admin");
+        d.rtsp_port = 10554;
+        d.http_port = Some(8443);
+        d.https = true;
+        d.insecure_tls = true;
+        let a = for_device(&d).unwrap();
+        let r = a.recorder.unwrap();
+        assert_eq!((r.host.as_str(), r.rtsp_port), ("nvr.local", 10554));
+        assert_eq!(r.user.as_deref(), Some("admin"));
+        assert_eq!(r.isapi_port, Some(8443));
+        assert!(r.https && r.insecure_tls && r.auto_channels);
+        assert!(!a.sources[0].source.contains("admin:"));
+        let v6 = hikview_core::devices::Device::new("d2", "V6", "[fe80::1]", "u");
+        assert!(
+            for_device(&v6).unwrap().sources[0]
+                .source
+                .contains("[fe80::1]")
+        );
+    }
 
     fn run(args: &[&str]) -> Result<Args, String> {
         match parse(args.iter().map(|s| s.to_string()))? {

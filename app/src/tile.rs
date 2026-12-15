@@ -114,8 +114,13 @@ impl Feed {
     /// Запустити воркер. `events` отримує номер запуску і події з потоку воркера.
     pub fn start(&mut self, cfg: SourceConfig, events: impl Fn(u64, SourceEvent) + Send + 'static) {
         self.stop_detached();
-        self.generation += 1;
-        let generation = self.generation;
+        // Номер унікальний на весь процес: після зміни пристрою плитки з тими самими
+        // номерами не приймуть подій воркерів попереднього пристрою.
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let generation = NEXT
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .max(self.generation + 1);
+        self.generation = generation;
         self.state = State::Connecting { attempt: 1 };
         match Source::spawn(cfg, Arc::clone(&self.slot), move |e| events(generation, e)) {
             Ok(source) => self.source = Some(source),
