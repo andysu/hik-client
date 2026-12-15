@@ -119,6 +119,8 @@ pub struct SourceStats {
     pub hw_frames: AtomicU64,
     pub sw_frames: AtomicU64,
     pub decode_errors: AtomicU64,
+    /// Байтів відеопакетів прочитано (для бітрейту).
+    pub bytes: AtomicU64,
     /// Повторних спроб підключення (вдалих і невдалих).
     pub reconnects: AtomicU64,
 }
@@ -175,6 +177,11 @@ impl Source {
     /// джерел паралельно, а потім дочекатися кожного в [`Source::stop`]).
     pub fn request_stop(&self) {
         self.stop.store(true, Ordering::Relaxed);
+    }
+
+    /// Чи потік джерела вже завершився (після [`Source::request_stop`] або сам).
+    pub fn is_finished(&self) -> bool {
+        self.thread.as_ref().is_none_or(JoinHandle::is_finished)
     }
 
     /// Зупинити і дочекатися завершення потоку. Блокуюче читання FFmpeg перериває
@@ -461,6 +468,9 @@ impl Run<'_> {
             if packet.stream() != video_index {
                 continue;
             }
+            self.stats
+                .bytes
+                .fetch_add(packet.size() as u64, Ordering::Relaxed);
             // До першого ключового кадру декодеру нема від чого відштовхнутися.
             if !seen_key {
                 if !packet.is_key() {

@@ -20,20 +20,29 @@ hikview: перегляд камер у сітці до 16 плиток
 Опції:
   --channels LIST     канали через кому і діапазони: 1-8 або 1,3,5-7 (до 16)
   --channel N         один канал (за замовчуванням 1)
-  --hwaccel NAME      апаратне декодування: auto або пристрій FFmpeg (vaapi, videotoolbox,
-                      d3d11va...); за помилки — програмне
+  --hwaccel NAME      апаратне декодування потоків сітки: auto або пристрій FFmpeg (vaapi,
+                      videotoolbox, d3d11va...); за помилки — програмне. За замовчуванням
+                      програмне
+  --main SOURCE       основний потік для єдиного джерела-URL або файлу (для камер
+                      реєстратора визначається сам)
+  --main-hwaccel NAME апаратне декодування основного потоку розгорнутої плитки
+                      (за замовчуванням auto; none — програмне)
   --threads N         потоків програмного декодера на плитку (за замовчуванням 1)
   --transport T       транспорт RTSP: tcp або udp (за замовчуванням tcp)
   --timeout-ms N      таймаут підключення і читання, мс (за замовчуванням 5000)
   --loop              файли відтворювати по колу
   --fullscreen        відкрити на весь екран
+  --maximized N       одразу розгорнути плитку N (з 1)
   --seconds N         закрити вікно через N секунд і надрукувати підсумок (для перевірок)
   -h, --help          ця довідка
 
 Клавіші і миша:
   клік, стрілки, 1–9        вибрати плитку
-  подвійний клік, Enter     розгорнути вибрану плитку на все вікно і назад
+  подвійний клік, Enter     розгорнути вибрану плитку на все вікно і назад; камера
+                            реєстратора перемикається на основний потік
                             (з однією плиткою подвійний клік — повний екран)
+  стрілки, 1–9 (розгорнуто) перемкнути камеру
+  I                         технічна інформація: кодек, роздільність, к/с, бітрейт
   F, F11                    повний екран
   Esc                       з розгорнутої плитки — до сітки, інакше вийти з повного екрана";
 
@@ -44,17 +53,23 @@ pub struct Spec {
     pub source: String,
     /// Підпис плитки.
     pub label: String,
+    /// Основний потік тієї самої камери (без пароля), якщо плитка показує субпотік.
+    pub main: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Args {
     pub sources: Vec<Spec>,
     pub hwaccel: Option<String>,
+    /// Апаратне декодування основного потоку; `None` — програмне.
+    pub main_hwaccel: Option<String>,
     pub threads: usize,
     pub transport: String,
     pub timeout: Duration,
     pub repeat: bool,
     pub fullscreen: bool,
+    /// Плитка (з нуля), розгорнута одразу після запуску.
+    pub maximized: Option<usize>,
     pub seconds: Option<u64>,
 }
 
@@ -65,6 +80,7 @@ pub enum Parsed {
 
 pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> {
     let mut urls = Vec::new();
+    let mut main = None;
     let mut host = None;
     let mut port: u16 = 554;
     let mut user = None;
@@ -74,11 +90,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     let mut out = Args {
         sources: Vec::new(),
         hwaccel: None,
+        main_hwaccel: Some("auto".into()),
         threads: 1,
         transport: "tcp".into(),
         timeout: Duration::from_millis(5000),
         repeat: false,
         fullscreen: false,
+        maximized: None,
         seconds: None,
     };
 
@@ -94,6 +112,9 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             "--channels" => channels = Some(channel_list(&value("--channels")?)?),
             "--stream" => kind = value("--stream")?.parse()?,
             "--hwaccel" => out.hwaccel = Some(value("--hwaccel")?),
+            "--main-hwaccel" => {
+                out.main_hwaccel = Some(value("--main-hwaccel")?).filter(|v| v != "none")
+            }
             "--threads" => out.threads = number(&value("--threads")?, "--threads")?,
             "--transport" => {
                 out.transport = match value("--transport")?.as_str() {
@@ -105,14 +126,25 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                 out.timeout =
                     Duration::from_millis(number(&value("--timeout-ms")?, "--timeout-ms")?)
             }
+            "--main" => main = Some(value("--main")?),
             "--loop" => out.repeat = true,
             "--fullscreen" => out.fullscreen = true,
+            "--maximized" => {
+                let n: usize = number(&value("--maximized")?, "--maximized")?;
+                out.maximized = Some(
+                    n.checked_sub(1)
+                        .ok_or("--maximized: плитки нумеруються з 1")?,
+                );
+            }
             "--seconds" => out.seconds = Some(number(&value("--seconds")?, "--seconds")?),
             s if s.starts_with('-') => return Err(format!("невідома опція: {s}")),
             _ => urls.push(arg),
         }
     }
 
+    if main.is_some() && urls.len() != 1 {
+        return Err("--main задається для одного джерела (URL або файлу)".into());
+    }
     out.sources = match (urls.is_empty(), host) {
         (false, Some(_)) => return Err("вкажіть або URL і файли, або --host, але не обидва".into()),
         (false, None) => {
@@ -122,6 +154,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             urls.into_iter()
                 .map(|source| Spec {
                     label: label_for(&source),
+                    main: main.clone().or_else(|| main_of(&source)),
                     source,
                 })
                 .collect()
@@ -142,6 +175,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                 .map(|n| Spec {
                     source: rtsp::live_url(&host, port, user.as_deref(), n, kind),
                     label: format!("Канал {n}"),
+                    main: (kind != StreamKind::Main)
+                        .then(|| rtsp::live_url(&host, port, user.as_deref(), n, StreamKind::Main)),
                 })
                 .collect()
         }
@@ -158,6 +193,15 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     }
     if out.threads == 0 {
         return Err("--threads має бути більше 0".into());
+    }
+    if let Some(n) = out.maximized
+        && n >= out.sources.len()
+    {
+        return Err(format!(
+            "--maximized: плитки {} немає (джерел {})",
+            n + 1,
+            out.sources.len()
+        ));
     }
     Ok(Parsed::Run(out))
 }
@@ -220,6 +264,26 @@ fn label_for(source: &str) -> String {
     if rest.is_empty() { source.into() } else { rest }
 }
 
+/// Адреса основного потоку для RTSP-адреси субпотоку Hikvision
+/// (`/Streaming/Channels/102` → `…/101`); для інших адрес і файлів — `None`.
+fn main_of(source: &str) -> Option<String> {
+    if !source.get(..7)?.eq_ignore_ascii_case("rtsp://") {
+        return None;
+    }
+    let path_end = source.find(['?', '#']).unwrap_or(source.len());
+    let (path, tail) = source.split_at(path_end);
+    let start = path.to_ascii_lowercase().rfind("/streaming/channels/")? + 20;
+    let digits = &path[start..];
+    if digits.len() < 3 || !digits.bytes().all(|b| b.is_ascii_digit()) || digits.ends_with('1') {
+        return None;
+    }
+    Some(format!(
+        "{}{}1{tail}",
+        &path[..start],
+        &digits[..digits.len() - 1]
+    ))
+}
+
 /// Номер каналу з шляху `/Streaming/Channels/NNN` (101 → 1, 1202 → 12).
 fn rtsp_channel(source: &str) -> Option<u32> {
     let lower = source.to_ascii_lowercase();
@@ -266,8 +330,10 @@ mod tests {
             [Spec {
                 source: "rtsp://viewer@10.0.0.5:554/Streaming/Channels/301".into(),
                 label: "Канал 3".into(),
+                main: None,
             }]
         );
+        assert_eq!(a.main_hwaccel.as_deref(), Some("auto"));
         assert!(!a.repeat && !a.fullscreen && a.hwaccel.is_none());
     }
 
@@ -292,6 +358,11 @@ mod tests {
                 .sources
                 .len(),
             16
+        );
+        // Субпотік знає адресу основного потоку тієї самої камери.
+        assert_eq!(
+            a.sources[0].main.as_deref(),
+            Some("rtsp://h:554/Streaming/Channels/101")
         );
         // Без --channel і --channels — канал 1.
         assert_eq!(run(&["--host", "h"]).unwrap().sources[0].label, "Канал 1");
@@ -347,5 +418,44 @@ mod tests {
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(run(&many).is_err());
         assert!(run(&["-h"]).is_err());
+    }
+
+    #[test]
+    fn main_stream_of_url() {
+        assert_eq!(
+            main_of("rtsp://u@h:554/Streaming/Channels/1202").as_deref(),
+            Some("rtsp://u@h:554/Streaming/Channels/1201")
+        );
+        assert_eq!(
+            main_of("RTSP://h/streaming/channels/103?transportmode=unicast").as_deref(),
+            Some("RTSP://h/streaming/channels/101?transportmode=unicast")
+        );
+        assert_eq!(main_of("rtsp://h/Streaming/Channels/101"), None);
+        assert_eq!(main_of("rtsp://h/live/sub"), None);
+        assert_eq!(main_of("a.mp4"), None);
+        assert_eq!(main_of("rtsp://h/Streaming/Channels/12"), None);
+        // Позиційний URL субпотоку теж отримує основний потік.
+        let a = run(&[
+            "rtsp://u@h:554/Streaming/Channels/502",
+            "--main-hwaccel",
+            "none",
+        ])
+        .unwrap();
+        assert_eq!(
+            a.sources[0].main.as_deref(),
+            Some("rtsp://u@h:554/Streaming/Channels/501")
+        );
+        assert_eq!(a.main_hwaccel, None);
+        // Явний основний потік для одного джерела.
+        let a = run(&["sub.mp4", "--main", "main.mp4"]).unwrap();
+        assert_eq!(a.sources[0].main.as_deref(), Some("main.mp4"));
+        assert!(run(&["a.mp4", "b.mp4", "--main", "m.mp4"]).is_err());
+        assert!(run(&["--host", "h", "--main", "m.mp4"]).is_err());
+        assert_eq!(
+            run(&["a.mp4", "--maximized", "1"]).unwrap().maximized,
+            Some(0)
+        );
+        assert!(run(&["a.mp4", "--maximized", "0"]).is_err());
+        assert!(run(&["a.mp4", "b.mp4", "--maximized", "3"]).is_err());
     }
 }

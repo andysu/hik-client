@@ -1,6 +1,7 @@
 //! HikView: нативний клієнт для реєстраторів Hikvision.
 //!
-//! Фаза 4: сітка до 16 камер.
+//! Фаза 4: сітка до 16 камер. Фаза 5: розгорнута плитка камери реєстратора
+//! перемикається на основний потік.
 //!   HIK_PASS=... hikview --host IP --user USER --channels 1-16 --stream sub
 //!   hikview a.mp4 b.mp4 c.mp4 --loop
 
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use hikview_core::rtsp;
 use hikview_render::{Rect, grid as grid_cells, grid_dims};
-use hikview_stream::{FrameSlot, SourceEvent};
+use hikview_stream::{FrameSlot, SourceConfig, SourceEvent};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -27,7 +28,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use args::{Args, Parsed};
 use gpu::{Gpu, Overlay};
 use grid::Dir;
-use tile::{State, Tile};
+use tile::{Feed, Kind, MainAction, State, Tile};
 
 /// Відступ підпису і стану від країв плитки, логічні пікселі.
 const LABEL_MARGIN: f32 = 4.0;
@@ -52,15 +53,17 @@ const START_STAGGER: Duration = Duration::from_millis(200);
 const HIDE_PAUSE: Duration = Duration::from_secs(5);
 /// Проміжок між плитками, логічні пікселі.
 const GAP: f64 = 2.0;
+/// Як часто перевіряти, чи завершилися потоки зупинених воркерів.
+const REAP: Duration = Duration::from_millis(100);
 /// Як часто оновлювати накладку без нових кадрів (зворотний відлік, «немає сигналу»).
 const TICK: Duration = Duration::from_millis(500);
 
 /// Події з потоків джерел у головний цикл.
 enum UserEvent {
-    /// У слоті плитки новий кадр.
-    Frame(usize),
-    /// Подія воркера плитки з номером його запуску.
-    Source(usize, u64, SourceEvent),
+    /// У слоті потоку плитки новий кадр.
+    Frame(usize, Kind),
+    /// Подія воркера потоку плитки з номером його запуску.
+    Source(usize, Kind, u64, SourceEvent),
 }
 
 struct App {
@@ -87,6 +90,8 @@ struct App {
     /// Тривалість перерисовки і очікування буфера поверхні в ній.
     redraw_time: Timing,
     surface_wait: Timing,
+    /// Технічна інформація на плитках (клавіша I).
+    info_overlay: bool,
     error: Option<String>,
 }
 
@@ -170,10 +175,10 @@ impl App {
     /// Поставити в чергу запуску плитки, які можна запускати.
     fn queue_all(&mut self) {
         self.start_queue = (0..self.tiles.len())
-            .filter(|&i| self.tiles[i].restartable())
+            .filter(|&i| self.tiles[i].sub.restartable())
             .collect();
         for &i in &self.start_queue {
-            self.tiles[i].state = State::Queued;
+            self.tiles[i].sub.state = State::Queued;
         }
         self.next_start = Instant::now();
     }
@@ -185,20 +190,151 @@ impl App {
             let Some(i) = self.start_queue.pop_front() else {
                 break;
             };
-            let proxy = self.proxy.clone();
-            self.tiles[i].start(&self.args, move |generation, e| {
-                let _ = proxy.send_event(UserEvent::Source(i, generation, e));
-            });
+            self.start_feed(i, Kind::Sub);
             self.next_start = now + START_STAGGER;
         }
     }
 
+    /// Налаштування воркера для потоку плитки.
+    fn config(&self, url: &str, kind: Kind) -> SourceConfig {
+        let mut cfg = SourceConfig::new(url.to_string());
+        cfg.hwaccel = match kind {
+            Kind::Sub => self.args.hwaccel.clone(),
+            Kind::Main => self.args.main_hwaccel.clone(),
+        };
+        cfg.threads = self.args.threads;
+        cfg.transport = self.args.transport.clone();
+        cfg.timeout = self.args.timeout;
+        // Watchdog має бути довшим за таймаут читання: див. SourceConfig::watchdog.
+        cfg.watchdog = cfg.watchdog.max(self.args.timeout * 2);
+        cfg.repeat = self.args.repeat;
+        cfg
+    }
+
+    /// Запустити воркер потоку плитки.
+    fn start_feed(&mut self, i: usize, kind: Kind) {
+        let Some(url) = self.tiles[i].feed(kind).map(|f| f.url().to_string()) else {
+            return;
+        };
+        let cfg = self.config(&url, kind);
+        let proxy = self.proxy.clone();
+        if let Some(feed) = self.tiles[i].feed_mut(kind) {
+            feed.start(cfg, move |generation, e| {
+                let _ = proxy.send_event(UserEvent::Source(i, kind, generation, e));
+            });
+        }
+    }
+
     fn stop_all(&mut self) {
-        for t in &mut self.tiles {
-            t.stop_async();
+        for t in &self.tiles {
+            t.sub.stop_async();
+            if let Some(m) = &t.main {
+                m.stop_async();
+            }
         }
         for t in &mut self.tiles {
-            t.stop();
+            t.sub.stop();
+            if let Some(m) = &mut t.main {
+                m.stop();
+            }
+        }
+    }
+
+    /// Розгорнута плитка: запустити основний потік, поки показуючи субпотік.
+    fn begin_main(&mut self, i: usize) {
+        let t = &mut self.tiles[i];
+        if t.main.is_none() {
+            return;
+        }
+        t.main_notice = None;
+        t.released_once = false;
+        t.main_requested = Some(Instant::now());
+        if let Some(main) = t.main.as_ref() {
+            let _ = main.slot.take();
+        }
+        self.start_feed(i, Kind::Main);
+        eprintln!("{}: запит основного потоку", self.tiles[i].spec.label);
+        // Потік воркера не запустився: подій від нього не буде.
+        if let Some(State::Failed(e)) = self.tiles[i].main.as_ref().map(|m| m.state.clone()) {
+            self.tiles[i].main_notice = Some(format!("Основний потік недоступний: {e}"));
+            self.main_action(i, MainAction::GiveUp);
+        }
+    }
+
+    /// Повернення до сітки або перемикання камери: зупинити основний потік,
+    /// повернути субпотік, якщо його зупиняли заради сесії.
+    fn end_main(&mut self, i: usize) {
+        let t = &mut self.tiles[i];
+        let Some(main) = t.main.as_mut() else {
+            return;
+        };
+        main.stop_detached();
+        main.state = State::Idle;
+        let _ = main.slot.take();
+        t.main_live = false;
+        t.main_requested = None;
+        t.main_notice = None;
+        t.sub.set_hidden(false);
+        if t.sub_released {
+            t.sub_released = false;
+            if !self.paused {
+                self.start_feed(i, Kind::Sub);
+            }
+        }
+    }
+
+    /// Виконати рішення плитки після події основного потоку.
+    fn main_action(&mut self, i: usize, action: MainAction) {
+        match action {
+            MainAction::None => {}
+            // Субпотік з помилкою без повторів чи кінцем файлу сесії не займає:
+            // звільняти нічого, а перезапускати його потім не можна.
+            MainAction::ReleaseSub if !self.tiles[i].sub.restartable() => {
+                let t = &mut self.tiles[i];
+                t.main_notice = Some(
+                    "Основний потік недоступний: реєстратор відмовив: немає вільних сесій".into(),
+                );
+                self.main_action(i, MainAction::GiveUp);
+            }
+            MainAction::ReleaseSub => {
+                // Субпотік, що ще чекає в черзі запуску, теж не запускаємо.
+                self.start_queue.retain(|&q| q != i);
+                let t = &mut self.tiles[i];
+                eprintln!(
+                    "{}: немає вільних сесій для основного потоку, субпотік зупинено",
+                    t.spec.label
+                );
+                t.sub.stop_detached();
+                t.sub.state = State::Idle;
+                t.sub_released = true;
+                t.released_once = true;
+            }
+            MainAction::RestoreSub => {
+                let t = &mut self.tiles[i];
+                t.sub_released = false;
+                eprintln!(
+                    "{}: основний потік перепідключається, субпотік знову запущено",
+                    t.spec.label
+                );
+                self.start_feed(i, Kind::Sub);
+            }
+            MainAction::GiveUp => {
+                let notice = self.tiles[i].main_notice.clone();
+                let t = &mut self.tiles[i];
+                if let Some(main) = t.main.as_mut() {
+                    main.stop_detached();
+                }
+                t.main_live = false;
+                t.main_requested = None;
+                t.sub.set_hidden(false);
+                if t.sub_released {
+                    t.sub_released = false;
+                    self.start_feed(i, Kind::Sub);
+                }
+                if let Some(n) = notice {
+                    eprintln!("{}: {n}", self.tiles[i].spec.label);
+                }
+            }
         }
     }
 
@@ -215,11 +351,19 @@ impl App {
         self.stop_all();
         for (i, t) in self.tiles.iter_mut().enumerate() {
             // Помилку без повторів і кінець файлу лишаємо як є: після паузи їх не запускаємо.
-            if t.restartable() {
-                t.state = State::Paused;
+            if t.sub.restartable() {
+                t.sub.state = State::Paused;
             }
+            if let Some(main) = t.main.as_mut() {
+                main.state = State::Idle;
+                let _ = main.slot.take();
+            }
+            t.main_live = false;
+            t.sub_released = false;
+            t.main_requested = None;
+            t.sub.set_hidden(self.maximized.is_some_and(|m| m != i));
             t.last_frame = None;
-            let _ = t.slot.take();
+            let _ = t.sub.slot.take();
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.clear(i);
             }
@@ -234,6 +378,9 @@ impl App {
         eprintln!("вікно знову видно: потоки запускаються");
         self.paused = false;
         self.queue_all();
+        if let Some(i) = self.maximized {
+            self.begin_main(i);
+        }
         self.redraw_window();
     }
 
@@ -262,9 +409,21 @@ impl App {
     }
 
     fn set_maximized(&mut self, maximized: Option<usize>) {
+        let previous = self.maximized;
+        if previous == maximized {
+            return;
+        }
+        if let Some(j) = previous {
+            self.end_main(j);
+        }
         self.maximized = maximized;
         for (i, t) in self.tiles.iter_mut().enumerate() {
-            t.set_hidden(maximized.is_some_and(|m| m != i));
+            t.sub.set_hidden(maximized.is_some_and(|m| m != i));
+        }
+        if let Some(i) = maximized
+            && !self.paused
+        {
+            self.begin_main(i);
         }
         self.update_title();
         self.redraw_window();
@@ -287,9 +446,13 @@ impl App {
             parts.push(format!("{} плиток", self.tiles.len()));
         }
         parts.push(t.spec.label.clone());
-        if let Some(i) = &t.info {
+        let feed = t.shown_feed();
+        if t.shown_kind() == Kind::Main {
+            parts.push("основний потік".into());
+        }
+        if let Some(i) = &feed.info {
             parts.push(format!("{}x{} {}", i.width, i.height, i.codec));
-            parts.push(format!("декодування {}", t.decode_mode()));
+            parts.push(format!("декодування {}", feed.decode_mode()));
             parts.push(format!("{:.1} к/с", t.fps));
         }
         gpu.window
@@ -353,6 +516,31 @@ impl App {
                 );
                 painter.rect_filled(label, 3.0, PLATE);
                 painter.galley(label.min + pad, galley, egui::Color32::WHITE);
+                // Угорі ліворуч: стан основного потоку і технічна інформація.
+                let mut corner = Vec::new();
+                if self.maximized == Some(i)
+                    && let Some(badge) = tile.main_badge(now)
+                {
+                    corner.push(badge);
+                }
+                if self.info_overlay {
+                    corner.push(info_text(tile));
+                }
+                if !corner.is_empty() {
+                    let job = egui::text::LayoutJob::simple(
+                        corner.join("\n"),
+                        font.clone(),
+                        egui::Color32::WHITE,
+                        (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
+                    );
+                    let galley = painter.layout_job(job);
+                    let plate = egui::Rect::from_min_size(
+                        r.min + egui::vec2(LABEL_MARGIN, LABEL_MARGIN),
+                        galley.size() + 2.0 * pad,
+                    );
+                    painter.rect_filled(plate, 3.0, PLATE);
+                    painter.galley(plate.min + pad, galley, egui::Color32::WHITE);
+                }
                 // Стан по центру на тій самій підкладці; довгий текст переноситься.
                 if let Some(text) = status {
                     let mut job = egui::text::LayoutJob::simple(
@@ -401,14 +589,42 @@ impl App {
             if !self.visible(i) {
                 continue;
             }
-            let Some(stamped) = self.tiles[i].slot.take() else {
-                continue;
+            // Основний потік розгорнутої плитки має перевагу; до його першого кадру
+            // і під час його перепідключення показується субпотік.
+            // Кадр основного потоку беремо лише з працюючого сеансу: до події
+            // Running і під час перепідключення показується субпотік.
+            let main_frame = match &self.tiles[i].main {
+                Some(m)
+                    if self.maximized == Some(i) && m.running() && m.state == State::Running =>
+                {
+                    m.slot.take()
+                }
+                _ => None,
+            };
+            let (kind, stamped) = match main_frame {
+                Some(f) => (Kind::Main, f),
+                None if self.tiles[i].main_live => continue,
+                None => match self.tiles[i].sub.slot.take() {
+                    Some(f) => (Kind::Sub, f),
+                    None => continue,
+                },
             };
             let gpu = self.gpu.as_mut().expect("перевірено вище");
             match gpu.upload(i, &stamped.frame) {
                 Ok(()) => {
                     let t = &mut self.tiles[i];
-                    t.shown += 1;
+                    if kind == Kind::Main
+                        && let Some(waited) = t.main_frame_shown(started)
+                    {
+                        eprintln!(
+                            "{}: основний потік — перший кадр через {:.2} с",
+                            t.spec.label,
+                            waited.as_secs_f64()
+                        );
+                    }
+                    if let Some(feed) = t.feed_mut(kind) {
+                        feed.shown += 1;
+                    }
                     t.shown_since += 1;
                     t.last_frame = Some(started);
                 }
@@ -426,10 +642,13 @@ impl App {
         if elapsed >= Duration::from_secs(1) {
             for t in &mut self.tiles {
                 // Під час перепідключення к/с не рахуємо: перерисовка старого кадру не є потоком.
-                if t.state == State::Running {
+                if t.shown_feed().state == State::Running {
                     t.fps = t.shown_since as f64 / elapsed.as_secs_f64();
+                } else {
+                    t.fps = 0.0;
                 }
                 t.shown_since = 0;
+                t.update_rate(elapsed);
             }
             self.title_at = Instant::now();
             self.update_title();
@@ -439,25 +658,64 @@ impl App {
     fn summary(&self) -> String {
         let mut lines = Vec::new();
         let (mut decoded, mut shown, mut dropped, mut reconnects) = (0, 0, 0, 0);
+        let mut mains = Vec::new();
         for t in &self.tiles {
-            let (f, r) = t.counters();
-            let d = t.dropped_visible();
+            let c = t.sub.counters();
+            let d = t.sub.dropped_visible();
             if self.tiles.len() > 1 {
                 lines.push(format!(
-                    "  {}: декодовано {f}, показано {}, відкинуто слотом {d}, \
-                     повторних спроб {r}, декодування {}",
+                    "  {}: декодовано {}, показано {}, відкинуто слотом {d}, \
+                     повторних спроб {}, декодування {}",
                     t.spec.label,
-                    t.shown,
-                    t.decode_mode()
+                    c.frames,
+                    t.sub.shown,
+                    c.reconnects,
+                    t.sub.decode_mode()
                 ));
             }
-            decoded += f;
-            shown += t.shown;
+            decoded += c.frames;
+            shown += t.sub.shown;
             dropped += d;
-            reconnects += r;
+            reconnects += c.reconnects;
+            if let Some(m) = t.main.as_ref().filter(|m| m.generation > 0) {
+                let c = m.counters();
+                let waits = &t.transitions;
+                let wait = if waits.is_empty() {
+                    "першого кадру не було".to_string()
+                } else {
+                    let ms = |d: &Duration| d.as_secs_f64() * 1000.0;
+                    format!(
+                        "переходів {}, до першого кадру середнє {:.0} мс, макс {:.0} мс",
+                        waits.len(),
+                        waits.iter().map(ms).sum::<f64>() / waits.len() as f64,
+                        waits.iter().map(ms).fold(0.0, f64::max)
+                    )
+                };
+                decoded += c.frames;
+                shown += m.shown;
+                dropped += m.dropped_visible();
+                reconnects += c.reconnects;
+                mains.push(format!(
+                    "  {} (основний потік): декодовано {}, показано {}, відкинуто слотом {}, \
+                     повторних спроб {}, декодування {}; {wait}",
+                    t.spec.label,
+                    c.frames,
+                    m.shown,
+                    m.dropped_visible(),
+                    c.reconnects,
+                    m.decode_mode()
+                ));
+            }
         }
+        lines.extend(mains);
         let mode = if self.tiles.len() == 1 {
-            format!(", декодування {}", self.tiles[0].decode_mode())
+            format!(", декодування {}", self.tiles[0].sub.decode_mode())
+                + &self.tiles[0]
+                    .main
+                    .as_ref()
+                    .filter(|m| m.generation > 0)
+                    .map(|m| format!(" (основний потік: {})", m.decode_mode()))
+                    .unwrap_or_default()
         } else {
             String::new()
         };
@@ -485,6 +743,10 @@ impl App {
                     self.toggle_fullscreen();
                 }
             }
+            _ if physical == PhysicalKey::Code(KeyCode::KeyI) && self.modifiers.is_empty() => {
+                self.info_overlay = !self.info_overlay;
+                self.redraw_window();
+            }
             Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
             Key::Named(NamedKey::Escape) => {
                 if self.maximized.is_some() {
@@ -493,8 +755,11 @@ impl App {
                     gpu.window.set_fullscreen(None);
                 }
             }
-            Key::Named(NamedKey::Enter) if self.tiles.len() > 1 => self.toggle_maximized(),
-            Key::Named(n) if self.maximized.is_none() => {
+            // З однією плиткою Enter має сенс, лише якщо є основний потік.
+            Key::Named(NamedKey::Enter) if self.tiles.len() > 1 || self.tiles[0].main.is_some() => {
+                self.toggle_maximized()
+            }
+            Key::Named(n) => {
                 let dir = match n {
                     NamedKey::ArrowLeft => Dir::Left,
                     NamedKey::ArrowRight => Dir::Right,
@@ -504,6 +769,10 @@ impl App {
                 };
                 let next = grid::step(self.selected, self.tiles.len(), self.cols(), dir);
                 self.select(next);
+                // У розгорнутому режимі стрілки перемикають розгорнуту камеру.
+                if self.maximized.is_some() {
+                    self.set_maximized(Some(next));
+                }
             }
             _ => {
                 // У розгорнутому режимі цифра перемикає розгорнуту плитку.
@@ -530,6 +799,9 @@ impl App {
                 if hit.is_some() {
                     self.toggle_maximized();
                 }
+            } else if self.tiles[0].main.is_some() {
+                // Одна камера реєстратора: подвійний клік перемикає на основний потік.
+                self.toggle_maximized();
             } else {
                 self.toggle_fullscreen();
             }
@@ -557,8 +829,34 @@ impl App {
         if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
             earliest(self.next_tick);
         }
+        // Зупинені воркери завершуються у фоні: перевіряти, чи їх можна прибрати.
+        let retiring = |t: &Tile| t.sub.retiring() || t.main.as_ref().is_some_and(Feed::retiring);
+        if self.tiles.iter().any(retiring) {
+            earliest(Instant::now() + REAP);
+        }
         at
     }
+}
+
+/// Технічна інформація про показуваний потік плитки (клавіша I).
+fn info_text(t: &Tile) -> String {
+    let feed = t.shown_feed();
+    let stream = match t.shown_kind() {
+        Kind::Main => "основний потік",
+        Kind::Sub if t.main.is_some() => "субпотік",
+        Kind::Sub => "потік",
+    };
+    let format = feed.info.as_ref().map_or_else(
+        || "формат невідомий".to_string(),
+        |i| format!("{}x{} {}", i.width, i.height, i.codec),
+    );
+    format!(
+        "{stream}: {format}\n{:.1} к/с · {:.0} кбіт/с\nдекодування {}\nвідкинуто кадрів {}",
+        t.fps,
+        t.kbps,
+        feed.decode_mode(),
+        feed.dropped_visible()
+    )
 }
 
 /// Цифри 1–9 (основний ряд і цифровий блок) → індекс плитки 0–8.
@@ -600,6 +898,10 @@ impl ApplicationHandler<UserEvent> for App {
                 self.gpu = Some(gpu);
                 self.queue_all();
                 self.start_due();
+                if let Some(i) = self.args.maximized.filter(|&i| i < self.tiles.len()) {
+                    self.select(i);
+                    self.set_maximized(Some(i));
+                }
                 self.update_title();
                 self.redraw_window();
             }
@@ -612,17 +914,27 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Frame(i) => {
-                if self.visible(i) {
+            UserEvent::Frame(i, kind) => {
+                let wanted = match kind {
+                    Kind::Main => self.maximized == Some(i),
+                    Kind::Sub => self.visible(i) && !self.tiles[i].main_live,
+                };
+                if wanted {
                     self.redraw_window();
                 }
             }
-            UserEvent::Source(i, generation, event) => {
-                // Подія від воркера, зупиненого паузою, що прийшла пізніше.
-                if self.paused || generation != self.tiles[i].generation {
+            UserEvent::Source(i, kind, generation, event) => {
+                // Подія від воркера, зупиненого раніше (пауза, повернення до сітки).
+                let current = self.tiles[i]
+                    .feed(kind)
+                    .is_some_and(|f| f.running() && f.generation == generation);
+                if self.paused || !current {
                     return;
                 }
-                let label = &self.tiles[i].spec.label;
+                let label = match kind {
+                    Kind::Sub => self.tiles[i].spec.label.clone(),
+                    Kind::Main => format!("{} (основний потік)", self.tiles[i].spec.label),
+                };
                 match &event {
                     SourceEvent::Opened(info) => eprintln!(
                         "{label}: відкрито {}x{} {}, апаратний пристрій: {}",
@@ -642,7 +954,13 @@ impl ApplicationHandler<UserEvent> for App {
                     SourceEvent::Failed(e) => eprintln!("{label}: помилка джерела: {e}"),
                     _ => {}
                 }
-                self.tiles[i].apply(event);
+                match kind {
+                    Kind::Sub => self.tiles[i].sub.apply(event),
+                    Kind::Main => {
+                        let action = self.tiles[i].apply_main(event);
+                        self.main_action(i, action);
+                    }
+                }
                 if i == self.selected {
                     self.update_title();
                 }
@@ -701,6 +1019,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if !self.paused {
             self.start_due();
+        }
+        for t in &mut self.tiles {
+            t.sub.reap();
+            if let Some(m) = &mut t.main {
+                m.reap();
+            }
         }
         if now >= self.next_tick {
             self.next_tick = now + TICK;
@@ -763,15 +1087,22 @@ fn main() -> ExitCode {
         .iter()
         .enumerate()
         .map(|(i, spec)| {
-            let url = match &password {
-                Some(p) => rtsp::with_password(&spec.source, p),
-                None => spec.source.clone(),
+            let url = |source: &str| match &password {
+                Some(p) => rtsp::with_password(source, p),
+                None => source.to_string(),
             };
-            let proxy = proxy.clone();
-            let slot = Arc::new(FrameSlot::with_notify(move || {
-                let _ = proxy.send_event(UserEvent::Frame(i));
-            }));
-            Tile::new(spec.clone(), url, slot)
+            let slot = |kind| {
+                let proxy = proxy.clone();
+                Arc::new(FrameSlot::with_notify(move || {
+                    let _ = proxy.send_event(UserEvent::Frame(i, kind));
+                }))
+            };
+            let sub = Feed::new(url(&spec.source), slot(Kind::Sub), State::Queued);
+            let main = spec
+                .main
+                .as_deref()
+                .map(|m| Feed::new(url(m), slot(Kind::Main), State::Idle));
+            Tile::new(spec.clone(), sub, main)
         })
         .collect();
     let close_at = args
@@ -798,6 +1129,7 @@ fn main() -> ExitCode {
         next_tick: now,
         redraw_time: Timing::default(),
         surface_wait: Timing::default(),
+        info_overlay: false,
         error: None,
     };
     if let Err(e) = event_loop.run_app(&mut app) {
