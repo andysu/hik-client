@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 use hikview_core::rtsp::{self, StreamKind};
+use hikview_core::time::RecTime;
 
 pub const USAGE: &str = "\
 hikview-probe: RTSP → декодування → метрики
@@ -11,6 +12,7 @@ hikview-probe: RTSP → декодування → метрики
   hikview-probe <URL або файл> [<URL або файл>...] [опції]
   hikview-probe --host IP [--port 554] [--user USER] [--channel 1 | --channels 1-4,7]
                 [--stream sub|main] [опції]
+  hikview-probe --host IP [--user USER] [--channel 1] --playback ЧАС [--to ЧАС] [опції]
 
 Пароль передається змінною середовища HIK_PASS (у URL вказуйте лише користувача).
 
@@ -29,6 +31,11 @@ hikview-probe: RTSP → декодування → метрики
   --analyzeduration N тривалість аналізу потоку, мкс (за замовчуванням 500000)
   --nobuffer          fflags=nobuffer: не буферизувати пакети аналізу потоку (перший
                       ключовий кадр при цьому губиться, перший кадр — на GOP пізніше)
+  --playback ЧАС      архів (основний потік, трек N01) з моменту ЧАС у часі реєстратора
+                      (YYYY-MM-DDTHH:MM:SS); лише з --host і одним каналом
+  --to ЧАС            кінець архіву (за замовчуванням — кінець доби)
+  --pause-at N        через N с заміру поставити потік на паузу (RTSP PAUSE)
+  --pause-for N       тривалість паузи, с (за замовчуванням 5)
   --interval N        період проміжної статистики, с (за замовчуванням 1; 0 — вимкнути)
   --ffmpeg-log LEVEL  журнал FFmpeg: quiet, error, warning, info (за замовчуванням warning)
   -h, --help          ця довідка";
@@ -61,6 +68,10 @@ pub struct Args {
     pub nobuffer: bool,
     pub interval: Option<Duration>,
     pub ffmpeg_log: FfmpegLog,
+    /// Джерело — архів: показувати медіачас і стрибки PTS.
+    pub playback: bool,
+    /// Пауза RTSP: через скільки після початку заміру і на скільки.
+    pub pause: Option<(Duration, Duration)>,
 }
 
 /// Результат розбору: аргументи або запит довідки.
@@ -90,6 +101,13 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     let mut interval: u64 = 1;
     let mut nobuffer = false;
     let mut ffmpeg_log = FfmpegLog::Warning;
+    let mut playback: Option<RecTime> = None;
+    let mut playback_to: Option<RecTime> = None;
+    let mut pause_at: Option<u64> = None;
+    let mut pause_for: u64 = 5;
+    let time = |v: String, name: &str| {
+        RecTime::parse(&v).ok_or_else(|| format!("{name}: очікується YYYY-MM-DDTHH:MM:SS"))
+    };
 
     let mut it = args.into_iter();
     while let Some(arg) = it.next() {
@@ -121,6 +139,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                 analyzeduration = number(&value("--analyzeduration")?, "--analyzeduration")?
             }
             "--nobuffer" => nobuffer = true,
+            "--playback" => playback = Some(time(value("--playback")?, "--playback")?),
+            "--to" => playback_to = Some(time(value("--to")?, "--to")?),
+            "--pause-at" => pause_at = Some(number(&value("--pause-at")?, "--pause-at")?),
+            "--pause-for" => pause_for = number(&value("--pause-for")?, "--pause-for")?,
             "--interval" => interval = number(&value("--interval")?, "--interval")?,
             "--ffmpeg-log" => {
                 ffmpeg_log = match value("--ffmpeg-log")?.as_str() {
@@ -153,13 +175,42 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             if channels.iter().any(|c| !(1..=999).contains(c)) {
                 return Err("канал має бути від 1 до 999".into());
             }
-            channels
-                .into_iter()
-                .map(|c| rtsp::live_url(&host, port, user.as_deref(), c, kind))
-                .collect()
+            if let Some(from) = playback {
+                if channels.len() != 1 {
+                    return Err("--playback працює з одним каналом".into());
+                }
+                let to = playback_to.unwrap_or_else(|| from.next_day());
+                if to <= from {
+                    return Err("--to має бути пізніше --playback".into());
+                }
+                vec![rtsp::playback_url(
+                    &host,
+                    port,
+                    user.as_deref(),
+                    channels[0],
+                    &from,
+                    &to,
+                )]
+            } else {
+                channels
+                    .into_iter()
+                    .map(|c| rtsp::live_url(&host, port, user.as_deref(), c, kind))
+                    .collect()
+            }
         }
         (true, None) => return Err("вкажіть URL або --host".into()),
     };
+    if (playback.is_some() || playback_to.is_some())
+        && sources.iter().all(|s| !s.contains("/Streaming/tracks/"))
+    {
+        return Err("--playback і --to працюють лише з --host".into());
+    }
+    if pause_at.is_some() && !sources.iter().any(|s| s.contains("/Streaming/tracks/")) {
+        return Err("--pause-at працює лише з --playback".into());
+    }
+    if pause_at.is_some() && pause_for == 0 {
+        return Err("--pause-for має бути більше 0".into());
+    }
     if sources
         .iter()
         .any(|s| s.contains("://") && rtsp::mask_url(s) != *s)
@@ -181,6 +232,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         return Err("--timeout-ms має бути більше 0".into());
     }
 
+    let playback = sources.iter().any(|s| s.contains("/Streaming/tracks/"));
     Ok(Parsed::Run(Args {
         sources,
         streams,
@@ -195,6 +247,8 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         nobuffer,
         interval: (interval > 0).then(|| Duration::from_secs(interval)),
         ffmpeg_log,
+        playback,
+        pause: pause_at.map(|a| (Duration::from_secs(a), Duration::from_secs(pause_for))),
     }))
 }
 
@@ -300,6 +354,64 @@ mod tests {
     fn rejects_bad_input() {
         assert!(run(&[]).is_err());
         assert!(run(&["rtsp://h/x", "--host", "h"]).is_err());
+        let p = run(&[
+            "--host",
+            "h",
+            "--user",
+            "u",
+            "--channel",
+            "2",
+            "--playback",
+            "2026-12-15T08:00:00",
+        ])
+        .unwrap();
+        assert_eq!(
+            p.sources,
+            [
+                "rtsp://u@h:554/Streaming/tracks/201/?starttime=20261215T080000Z&endtime=20261216T000000Z"
+            ]
+        );
+        assert!(p.playback && p.pause.is_none());
+        let p = run(&[
+            "--host",
+            "h",
+            "--playback",
+            "2026-12-15T08:00:00",
+            "--to",
+            "2026-12-15T08:01:00",
+            "--pause-at",
+            "3",
+        ])
+        .unwrap();
+        assert!(p.sources[0].ends_with("endtime=20261215T080100Z"));
+        assert_eq!(
+            p.pause,
+            Some((Duration::from_secs(3), Duration::from_secs(5)))
+        );
+        assert!(
+            run(&[
+                "--host",
+                "h",
+                "--playback",
+                "2026-12-15T08:00:00",
+                "--to",
+                "2026-12-15T07:00:00"
+            ])
+            .is_err()
+        );
+        assert!(
+            run(&[
+                "--host",
+                "h",
+                "--channels",
+                "1,2",
+                "--playback",
+                "2026-12-15T08:00:00"
+            ])
+            .is_err()
+        );
+        assert!(run(&["rtsp://h/x", "--playback", "2026-12-15T08:00:00"]).is_err());
+        assert!(run(&["--host", "h", "--playback", "15.12.2026"]).is_err());
         assert!(run(&["rtsp://h/x", "--threads", "0"]).is_err());
         assert!(run(&["rtsp://h/x", "--seconds", "abc"]).is_err());
         assert!(run(&["rtsp://h/x", "--bogus"]).is_err());

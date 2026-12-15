@@ -8,6 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hikview-core.workspace = true
 # Синхронний клієнт: виклики йдуть із фонових потоків, як і відео. Без системного
 # проксі: трафік до реєстратора в локальній мережі.
 reqwest = { workspace = true, features = ["blocking", "rustls"] }

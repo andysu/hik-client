@@ -19,11 +19,15 @@ isapi_info: пристрій і канали реєстратора через I
   isapi_info --host IP --user USER [--port N] [--https [--insecure-tls]]
              [--timeout-ms N] [--show-serial]
              [--search CH (--date YYYY-MM-DD | --from T --to T) [--type NAME]]
-             [--download N --out FILE [--max-mb N] [--max-seconds N]]
+             [--download N --out FILE [--max-mb N] [--max-seconds N]
+              [--download-range FROM TO]]
 
   --search CH     відрізки запису каналу CH за добу --date або період --from/--to
                   (час реєстратора, YYYY-MM-DDTHH:MM:SS)
   --type NAME     лише записи типу NAME (metadataDescriptor ISAPI): timing, VMD, alarm, ...
+  --download-range FROM TO
+                  замінити starttime/endtime у playbackURI відрізка (перевірка, чи
+                  віддає реєстратор частину файлу)
   --download N    завантажити відрізок N зі списку пошуку у FILE; зупинитися після
                   --max-mb МБ (за замовчуванням 20) або --max-seconds с (за замовчуванням 120)
 
@@ -43,6 +47,7 @@ fn main() -> ExitCode {
     let mut to = None;
     let mut download: Option<usize> = None;
     let mut kind: Option<String> = None;
+    let mut range: Option<(String, String)> = None;
     let mut out_path = None;
     let mut max_mb: u64 = 20;
     let mut max_seconds: u64 = 120;
@@ -67,6 +72,7 @@ fn main() -> ExitCode {
                 "--from" => from = Some(value()?),
                 "--to" => to = Some(value()?),
                 "--type" => kind = Some(value()?),
+                "--download-range" => range = Some((value()?, value()?)),
                 "--download" => {
                     download = Some(value()?.parse().map_err(|_| "--download: не число")?)
                 }
@@ -192,8 +198,8 @@ fn main() -> ExitCode {
         }
     };
     let Some(channel) = search else {
-        if download.is_some() {
-            eprintln!("помилка: --download потребує --search");
+        if download.is_some() || range.is_some() {
+            eprintln!("помилка: --download і --download-range потребують --search");
             return ExitCode::from(1);
         }
         return code;
@@ -275,6 +281,10 @@ fn main() -> ExitCode {
         println!("  playbackURI першого: {}", first.playback_uri);
     }
     let Some(n) = download else {
+        if range.is_some() {
+            eprintln!("помилка: --download-range потребує --download N");
+            return ExitCode::from(1);
+        }
         return ExitCode::SUCCESS;
     };
     let (Some(seg), Some(path)) = (
@@ -283,6 +293,25 @@ fn main() -> ExitCode {
     ) else {
         eprintln!("помилка: --download N потребує --out FILE і номера зі списку");
         return ExitCode::from(1);
+    };
+    let uri = match &range {
+        None => seg.playback_uri.clone(),
+        Some((a, b)) => match (RecTime::parse(a), RecTime::parse(b)) {
+            (Some(a), Some(b)) if b > a => {
+                let uri = hikview_isapi::with_range(&seg.playback_uri, &a, &b);
+                println!(
+                    "діапазон: {a} … {b} ({} с); адреса: {uri}",
+                    b.seconds() - a.seconds()
+                );
+                uri
+            }
+            _ => {
+                eprintln!(
+                    "помилка: --download-range FROM TO: YYYY-MM-DDTHH:MM:SS, TO пізніше FROM"
+                );
+                return ExitCode::from(1);
+            }
+        },
     };
     let mut file = match std::fs::File::create(&path) {
         Ok(f) => std::io::BufWriter::new(f),
@@ -294,18 +323,13 @@ fn main() -> ExitCode {
     let limit = max_mb * 1024 * 1024;
     let t = Instant::now();
     let mut next_report = 0u64;
-    let result = client.download(
-        &seg.playback_uri,
-        &mut file,
-        Duration::from_secs(max_seconds),
-        |bytes| {
-            if bytes >= next_report {
-                eprint!("\r  завантажено {:.1} МБ", bytes as f64 / 1_048_576.0);
-                next_report = bytes + 1_048_576;
-            }
-            bytes < limit
-        },
-    );
+    let result = client.download(&uri, &mut file, Duration::from_secs(max_seconds), |bytes| {
+        if bytes >= next_report {
+            eprint!("\r  завантажено {:.1} МБ", bytes as f64 / 1_048_576.0);
+            next_report = bytes + 1_048_576;
+        }
+        bytes < limit
+    });
     eprintln!();
     let _ = file.flush();
     match result {

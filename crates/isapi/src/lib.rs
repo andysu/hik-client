@@ -12,7 +12,7 @@ mod xml;
 pub use client::{Channels, Client, Config};
 pub use error::IsapiError;
 pub use records::{
-    Download, MAX_PAGES, PAGE_SIZE, RecTime, RecordType, Search, Segment, search_id,
+    Download, MAX_PAGES, PAGE_SIZE, RecTime, RecordType, Search, Segment, search_id, with_range,
 };
 pub use reqwest::Method;
 pub use xml::DeviceInfo;

@@ -56,6 +56,33 @@ pub struct HwReport {
     pub transfer: Option<Summary>,
 }
 
+/// Медіачас архіву: PTS відеопакетів проти стінного часу.
+pub struct MediaReport {
+    /// Медіачас від першого до останнього відеопакета, с.
+    pub media: f64,
+    /// Стінний час між ними.
+    pub wall: Duration,
+    /// Найбільший стрибок PTS уперед між сусідніми пакетами, с.
+    pub max_jump: f64,
+    /// Стрибків PTS назад.
+    pub back_jumps: u64,
+    /// Абсолютний час початку з RTCP (мкс від 1970-01-01), якщо реєстратор його передав.
+    pub realtime_start: Option<i64>,
+    pub pause: Option<PauseReport>,
+}
+
+/// Результат RTSP PAUSE / PLAY.
+pub struct PauseReport {
+    pub pause: Result<(), String>,
+    pub play: Result<(), String>,
+    pub paused_for: Duration,
+    /// PTS останнього пакета до паузи і першого після, с.
+    pub pts_before: Option<f64>,
+    pub pts_after: Option<f64>,
+    /// Від PLAY до першого відеопакета.
+    pub first_packet: Option<Duration>,
+}
+
 /// Підсумок одного потоку заміру.
 pub struct Report {
     pub open_time: Duration,
@@ -74,6 +101,8 @@ pub struct Report {
     pub end_reason: &'static str,
     /// Помилка, через яку замір зупинився раніше ліміту.
     pub error: Option<String>,
+    /// Лише для архіву (`--playback`).
+    pub media: Option<MediaReport>,
 }
 
 /// Крайній термін для блокуючих операцій FFmpeg: колбек переривання перевіряє його
@@ -191,6 +220,7 @@ pub fn measure(
         .best(Type::Video)
         .ok_or_else(|| Failure::new(EXIT_STREAM, "відеопотоку немає"))?;
     let video_index = video.index();
+    let time_base = f64::from(video.time_base());
     let mut ctx = ffmpeg::codec::context::Context::from_parameters(video.parameters())
         .map_err(|e| Failure::new(EXIT_STREAM, format!("параметри відеопотоку: {e}")))?;
     if args.threads > 1 {
@@ -255,6 +285,17 @@ pub fn measure(
     live.measuring.store(true, Ordering::Relaxed);
     let mut end_reason = "досягнуто ліміту часу";
     let mut error = None;
+    // Медіачас: перший і останній PTS (с) і стінний час першого відеопакета.
+    let mut first_pts: Option<(f64, Instant)> = None;
+    let mut last_pts: Option<(f64, Instant)> = None;
+    // Медіачас і стінний час частин, що вже закінчились (до паузи): після PLAY FFmpeg
+    // скидає відлік PTS (rtsp_read_play), тож частини рахуються окремо, без самої паузи.
+    let mut media_done = 0f64;
+    let mut wall_done = Duration::ZERO;
+    let mut max_jump = 0f64;
+    let mut back_jumps = 0u64;
+    let mut pause: Option<PauseReport> = None;
+    let mut resumed_at: Option<Instant> = None;
 
     loop {
         *live.counters.lock().unwrap_or_else(|e| e.into_inner()) = total;
@@ -268,6 +309,49 @@ pub fn measure(
             end_reason = "досягнуто ліміту кадрів";
             break;
         }
+        if let Some((at, duration)) = args.pause
+            && pause.is_none()
+            && measure_started.elapsed() >= at
+        {
+            // Крайній термін — на кожну команду: інакше під час довгої паузи спливає термін
+            // попереднього читання, і FFmpeg не відправляє PLAY.
+            deadline.arm(args.timeout);
+            let paused = ictx.pause().map_err(|e| e.to_string());
+            println!(
+                "{prefix}[{:.1} с] RTSP PAUSE: {}",
+                measure_started.elapsed().as_secs_f64(),
+                match &paused {
+                    Ok(()) => "прийнято".to_string(),
+                    Err(e) => format!("помилка: {e}"),
+                }
+            );
+            std::thread::sleep(duration);
+            deadline.arm(args.timeout);
+            let played = ictx.play().map_err(|e| e.to_string());
+            println!(
+                "{prefix}[{:.1} с] RTSP PLAY: {}",
+                measure_started.elapsed().as_secs_f64(),
+                match &played {
+                    Ok(()) => "прийнято".to_string(),
+                    Err(e) => format!("помилка: {e}"),
+                }
+            );
+            resumed_at = Some(Instant::now());
+            pause = Some(PauseReport {
+                pause: paused,
+                play: played,
+                paused_for: duration,
+                pts_before: last_pts.map(|(p, _)| p),
+                pts_after: None,
+                first_packet: None,
+            });
+            if let (Some((a, wa)), Some((b, wb))) = (first_pts, last_pts) {
+                media_done += b - a;
+                wall_done += wb - wa;
+            }
+            first_pts = None;
+            last_pts = None;
+        }
 
         deadline.arm(args.timeout);
         // Новий пакет на кожне читання: av_read_frame у FFmpeg 9.x (libavcodec < 64) не звільняє
@@ -280,7 +364,10 @@ pub fn measure(
             Err(ffmpeg::Error::Eof) => {
                 end_reason = "кінець потоку";
                 // Live-джерело не має кінця: EOF означає, що реєстратор закрив з'єднання.
-                if is_rtsp(source) {
+                // Архів закінчується на `endtime` — це не помилка.
+                if args.playback {
+                    end_reason = "кінець архіву";
+                } else if is_rtsp(source) {
                     error = Some("реєстратор закрив з'єднання (кінець потоку)".to_string());
                 }
                 break;
@@ -309,6 +396,36 @@ pub fn measure(
         }
         total.packets += 1;
         total.bytes += packet.size() as u64;
+        if args.playback
+            && let Some(pts) = packet.pts()
+        {
+            let pts = pts as f64 * time_base;
+            let now = Instant::now();
+            if let Some((prev, _)) = last_pts {
+                let jump = pts - prev;
+                if jump < 0.0 {
+                    back_jumps += 1;
+                }
+                if jump > max_jump {
+                    max_jump = jump;
+                }
+                if (jump > 1.0 || jump < -1.0) && verbose {
+                    println!(
+                        "{prefix}[{:.1} с] стрибок PTS {jump:+.2} с (медіачас {:.1} с)",
+                        measure_started.elapsed().as_secs_f64(),
+                        pts - first_pts.map_or(pts, |(f, _)| f)
+                    );
+                }
+            }
+            if first_pts.is_none() {
+                first_pts = Some((pts, now));
+            }
+            last_pts = Some((pts, now));
+            if let (Some(p), Some(at)) = (pause.as_mut(), resumed_at.take()) {
+                p.pts_after = Some(pts);
+                p.first_packet = Some(at.elapsed());
+            }
+        }
         if packet.is_corrupt() {
             total.corrupt_packets += 1;
         }
@@ -380,7 +497,8 @@ pub fn measure(
     }
 
     // Наприкінці файлу забрати кадри, що лишилися в декодері.
-    if end_reason == "кінець потоку" && decoder.send_eof().is_ok() {
+    if matches!(end_reason, "кінець потоку" | "кінець архіву") && decoder.send_eof().is_ok()
+    {
         while decoder.receive_frame(&mut frame).is_ok() {
             total.frames += 1;
             let key = frame.is_key();
@@ -398,6 +516,27 @@ pub fn measure(
         }
     }
     *live.counters.lock().unwrap_or_else(|e| e.into_inner()) = total;
+
+    // Абсолютний час із першого RTCP SR (FFmpeg rtsp, `start_time_realtime`).
+    // SAFETY: вказівник на живий AVFormatContext, поле лише читається.
+    let realtime = unsafe { (*ictx.as_ptr()).start_time_realtime };
+    let media = args.playback.then(|| MediaReport {
+        media: media_done
+            + match (first_pts, last_pts) {
+                (Some((a, _)), Some((b, _))) => b - a,
+                _ => 0.0,
+            },
+        wall: wall_done
+            + match (first_pts, last_pts) {
+                (Some((_, a)), Some((_, b))) => b - a,
+                _ => Duration::ZERO,
+            },
+        max_jump,
+        back_jumps,
+        realtime_start: (realtime != ffmpeg::ffi::AV_NOPTS_VALUE && realtime > 0)
+            .then_some(realtime),
+        pause,
+    });
 
     Ok(Report {
         open_time,
@@ -418,6 +557,7 @@ pub fn measure(
         }),
         end_reason,
         error,
+        media,
     })
 }
 

@@ -1023,6 +1023,7 @@ version = "0.1.0"
 name = "hikview-isapi"
 version = "0.1.0"
 dependencies = [
+ "hikview-core",
  "md-5",
  "quick-xml 0.42.0",
  "reqwest",

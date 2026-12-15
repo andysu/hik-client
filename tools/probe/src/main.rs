@@ -11,6 +11,7 @@ mod res;
 mod stats;
 mod worker;
 
+use hikview_core::time::RecTime;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -424,6 +425,43 @@ fn print_report(r: &Report, args: &Args) {
         if args.threads > 1 {
             println!(
                 "  увага: при --threads > 1 декодер працює в окремих потоках, цей час не є вартістю декодування"
+            );
+        }
+    }
+    if let Some(m) = &r.media {
+        let wall = m.wall.as_secs_f64();
+        println!(
+            "  архів: медіачас {:.1} с за {:.1} с стінного часу (темп x{:.2}); найбільший стрибок PTS {:.2} с, назад {}",
+            m.media,
+            wall,
+            if wall > 0.0 { m.media / wall } else { 0.0 },
+            m.max_jump,
+            m.back_jumps
+        );
+        match m.realtime_start {
+            Some(us) => println!(
+                "  абсолютний час початку з RTCP: {} (як передав реєстратор, без поясу)",
+                RecTime::from_seconds(us.div_euclid(1_000_000))
+            ),
+            None => println!("  абсолютний час з RTCP: немає"),
+        }
+        if let Some(p) = &m.pause {
+            let res = |r: &Result<(), String>| match r {
+                Ok(()) => "прийнято".to_string(),
+                Err(e) => format!("помилка: {e}"),
+            };
+            println!(
+                "  пауза {:.0} с: PAUSE {}, PLAY {}; PTS до {}, після {} (різниця {}); перший пакет після PLAY через {}",
+                p.paused_for.as_secs_f64(),
+                res(&p.pause),
+                res(&p.play),
+                p.pts_before.map_or("—".into(), |v| format!("{v:.2}")),
+                p.pts_after.map_or("—".into(), |v| format!("{v:.2}")),
+                match (p.pts_before, p.pts_after) {
+                    (Some(a), Some(b)) => format!("{:+.2} с", b - a),
+                    _ => "—".into(),
+                },
+                p.first_packet.map_or("—".into(), |d| format!("{d:.0?}"))
             );
         }
     }

@@ -2,6 +2,8 @@
 
 use std::fmt;
 
+use crate::time::RecTime;
+
 /// Тип live-потоку каналу.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamKind {
@@ -67,6 +69,30 @@ pub fn live_url(
         .map(|u| format!("{}@", percent_encode(u)))
         .unwrap_or_default();
     format!("rtsp://{user}{host}:{port}{}", live_path(channel, kind))
+}
+
+/// Шлях архіву Hikvision: трек `N01` (основний потік) за період у часі реєстратора.
+pub fn playback_path(channel: u32, from: &RecTime, to: &RecTime) -> String {
+    format!(
+        "/Streaming/tracks/{}/?starttime={}&endtime={}",
+        channel * 100 + 1,
+        from.compact(),
+        to.compact()
+    )
+}
+
+/// URL архіву без пароля: `rtsp://user@host:port/Streaming/tracks/N01/?starttime=…&endtime=…`.
+pub fn playback_url(
+    host: &str,
+    port: u16,
+    user: Option<&str>,
+    channel: u32,
+    from: &RecTime,
+    to: &RecTime,
+) -> String {
+    let live = live_url(host, port, user, channel, StreamKind::Main);
+    let base = live.split("/Streaming/").next().unwrap_or(&live);
+    format!("{base}{}", playback_path(channel, from, to))
 }
 
 /// Кодує все, крім безпечних символів URL (`A-Z a-z 0-9 - . _ ~`), як `%XX`.
@@ -143,6 +169,20 @@ pub fn mask_url(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback() {
+        let from = RecTime::parse("2026-12-15T08:00:00").unwrap();
+        let to = from.add_seconds(600);
+        assert_eq!(
+            playback_url("10.0.0.1", 554, Some("admin"), 3, &from, &to),
+            "rtsp://admin@10.0.0.1:554/Streaming/tracks/301/?starttime=20261215T080000Z&endtime=20261215T081000Z"
+        );
+        assert_eq!(
+            playback_url("fe80::1", 554, None, 1, &from, &to),
+            "rtsp://[fe80::1]:554/Streaming/tracks/101/?starttime=20261215T080000Z&endtime=20261215T081000Z"
+        );
+    }
 
     #[test]
     fn hikvision_live_paths() {
