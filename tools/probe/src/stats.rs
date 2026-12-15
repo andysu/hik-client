@@ -16,15 +16,24 @@ pub struct Counters {
     pub decode_errors: u64,
 }
 
-/// Розподіл тривалостей: середнє, p95, максимум.
+/// Скільки вимірів зберігається для p95: пам'ять не росте в довгих замірах
+/// (близько 160 КБ на потік).
+const RESERVOIR: usize = 10_000;
+
+/// Розподіл тривалостей: середнє і максимум точні, p95 — за рівномірною вибіркою
+/// не більше [`RESERVOIR`] вимірів (reservoir sampling, алгоритм R).
 #[derive(Debug, Default)]
 pub struct Durations {
     samples: Vec<Duration>,
+    count: u64,
+    total: Duration,
+    max: Duration,
+    rng: u64,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Summary {
-    pub count: usize,
+    pub count: u64,
     pub avg: Duration,
     pub p95: Duration,
     pub max: Duration,
@@ -32,24 +41,50 @@ pub struct Summary {
 
 impl Durations {
     pub fn push(&mut self, d: Duration) {
-        self.samples.push(d);
+        self.count += 1;
+        self.total += d;
+        self.max = self.max.max(d);
+        if self.samples.len() < RESERVOIR {
+            self.samples.push(d);
+        } else {
+            // Кожен із `count` вимірів має однаковий шанс лишитися у вибірці.
+            let j = self.next_random() % self.count;
+            if let Ok(j) = usize::try_from(j)
+                && j < RESERVOIR
+            {
+                self.samples[j] = d;
+            }
+        }
+    }
+
+    /// xorshift64*: детермінований, без залежностей; якості вистачає для вибірки.
+    fn next_random(&mut self) -> u64 {
+        if self.rng == 0 {
+            self.rng = 0x9E37_79B9_7F4A_7C15;
+        }
+        self.rng ^= self.rng >> 12;
+        self.rng ^= self.rng << 25;
+        self.rng ^= self.rng >> 27;
+        self.rng.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
     pub fn summary(&self) -> Option<Summary> {
-        if self.samples.is_empty() {
+        if self.count == 0 {
             return None;
         }
         let mut sorted = self.samples.clone();
         sorted.sort_unstable();
-        let count = sorted.len();
-        let total: Duration = sorted.iter().sum();
+        let n = sorted.len();
         // p95 за методом найближчого рангу: найменше значення, не менше ніж 95% вибірки.
-        let rank = (count * 95).div_ceil(100).max(1);
+        let rank = (n * 95).div_ceil(100).max(1);
+        let avg = Duration::from_nanos(
+            u64::try_from(self.total.as_nanos() / u128::from(self.count)).unwrap_or(u64::MAX),
+        );
         Some(Summary {
-            count,
-            avg: total / count as u32,
+            count: self.count,
+            avg,
             p95: sorted[rank - 1],
-            max: sorted[count - 1],
+            max: self.max,
         })
     }
 }
@@ -124,6 +159,22 @@ mod tests {
         assert_eq!(s.p95, ms(95));
         assert_eq!(s.max, ms(100));
         assert_eq!(s.avg, Duration::from_micros(50_500));
+    }
+
+    #[test]
+    fn durations_memory_is_bounded() {
+        let mut d = Durations::default();
+        // 200 000 вимірів 1..=1000 мкс по колу: точне p95 — 950 мкс.
+        for i in 0..200_000u64 {
+            d.push(Duration::from_micros(i % 1000 + 1));
+        }
+        assert_eq!(d.samples.len(), RESERVOIR);
+        let s = d.summary().unwrap();
+        assert_eq!(s.count, 200_000);
+        assert_eq!(s.max, Duration::from_micros(1000));
+        assert_eq!(s.avg, Duration::from_nanos(500_500));
+        let p95 = s.p95.as_micros();
+        assert!((930..=970).contains(&p95), "p95 = {p95} мкс");
     }
 
     #[test]

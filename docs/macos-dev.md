@@ -127,6 +127,37 @@ target/release/hikview-probe --host IP --user USER --channel 1 --stream main --s
 top -l 3 -s 5 -stats pid,command,cpu | grep -iE 'VTDecoder|hikview'
 ```
 
+### Перевірки Hikvision (Фаза 1.5)
+
+Пароль — через `HIK_PASS`, probe зібрано (`cargo build --release -p hikview-probe`).
+
+**Ліміт підключень.** 40 основних потоків з каналів 1–5 одночасно, 15 с; повний вивід — у файл, у звіт — зведення помилок:
+```bash
+target/release/hikview-probe --host IP --user USER --channels 1-5 --stream main --streams 40 --seconds 15 --interval 0 --ffmpeg-log error > ~/limit.log 2>&1; grep -E 'разом|помилка|failed|returned' ~/limit.log | sed -E 's/^ *\[[^]]*\] //' | sort | uniq -c
+```
+
+**Годинний тест: 16 субпотоків.** Mac не повинен засинати (`caffeinate -i`); проміжна статистика раз на хвилину, у ній RSS — за нею видно, чи росте пам'ять:
+```bash
+caffeinate -i target/release/hikview-probe --host IP --user USER --channels 1-5 --stream sub --streams 16 --seconds 3600 --interval 60 --ffmpeg-log error 2>&1 | tee ~/soak.log
+```
+У звіт:
+```bash
+grep -E '^\[|разом|процес|пам|помилка' ~/soak.log
+```
+
+**Обрив мережі.** Запустити субпотік на 2 хвилини, через ~30 с вимкнути на Mac мережу (кабель або Wi-Fi) на 10–15 с і ввімкнути знову:
+```bash
+target/release/hikview-probe --host IP --user USER --channel 1 --stream sub --seconds 120 --ffmpeg-log error
+```
+Очікувано: через 5 с без даних — «немає даних довше 5000 мс», код 3 (перепідключення — Фаза 2). У звіт — останні 10 рядків виводу.
+
+**Перезавантаження реєстратора** (необов'язково: на час перезавантаження реєстратор не пише архів). Та сама команда, під час роботи перезавантажити реєстратор із вебінтерфейсу. У звіт — останні 10 рядків.
+
+**H.265+** (необов'язково: потребує зміни налаштувань кодування камери в реєстраторі). Записати поточний стан H.265+ для каналу 1, виміряти субпотік і основний потік по 60 с, увімкнути (або вимкнути) H.265+, повторити заміри і повернути налаштування:
+```bash
+target/release/hikview-probe --host IP --user USER --channel 1 --stream main --seconds 60 --interval 0 --ffmpeg-log error 2>&1 | grep -E 'відео|кадрів:|відеопакетів|помилок|процес'
+```
+
 ## 4. Що надіслати у звіті
 
 - Вивід команди з розділу 2.
