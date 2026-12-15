@@ -193,6 +193,21 @@ target/release/hikview --host IP --user USER --channel 1 --stream sub --seconds 
 ```
 Те саме з програмним декодуванням основного потоку — додайте `--main-hwaccel none`. Очікується: «основний потік — перший кадр через X с» на кожне розгортання, у рядках «(основний потік)» — «декодування апаратне (videotoolbox)». Перевірте на око: під час переходу немає чорного екрана, після переходу зображення чіткіше; `I` показує «основний потік: 2560x1440 hevc». У звіт — вивід і час переходу на око.
 
+### ISAPI: пристрій і канали (Фаза 6.1)
+
+Збірка тягне `reqwest` з `rustls` і криптобібліотекою `aws-lc-rs` (збирається з C-коду, потрібні Xcode Command Line Tools):
+```bash
+cargo build --release -p hikview && cargo build --release -p hikview-isapi --example isapi_info
+```
+```bash
+target/release/examples/isapi_info --host IP --user USER
+```
+Очікується: «автентифікація: Digest MD5», модель і прошивка, таблиця каналів з назвами. Потім сітка без `--channels` — плитки мають показати всі камери з назвами з реєстратора, у виводі рядки «ISAPI: …»:
+```bash
+target/release/hikview --host IP --user USER --stream sub --seconds 20 2>&1 | grep -E 'ISAPI|помилка|увага|декодовано кадрів'
+```
+У звіт — вивід обох команд і помилки збірки, якщо будуть.
+
 ## 4. Що надіслати у звіті
 
 - Вивід команди з розділу 2.

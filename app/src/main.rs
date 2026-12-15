@@ -8,6 +8,7 @@
 mod args;
 mod gpu;
 mod grid;
+mod recorder;
 mod tile;
 
 use std::collections::VecDeque;
@@ -1040,8 +1041,8 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 fn main() -> ExitCode {
-    let args = match args::parse(std::env::args().skip(1)) {
-        Ok(Parsed::Run(a)) => a,
+    let mut args = match args::parse(std::env::args().skip(1)) {
+        Ok(Parsed::Run(a)) => *a,
         Ok(Parsed::Help) => {
             println!("{}", args::USAGE);
             return ExitCode::SUCCESS;
@@ -1070,6 +1071,14 @@ fn main() -> ExitCode {
         eprintln!(
             "увага: HIK_PASS не задано, підключення без пароля; задайте його: read -rs HIK_PASS && export HIK_PASS"
         );
+    }
+
+    // Назви і список каналів з реєстратора — до відкриття вікна. Кілька запитів, кожен
+    // з таймаутом --timeout-ms; недоступний хост зупиняє опитування на першому запиті.
+    recorder::query(&mut args, password.as_deref());
+    if let Err(e) = args::check_maximized(&args) {
+        eprintln!("помилка: {e}");
+        return ExitCode::from(1);
     }
 
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {

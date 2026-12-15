@@ -1,0 +1,494 @@
+//! Клієнт ISAPI проти локального HTTP-сервера, що поводиться як реєстратор:
+//! виклик Digest, застарілий nonce, невірний пароль, помилки, таймаут, канали.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use hikview_isapi::auth::{self, Challenge};
+use hikview_isapi::{ChannelKind, Client, Config, IsapiError};
+
+const USER: &str = "admin";
+const PASS: &str = "test-pass";
+const REALM: &str = "Test Recorder";
+const NS: &str = r#"version="2.0" xmlns="http://www.hikvision.com/ver20/XMLSchema""#;
+
+/// Запит, як його побачив сервер.
+#[derive(Debug, Clone)]
+struct Request {
+    method: String,
+    path: String,
+    authorization: Option<String>,
+}
+
+/// Відповідь: код, додаткові заголовки, тіло.
+struct Reply {
+    status: u16,
+    headers: Vec<String>,
+    body: String,
+}
+
+impl Reply {
+    fn xml(body: impl Into<String>) -> Self {
+        Self {
+            status: 200,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+    fn status(status: u16, body: impl Into<String>) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+}
+
+type Handler = dyn Fn(&Request) -> Option<Reply> + Send + Sync;
+
+/// Сервер: кожен запит — окреме з'єднання (`Connection: close`). Обробник повертає
+/// `None`, щоб не відповідати зовсім (перевірка таймауту).
+struct Server {
+    port: u16,
+    log: Arc<Mutex<Vec<Request>>>,
+}
+
+impl Server {
+    fn start(handler: impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let handler: Arc<Handler> = Arc::new(handler);
+        let log2 = log.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let handler = handler.clone();
+                let log = log2.clone();
+                thread::spawn(move || serve(stream, &*handler, &log));
+            }
+        });
+        Self { port, log }
+    }
+
+    fn client(&self, password: &str) -> Client {
+        let mut cfg = Config::new("127.0.0.1", USER, password);
+        cfg.port = Some(self.port);
+        cfg.timeout = Duration::from_millis(500);
+        Client::new(cfg).unwrap()
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.log.lock().unwrap().clone()
+    }
+}
+
+fn serve(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request>>) {
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut line = String::new();
+    if reader.read_line(&mut line).unwrap_or(0) == 0 {
+        return;
+    }
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_string();
+    let path = parts.next().unwrap_or_default().to_string();
+    let mut authorization = None;
+    let mut length = 0usize;
+    loop {
+        let mut h = String::new();
+        if reader.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+            break;
+        }
+        let (name, value) = h.split_once(':').unwrap_or((&h, ""));
+        let value = value.trim().to_string();
+        match name.to_ascii_lowercase().as_str() {
+            "authorization" => authorization = Some(value),
+            "content-length" => length = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    let mut body = vec![0; length];
+    let _ = reader.read_exact(&mut body);
+    let request = Request {
+        method,
+        path,
+        authorization,
+    };
+    log.lock().unwrap().push(request.clone());
+    let Some(reply) = handler(&request) else {
+        // Тримати з'єднання відкритим без відповіді.
+        thread::sleep(Duration::from_secs(3));
+        return;
+    };
+    let mut out = format!(
+        "HTTP/1.1 {} X\r\nConnection: close\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n",
+        reply.status,
+        reply.body.len()
+    );
+    for h in &reply.headers {
+        out.push_str(h);
+        out.push_str("\r\n");
+    }
+    out.push_str("\r\n");
+    out.push_str(&reply.body);
+    let mut stream = stream;
+    let _ = stream.write_all(out.as_bytes());
+}
+
+/// Значення параметра із заголовка Digest.
+fn param(header: &str, name: &str) -> Option<String> {
+    header.split(", ").find_map(|p| {
+        let p = p.trim_start_matches("Digest ");
+        let (k, v) = p.split_once('=')?;
+        (k == name).then(|| v.trim_matches('"').to_string())
+    })
+}
+
+fn challenge(nonce: &str, algorithm: Option<&str>) -> Challenge {
+    Challenge {
+        realm: REALM.into(),
+        nonce: nonce.into(),
+        qop: Some("auth".into()),
+        opaque: None,
+        algorithm: algorithm.map(str::to_string),
+        stale: false,
+    }
+}
+
+/// Чи правильна відповідь Digest для nonce (сервер перераховує її сам).
+fn valid(req: &Request, nonce: &str, algorithm: Option<&str>) -> bool {
+    let Some(h) = &req.authorization else {
+        return false;
+    };
+    if param(h, "nonce").as_deref() != Some(nonce) {
+        return false;
+    }
+    let nc = u32::from_str_radix(&param(h, "nc").unwrap_or_default(), 16).unwrap_or(0);
+    let cnonce = param(h, "cnonce").unwrap_or_default();
+    let expected = auth::digest_header(
+        &challenge(nonce, algorithm),
+        &req.method,
+        &req.path,
+        USER,
+        PASS,
+        nc,
+        &cnonce,
+    );
+    param(&expected, "response") == param(h, "response")
+}
+
+fn unauthorized(nonce: &str, algorithm: Option<&str>, stale: bool) -> Reply {
+    let alg = algorithm
+        .map(|a| format!(", algorithm={a}"))
+        .unwrap_or_default();
+    Reply {
+        status: 401,
+        headers: vec![format!(
+            r#"WWW-Authenticate: Digest qop="auth", realm="{REALM}", nonce="{nonce}", stale="{stale}"{alg}"#
+        )],
+        body: String::new(),
+    }
+}
+
+fn device_info() -> String {
+    format!(
+        "<DeviceInfo {NS}><model>DS-TEST</model><firmwareVersion>V1.0</firmwareVersion>\
+         <serialNumber>TEST0000001234</serialNumber><deviceType>NVR</deviceType></DeviceInfo>"
+    )
+}
+
+/// Обробник «реєстратора» з Digest і заданими відповідями на шляхи.
+fn recorder(
+    algorithm: Option<&'static str>,
+    route: impl Fn(&str) -> Reply + Send + Sync + 'static,
+) -> impl Fn(&Request) -> Option<Reply> + Send + Sync + 'static {
+    move |req| {
+        Some(if valid(req, "n1", algorithm) {
+            route(&req.path)
+        } else {
+            unauthorized("n1", algorithm, false)
+        })
+    }
+}
+
+#[test]
+fn digest_md5_then_cached() {
+    let server = Server::start(recorder(None, |_| Reply::xml(device_info())));
+    let client = server.client(PASS);
+    let info = client.device_info().unwrap();
+    assert_eq!(info.model.as_deref(), Some("DS-TEST"));
+    assert_eq!(client.auth_scheme().as_deref(), Some("Digest MD5"));
+    // Другий виклик — одразу з автентифікацією, nc росте.
+    client.device_info().unwrap();
+    let reqs = server.requests();
+    assert_eq!(reqs.len(), 3, "{reqs:?}");
+    assert!(reqs[0].authorization.is_none());
+    let nc = |i: usize| param(reqs[i].authorization.as_deref().unwrap(), "nc");
+    assert_eq!(nc(1).as_deref(), Some("00000001"));
+    assert_eq!(nc(2).as_deref(), Some("00000002"));
+}
+
+#[test]
+fn digest_sha256() {
+    let server = Server::start(recorder(Some("SHA-256"), |_| Reply::xml(device_info())));
+    let client = server.client(PASS);
+    client.device_info().unwrap();
+    assert_eq!(client.auth_scheme().as_deref(), Some("Digest SHA-256"));
+}
+
+#[test]
+fn wrong_password_makes_one_failed_attempt() {
+    let server = Server::start(recorder(None, |_| Reply::xml(device_info())));
+    let client = server.client("wrong");
+    assert_eq!(client.device_info(), Err(IsapiError::Unauthorized));
+    // Один запит без автентифікації і одна невдала спроба входу.
+    assert_eq!(server.requests().len(), 2);
+}
+
+#[test]
+fn repeated_wrong_password_calls_stay_at_one_attempt_each() {
+    let server = Server::start(recorder(None, |_| Reply::xml(device_info())));
+    let client = server.client("wrong");
+    for _ in 0..3 {
+        assert_eq!(client.device_info(), Err(IsapiError::Unauthorized));
+    }
+    let attempts = server
+        .requests()
+        .iter()
+        .filter(|r| r.authorization.is_some())
+        .count();
+    assert_eq!(attempts, 3);
+}
+
+#[test]
+fn basic_over_http_is_not_sent() {
+    let server = Server::start(|req| {
+        Some(if req.authorization.is_some() {
+            Reply::xml(device_info())
+        } else {
+            Reply {
+                status: 401,
+                headers: vec![r#"WWW-Authenticate: Basic realm="r""#.into()],
+                body: String::new(),
+            }
+        })
+    });
+    assert_eq!(
+        server.client(PASS).device_info(),
+        Err(IsapiError::InsecureBasic)
+    );
+    assert!(server.requests().iter().all(|r| r.authorization.is_none()));
+}
+
+#[test]
+fn unsupported_auth_sends_no_password() {
+    let server = Server::start(|_| {
+        Some(Reply {
+            status: 401,
+            headers: vec![
+                r#"WWW-Authenticate: Digest realm="r", nonce="n", algorithm=SHA-512-256"#.into(),
+            ],
+            body: String::new(),
+        })
+    });
+    assert!(matches!(
+        server.client(PASS).device_info(),
+        Err(IsapiError::UnsupportedAuth(_))
+    ));
+    assert_eq!(server.requests().len(), 1);
+}
+
+#[test]
+fn config_debug_hides_password() {
+    let cfg = Config::new("h", USER, PASS);
+    assert!(!format!("{cfg:?}").contains(PASS));
+}
+
+#[test]
+fn stale_nonce_is_renewed() {
+    // Перший nonce приймається один раз, далі сервер вимагає новий (stale=true).
+    let used = Arc::new(Mutex::new(false));
+    let server = Server::start(move |req| {
+        let mut used = used.lock().unwrap();
+        Some(if valid(req, "n1", None) && !*used {
+            *used = true;
+            Reply::xml(device_info())
+        } else if valid(req, "n2", None) {
+            Reply::xml(device_info())
+        } else if *used {
+            unauthorized("n2", None, true)
+        } else {
+            unauthorized("n1", None, false)
+        })
+    });
+    let client = server.client(PASS);
+    client.device_info().unwrap();
+    client.device_info().unwrap();
+    assert_eq!(server.requests().len(), 4);
+}
+
+#[test]
+fn errors_from_status_codes() {
+    let server = Server::start(recorder(None, |path| match path {
+        "/ISAPI/System/deviceInfo" => Reply::status(
+            500,
+            format!(
+                "<ResponseStatus {NS}><statusCode>6</statusCode>\
+                 <statusString>Device Error</statusString><subStatusCode>deviceError</subStatusCode></ResponseStatus>"
+            ),
+        ),
+        _ => Reply::status(404, "<html>not found</html>"),
+    }));
+    let client = server.client(PASS);
+    assert_eq!(
+        client.device_info(),
+        Err(IsapiError::Http {
+            status: 500,
+            message: "deviceError (Device Error)".into()
+        })
+    );
+    assert_eq!(
+        client.xml_request::<hikview_isapi::DeviceInfo>(
+            hikview_isapi::Method::GET,
+            "/ISAPI/Nope?x=1",
+            None
+        ),
+        Err(IsapiError::NotSupported("/ISAPI/Nope".into()))
+    );
+}
+
+#[test]
+fn bad_xml_is_reported() {
+    let server = Server::start(recorder(None, |_| Reply::xml("<DeviceInfo><model>x")));
+    assert!(matches!(
+        server.client(PASS).device_info(),
+        Err(IsapiError::Xml(_))
+    ));
+}
+
+#[test]
+fn timeout() {
+    let server = Server::start(|_| None);
+    let started = Instant::now();
+    assert_eq!(
+        server.client(PASS).device_info(),
+        Err(IsapiError::Timeout(Duration::from_millis(500)))
+    );
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn connection_refused() {
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut cfg = Config::new("127.0.0.1", USER, PASS);
+    cfg.port = Some(port);
+    assert!(matches!(
+        Client::new(cfg).unwrap().device_info(),
+        Err(IsapiError::Network(_))
+    ));
+}
+
+fn not_supported() -> Reply {
+    Reply::status(
+        403,
+        format!(
+            "<ResponseStatus {NS}><statusCode>4</statusCode><statusString>Invalid Operation</statusString>\
+             <subStatusCode>notSupport</subStatusCode></ResponseStatus>"
+        ),
+    )
+}
+
+#[test]
+fn nvr_channels_with_status() {
+    let server = Server::start(recorder(None, |path| match path {
+        "/ISAPI/System/Video/inputs/channels" => not_supported(),
+        "/ISAPI/ContentMgmt/InputProxy/channels" => Reply::xml(format!(
+            "<InputProxyChannelList {NS}>\
+             <InputProxyChannel><id>2</id><name>Двір</name></InputProxyChannel>\
+             <InputProxyChannel><id>1</id><name></name></InputProxyChannel>\
+             </InputProxyChannelList>"
+        )),
+        "/ISAPI/ContentMgmt/InputProxy/channels/status" => Reply::xml(format!(
+            "<InputProxyChannelStatusList {NS}>\
+             <InputProxyChannelStatus><id>1</id><online>true</online></InputProxyChannelStatus>\
+             <InputProxyChannelStatus><id>2</id><online>false</online></InputProxyChannelStatus>\
+             </InputProxyChannelStatusList>"
+        )),
+        _ => Reply::status(404, ""),
+    }));
+    let r = server.client(PASS).channels().unwrap();
+    assert_eq!(r.sources, ["ContentMgmt/InputProxy/channels"]);
+    assert_eq!(r.channels.len(), 2);
+    assert_eq!(r.channels[0].id, 1);
+    assert_eq!(r.channels[0].label(), "Канал 1");
+    assert_eq!(r.channels[0].online, Some(true));
+    assert_eq!(r.channels[1].label(), "Двір");
+    assert_eq!(r.channels[1].kind, ChannelKind::Ip);
+    assert_eq!(r.channels[1].online, Some(false));
+}
+
+#[test]
+fn hybrid_dvr_channels() {
+    let server = Server::start(recorder(None, |path| match path {
+        "/ISAPI/System/Video/inputs/channels" => Reply::xml(format!(
+            "<VideoInputChannelList {NS}>\
+             <VideoInputChannel><id>1</id><name>Ворота</name><videoInputEnabled>true</videoInputEnabled>\
+             <resDesc>1920*1080P25</resDesc></VideoInputChannel>\
+             <VideoInputChannel><id>2</id><name>Camera 02</name><videoInputEnabled>true</videoInputEnabled>\
+             <resDesc>NO VIDEO</resDesc></VideoInputChannel>\
+             </VideoInputChannelList>"
+        )),
+        "/ISAPI/ContentMgmt/InputProxy/channels" => Reply::xml(format!(
+            "<InputProxyChannelList {NS}><InputProxyChannel><id>33</id><name>IP</name>\
+             <enable>false</enable></InputProxyChannel></InputProxyChannelList>"
+        )),
+        _ => not_supported(),
+    }));
+    let r = server.client(PASS).channels().unwrap();
+    let ids: Vec<_> = r.channels.iter().map(|c| c.id).collect();
+    assert_eq!(ids, [1, 2, 33]);
+    assert_eq!(r.channels[0].online, Some(true));
+    assert_eq!(r.channels[1].online, Some(false));
+    assert_eq!(r.channels[0].kind, ChannelKind::Analog);
+    assert!(!r.channels[2].enabled);
+    // Стан IP-каналів недоступний — невідомо.
+    assert_eq!(r.channels[2].online, None);
+}
+
+#[test]
+fn streaming_channels_fallback() {
+    let server = Server::start(recorder(None, |path| match path {
+        "/ISAPI/Streaming/channels" => Reply::xml(format!(
+            "<StreamingChannelList {NS}>\
+             <StreamingChannel><id>101</id><channelName>Cam</channelName></StreamingChannel>\
+             <StreamingChannel><id>102</id><channelName>Cam</channelName></StreamingChannel>\
+             <StreamingChannel><id>201</id><channelName>Cam 2</channelName></StreamingChannel>\
+             <StreamingChannel><id>203</id></StreamingChannel>\
+             </StreamingChannelList>"
+        )),
+        _ => Reply::status(404, ""),
+    }));
+    let r = server.client(PASS).channels().unwrap();
+    assert_eq!(r.sources, ["Streaming/channels"]);
+    let ids: Vec<_> = r.channels.iter().map(|c| c.id).collect();
+    assert_eq!(ids, [1, 2]);
+    assert_eq!(r.channels[1].label(), "Cam 2");
+}
+
+#[test]
+fn channels_stop_on_wrong_password() {
+    let server = Server::start(recorder(None, |_| Reply::xml("")));
+    assert_eq!(
+        server.client("wrong").channels(),
+        Err(IsapiError::Unauthorized)
+    );
+    // Після першої відмови інші ендпоінти не пробуємо.
+    assert_eq!(server.requests().len(), 2);
+}

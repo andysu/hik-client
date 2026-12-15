@@ -17,9 +17,18 @@ hikview: перегляд камер у сітці до 16 плиток
 
 Пароль передається змінною середовища HIK_PASS (у URL вказуйте лише користувача).
 
+З --host назви камер і список каналів береться з реєстратора через ISAPI (HTTP).
+Без --channels і --channel показуються всі увімкнені канали (до 16); якщо ISAPI
+недоступний — канал 1.
+
 Опції:
   --channels LIST     канали через кому і діапазони: 1-8 або 1,3,5-7 (до 16)
-  --channel N         один канал (за замовчуванням 1)
+  --channel N         один канал
+  --isapi-port N      порт ISAPI (за замовчуванням 80, з --https — 443)
+  --https             ISAPI через HTTPS
+  --insecure-tls      з --https приймати сертифікат, підписаний самим реєстратором
+                      (без перевірки сертифіката)
+  --no-isapi          не звертатися до ISAPI
   --hwaccel NAME      апаратне декодування потоків сітки: auto або пристрій FFmpeg (vaapi,
                       videotoolbox, d3d11va...); за помилки — програмне. За замовчуванням
                       програмне
@@ -71,10 +80,54 @@ pub struct Args {
     /// Плитка (з нуля), розгорнута одразу після запуску.
     pub maximized: Option<usize>,
     pub seconds: Option<u64>,
+    /// Реєстратор, якщо джерела задано через `--host`.
+    pub recorder: Option<Recorder>,
+}
+
+/// Реєстратор із `--host`: потрібен, щоб після ISAPI перебудувати джерела.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorder {
+    pub host: String,
+    pub rtsp_port: u16,
+    pub user: Option<String>,
+    pub kind: StreamKind,
+    /// Канали з `--channel` чи `--channels` (без них — `[1]`).
+    pub channels: Vec<u32>,
+    /// Канали не задано: список береться з ISAPI.
+    pub auto_channels: bool,
+    pub isapi: bool,
+    pub isapi_port: Option<u16>,
+    pub https: bool,
+    pub insecure_tls: bool,
+}
+
+impl Recorder {
+    /// Плитка каналу `n` з підписом.
+    pub fn spec(&self, n: u32, label: String) -> Spec {
+        let user = self.user.as_deref();
+        Spec {
+            source: rtsp::live_url(&self.host, self.rtsp_port, user, n, self.kind),
+            label,
+            main: (self.kind != StreamKind::Main)
+                .then(|| rtsp::live_url(&self.host, self.rtsp_port, user, n, StreamKind::Main)),
+        }
+    }
+}
+
+/// Перевірити `--maximized` проти кількості плиток.
+pub fn check_maximized(args: &Args) -> Result<(), String> {
+    match args.maximized {
+        Some(n) if n >= args.sources.len() => Err(format!(
+            "--maximized: плитки {} немає (джерел {})",
+            n + 1,
+            args.sources.len()
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub enum Parsed {
-    Run(Args),
+    Run(Box<Args>),
     Help,
 }
 
@@ -87,6 +140,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     let mut channels: Option<Vec<u32>> = None;
     let mut channel: Option<u32> = None;
     let mut kind = StreamKind::Sub;
+    let mut isapi = true;
+    let mut isapi_port = None;
+    let mut https = false;
+    let mut insecure_tls = false;
     let mut out = Args {
         sources: Vec::new(),
         hwaccel: None,
@@ -98,6 +155,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
         fullscreen: false,
         maximized: None,
         seconds: None,
+        recorder: None,
     };
 
     let mut it = args.into_iter();
@@ -111,6 +169,10 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             "--channel" => channel = Some(number(&value("--channel")?, "--channel")?),
             "--channels" => channels = Some(channel_list(&value("--channels")?)?),
             "--stream" => kind = value("--stream")?.parse()?,
+            "--isapi-port" => isapi_port = Some(number(&value("--isapi-port")?, "--isapi-port")?),
+            "--https" => https = true,
+            "--insecure-tls" => insecure_tls = true,
+            "--no-isapi" => isapi = false,
             "--hwaccel" => out.hwaccel = Some(value("--hwaccel")?),
             "--main-hwaccel" => {
                 out.main_hwaccel = Some(value("--main-hwaccel")?).filter(|v| v != "none")
@@ -160,25 +222,37 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
                 .collect()
         }
         (true, Some(host)) => {
+            let auto_channels = channels.is_none() && channel.is_none();
             let list = match (channels, channel) {
                 (Some(_), Some(_)) => {
                     return Err("вкажіть або --channel, або --channels".into());
                 }
                 (Some(list), None) => list,
                 (None, Some(n)) => vec![n],
+                // Без ISAPI або поки його не опитано — канал 1.
                 (None, None) => vec![1],
             };
             if list.contains(&0) {
                 return Err("номер каналу починається з 1".into());
             }
-            list.into_iter()
-                .map(|n| Spec {
-                    source: rtsp::live_url(&host, port, user.as_deref(), n, kind),
-                    label: format!("Канал {n}"),
-                    main: (kind != StreamKind::Main)
-                        .then(|| rtsp::live_url(&host, port, user.as_deref(), n, StreamKind::Main)),
-                })
-                .collect()
+            let recorder = Recorder {
+                host,
+                rtsp_port: port,
+                user,
+                kind,
+                channels: list.clone(),
+                auto_channels,
+                isapi,
+                isapi_port,
+                https,
+                insecure_tls,
+            };
+            let specs = list
+                .into_iter()
+                .map(|n| recorder.spec(n, format!("Канал {n}")))
+                .collect();
+            out.recorder = Some(recorder);
+            specs
         }
         (true, None) => return Err("не вказано джерело (URL, файл або --host)".into()),
     };
@@ -194,16 +268,21 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
     if out.threads == 0 {
         return Err("--threads має бути більше 0".into());
     }
-    if let Some(n) = out.maximized
-        && n >= out.sources.len()
-    {
-        return Err(format!(
-            "--maximized: плитки {} немає (джерел {})",
-            n + 1,
-            out.sources.len()
-        ));
+    if insecure_tls && !https {
+        return Err("--insecure-tls працює лише з --https".into());
     }
-    Ok(Parsed::Run(out))
+    if out.recorder.is_none() && (https || !isapi || isapi_port.is_some()) {
+        return Err("опції ISAPI працюють лише з --host".into());
+    }
+    // Список каналів з ISAPI ще невідомий: перевірка — після опитування.
+    if !out
+        .recorder
+        .as_ref()
+        .is_some_and(|r| r.auto_channels && r.isapi)
+    {
+        check_maximized(&out)?;
+    }
+    Ok(Parsed::Run(Box::new(out)))
 }
 
 /// Список каналів: `1-8`, `1,3,5-7`. Порядок зберігається, повтори не допускаються.
@@ -307,7 +386,7 @@ mod tests {
 
     fn run(args: &[&str]) -> Result<Args, String> {
         match parse(args.iter().map(|s| s.to_string()))? {
-            Parsed::Run(a) => Ok(a),
+            Parsed::Run(a) => Ok(*a),
             Parsed::Help => Err("help".into()),
         }
     }
@@ -335,6 +414,32 @@ mod tests {
         );
         assert_eq!(a.main_hwaccel.as_deref(), Some("auto"));
         assert!(!a.repeat && !a.fullscreen && a.hwaccel.is_none());
+        let r = a.recorder.unwrap();
+        assert!(!r.auto_channels && r.isapi && !r.https);
+        assert_eq!(r.channels, [3]);
+    }
+
+    #[test]
+    fn isapi_options() {
+        let a = run(&["--host", "h"]).unwrap();
+        assert!(a.recorder.as_ref().unwrap().auto_channels);
+        // Без ISAPI --maximized перевіряється одразу, з ISAPI — після опитування.
+        assert!(run(&["--host", "h", "--maximized", "3"]).is_ok());
+        assert!(run(&["--host", "h", "--no-isapi", "--maximized", "3"]).is_err());
+        let a = run(&[
+            "--host",
+            "h",
+            "--https",
+            "--insecure-tls",
+            "--isapi-port",
+            "8443",
+        ])
+        .unwrap();
+        let r = a.recorder.unwrap();
+        assert!(r.https && r.insecure_tls);
+        assert_eq!(r.isapi_port, Some(8443));
+        assert!(run(&["--host", "h", "--insecure-tls"]).is_err());
+        assert!(run(&["a.mp4", "--no-isapi"]).is_err());
     }
 
     #[test]

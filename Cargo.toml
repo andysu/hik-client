@@ -24,6 +24,7 @@ rust-version = "1.95"
 hikview-core = { path = "crates/core" }
 hikview-stream = { path = "crates/stream" }
 hikview-render = { path = "crates/render" }
+hikview-isapi = { path = "crates/isapi" }
 
 # FFmpeg. Мінорна версія крейта відповідає мінорній версії FFmpeg, і між мінорними
 # версіями бувають несумісні зміни, тому фіксуємо 9.1.x. Підтримує FFmpeg від 3.4 до 9.1
@@ -44,6 +45,9 @@ egui-winit = { version = "0.38", default-features = false, features = ["wayland"
 # ISAPI, Hik-Connect, конфіг.
 reqwest = { version = "0.13", default-features = false }
 quick-xml = "0.42"
+# Digest-автентифікація ISAPI (MD5 і SHA-256).
+md-5 = "0.11"
+sha2 = "0.11"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "1"

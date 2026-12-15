@@ -8,6 +8,14 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+# Синхронний клієнт: виклики йдуть із фонових потоків, як і відео. Без системного
+# проксі: трафік до реєстратора в локальній мережі.
+reqwest = { workspace = true, features = ["blocking", "rustls"] }
+quick-xml = { workspace = true, features = ["serialize"] }
+serde.workspace = true
+md-5.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
 
 [lints]
 workspace = true
