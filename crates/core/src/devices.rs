@@ -550,28 +550,37 @@ pub fn parse(path: &Path, text: &str) -> Result<DeviceList, Error> {
 /// Записати файл пристроїв: тимчасовий файл у тому самому каталозі, `fsync`, перейменування.
 pub fn save(path: &Path, list: &DeviceList) -> Result<(), Error> {
     list.check()?;
-    // Символьне посилання (наприклад, з dotfiles) лишається посиланням: пишемо в його ціль.
-    let resolved;
-    let path = match std::fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => {
-            resolved = std::fs::canonicalize(path).map_err(|source| Error::Io {
-                path: path.to_owned(),
-                source,
-            })?;
-            resolved.as_path()
-        }
-        _ => path,
-    };
-    let io = |source| Error::Io {
-        path: path.to_owned(),
-        source,
-    };
     let mut out = list.clone();
     out.version = FORMAT_VERSION;
     let text = toml::to_string_pretty(&out).map_err(|e| Error::Parse {
         path: path.to_owned(),
         message: e.to_string(),
     })?;
+    write_atomic(
+        path,
+        "# Пристрої HikView. Паролів у цьому файлі немає.\n",
+        &text,
+    )
+    .map_err(|(path, source)| Error::Io { path, source })
+}
+
+/// Замінити файл атомарно: тимчасовий файл поруч, `sync`, перейменування. Символьне
+/// посилання лишається посиланням (пишемо в його ціль); права наявного файлу
+/// зберігаються, новий файл на Unix — лише для власника. Помилка — з шляхом.
+pub(crate) fn write_atomic(
+    path: &Path,
+    header: &str,
+    text: &str,
+) -> Result<(), (PathBuf, std::io::Error)> {
+    let resolved;
+    let path = match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            resolved = std::fs::canonicalize(path).map_err(|e| (path.to_owned(), e))?;
+            resolved.as_path()
+        }
+        _ => path,
+    };
+    let io = |e| (path.to_owned(), e);
     let dir = path
         .parent()
         .filter(|d| !d.as_os_str().is_empty())
@@ -584,7 +593,6 @@ pub fn save(path: &Path, list: &DeviceList) -> Result<(), Error> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let tmp = dir.join(format!(".{name}.tmp-{}-{seq}", std::process::id()));
-    // Права наявного файлу зберігаються; новий файл на Unix — лише для власника.
     let old_permissions = std::fs::metadata(path).ok().map(|m| m.permissions());
     let result = (|| {
         let mut options = std::fs::OpenOptions::new();
@@ -595,7 +603,7 @@ pub fn save(path: &Path, list: &DeviceList) -> Result<(), Error> {
         if let Some(p) = &old_permissions {
             f.set_permissions(p.clone())?;
         }
-        f.write_all("# Пристрої HikView. Паролів у цьому файлі немає.\n".as_bytes())?;
+        f.write_all(header.as_bytes())?;
         f.write_all(text.as_bytes())?;
         f.sync_all()?;
         drop(f);

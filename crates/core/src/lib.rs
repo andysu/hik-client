@@ -2,5 +2,6 @@
 
 pub mod devices;
 pub mod rtsp;
+pub mod ui_state;
 
 pub mod time;

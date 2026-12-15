@@ -25,7 +25,7 @@ use hikview_core::time::RecTime;
 use hikview_render::{Rect, grid as grid_cells, grid_dims};
 use hikview_stream::{Archive, Control, FrameSlot, SourceConfig, SourceEvent, Speed, StreamError};
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
@@ -35,6 +35,7 @@ use archive::{ArchiveView, Search, SearchResult, Start};
 use args::{Args, Parsed};
 use gpu::{Gpu, Overlay};
 use grid::Dir;
+use hikview_core::ui_state::{self, UiState};
 use tile::{Feed, Kind, MainAction, State, Tile};
 
 /// Відступ підпису і стану від країв плитки, логічні пікселі.
@@ -227,6 +228,13 @@ struct App {
     devices_path: Option<std::path::PathBuf>,
     /// Черга дій зі сховищем паролів (див. `secret_job`).
     secret_jobs: std::sync::mpsc::Sender<SecretJob>,
+    /// Стан вікна між запусками (лише зі списком пристроїв).
+    ui_state: UiState,
+    ui_state_path: Option<std::path::PathBuf>,
+    /// Пристрій, чия сітка зараз показана.
+    current_device: Option<String>,
+    /// Пристрій, що відкривається автоматично після створення вікна.
+    auto_open: Option<String>,
 }
 
 type SecretJob = Box<dyn FnOnce() + Send>;
@@ -2374,6 +2382,8 @@ impl App {
             },
             devices_ui::Action::Delete(id) => match screen.remove(&id) {
                 Ok(d) => {
+                    let list = &screen.list;
+                    self.ui_state.retain_devices(|id| list.get(id).is_some());
                     screen.set_status(format!("Видалено «{}»", d.name), false);
                     self.secret_job(move |passwords, proxy| {
                         let result = passwords.remove(&d.id).map_err(|e| e.to_string());
@@ -2535,7 +2545,11 @@ impl App {
                 }
                 eprintln!("{name}: відкрито");
                 self.devices_hidden = self.devices.take();
-                self.start_view(*args, Some(password));
+                let grid = self.ui_state.grid_of(&id);
+                self.start_view(*args, Some(password), grid);
+                self.ui_state.last_device = Some(id.clone());
+                self.current_device = Some(id);
+                self.save_ui_state();
             }
             DevEvent::NeedPassword { id, reason } => {
                 if let Some(screen) = self
@@ -2591,11 +2605,15 @@ impl App {
     }
 
     /// Показати плитки пристрою з параметрами `args`.
-    fn start_view(&mut self, args: Args, password: Option<String>) {
+    /// `layout` — збережена сітка пристрою (`None` — типова, усі камери).
+    fn start_view(&mut self, args: Args, password: Option<String>, layout: Option<Option<u32>>) {
         self.stop_view();
         self.tiles = build_tiles(&args, &password, &self.proxy);
         self.args = args;
         self.password = password;
+        // Сітка до запуску потоків: облік прихованих плиток правильний з першого кадру.
+        self.layout = layout.flatten();
+        self.update_hidden();
         self.queue_all();
         // Вікно приховане: потоки запустить `resume`.
         if !self.paused {
@@ -2650,6 +2668,11 @@ impl App {
         if !self.devices_mode {
             return;
         }
+        self.remember_view();
+        // Наступний запуск відкриває те, що було відкрито під час виходу: тут — список.
+        self.current_device = None;
+        self.ui_state.last_device = None;
+        self.save_ui_state();
         self.stop_view();
         self.password = None;
         let mut screen = self
@@ -2661,6 +2684,59 @@ impl App {
         self.devices = Some(screen);
         self.update_title();
         self.redraw_window();
+    }
+}
+
+/// Стан вікна між запусками (Фаза 8.4).
+impl App {
+    /// Запам'ятати сітку показаного пристрою.
+    fn remember_view(&mut self) {
+        if let Some(id) = &self.current_device {
+            self.ui_state.set_grid(id, self.layout);
+        }
+    }
+
+    /// Запам'ятати розмір і положення вікна. У повноекранному режимі — без змін;
+    /// у розгорнутому — лише позначка, розмір лишається від звичайного вікна.
+    fn remember_window(&mut self) {
+        let Some(gpu) = &self.gpu else { return };
+        let w = &gpu.window;
+        // Згорнуте вікно (на Windows — 0×0 у точці -32000) і повний екран нічого не кажуть
+        // про звичайний розмір: лишається збережений раніше.
+        if w.fullscreen().is_some()
+            || w.is_minimized() == Some(true)
+            || w.inner_size().width == 0
+            || w.inner_size().height == 0
+        {
+            return;
+        }
+        let maximized = w.is_maximized();
+        let mut state = self.ui_state.window.unwrap_or(ui_state::WindowState {
+            width: 1280,
+            height: 720,
+            x: None,
+            y: None,
+            maximized: false,
+        });
+        state.maximized = maximized;
+        if !maximized {
+            let size = w.inner_size().to_logical::<f64>(w.scale_factor());
+            state.width = size.width.round() as u32;
+            state.height = size.height.round() as u32;
+            let pos = w.outer_position().ok();
+            state.x = pos.map(|p| p.x);
+            state.y = pos.map(|p| p.y);
+        }
+        self.ui_state.window = Some(state.clamped());
+    }
+
+    fn save_ui_state(&self) {
+        let Some(path) = self.ui_state_path.as_deref().filter(|_| self.devices_mode) else {
+            return;
+        };
+        if let Err(e) = ui_state::save(path, &self.ui_state) {
+            eprintln!("стан вікна не збережено: {e}");
+        }
     }
 }
 
@@ -2692,6 +2768,23 @@ impl ApplicationHandler<UserEvent> for App {
         let mut attrs = Window::default_attributes()
             .with_title("HikView")
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        if let Some(w) = self.ui_state.window.filter(|_| self.devices_mode) {
+            attrs = attrs
+                .with_inner_size(LogicalSize::new(w.width as f64, w.height as f64))
+                .with_maximized(w.maximized);
+            // Монітор могли від'єднати: положення лише тоді, коли кут вікна на якомусь екрані.
+            if let (Some(x), Some(y)) = (w.x, w.y)
+                && event_loop.available_monitors().any(|m| {
+                    let (p, s) = (m.position(), m.size());
+                    x >= p.x
+                        && y >= p.y
+                        && i64::from(x) < i64::from(p.x) + i64::from(s.width) - 50
+                        && i64::from(y) < i64::from(p.y) + i64::from(s.height) - 50
+                })
+            {
+                attrs = attrs.with_position(PhysicalPosition::new(x, y));
+            }
+        }
         if self.args.fullscreen {
             attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
         }
@@ -2732,11 +2825,25 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.update_title();
                 self.redraw_window();
+                if let Some(id) = self.auto_open.take() {
+                    self.open_device(id, None, Remember::Stored);
+                }
             }
             Err(e) => {
                 self.error = Some(format!("вікно або GPU: {e}"));
                 event_loop.exit();
             }
+        }
+    }
+
+    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        if self.devices_mode {
+            self.remember_view();
+            // Наступний запуск відкриває те, що відкрито зараз; список — якщо пристрій
+            // так і не відкрився (недоступний, скасовано запит пароля).
+            self.ui_state.last_device = self.current_device.clone();
+            self.remember_window();
+            self.save_ui_state();
         }
     }
 
@@ -3003,6 +3110,17 @@ fn run(
     let tiles = build_tiles(&args, &password, &proxy);
     let close_at = seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let devices_path = devices.clone().flatten();
+    let ui_state_path = devices_path.as_deref().map(ui_state::path_near);
+    let ui_state = match &ui_state_path {
+        Some(p) => {
+            let (state, error) = ui_state::load(p);
+            if let Some(e) = error {
+                eprintln!("стан вікна не прочитано, типові значення: {e}");
+            }
+            state
+        }
+        None => UiState::default(),
+    };
     let now = Instant::now();
     let mut app = App {
         args,
@@ -3048,7 +3166,17 @@ fn run(
         devices_path,
         passwords: Arc::new(secrets::Passwords::os()),
         secret_jobs: secret_queue(),
+        ui_state,
+        ui_state_path,
+        current_device: None,
+        auto_open: None,
     };
+    // Останній пристрій відкривається одразу; якщо його видалено — показується список.
+    app.auto_open = app.ui_state.last_device.clone().filter(|id| {
+        app.devices
+            .as_ref()
+            .is_some_and(|s| s.list.get(id).is_some())
+    });
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("помилка циклу подій: {e}");
         return ExitCode::from(1);
