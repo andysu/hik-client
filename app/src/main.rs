@@ -87,6 +87,8 @@ enum UiAction {
     Archive(usize),
     ToggleInfo,
     Fullscreen,
+    /// Розгорнута камера: попередня (-1) чи наступна (+1).
+    Step(i64),
 }
 
 /// Скільки верхня панель лишається після останнього руху миші.
@@ -133,6 +135,9 @@ struct App {
     toolbar_drawn: std::cell::Cell<bool>,
     /// Межі панелі в останньому кадрі (точки): поки курсор над нею, вона не ховається.
     toolbar_rect: std::cell::Cell<Option<egui::Rect>>,
+    /// Межі кнопок плитки під курсором в останньому кадрі (точки) і чия це плитка.
+    buttons_rect: std::cell::Cell<Option<egui::Rect>>,
+    buttons_tile: std::cell::Cell<Option<usize>>,
     /// Черга поступового запуску і час наступного запуску.
     start_queue: VecDeque<usize>,
     next_start: Instant,
@@ -790,11 +795,39 @@ impl App {
                 self.toolbar_drawn.set(shown);
                 self.toolbar_rect
                     .set(shown.then(|| self.toolbar(ui.ctx(), &mut actions)));
-                if self.list_open {
-                    self.camera_list(ui.ctx(), screen, now, &mut actions);
+                let list = self
+                    .list_open
+                    .then(|| self.camera_list(ui.ctx(), screen, now, &mut actions));
+                let cursor = egui::pos2(self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp);
+                // Кнопки плитки під курсором — разом із верхньою панеллю.
+                // Курсор над кнопками минулого кадру — та сама плитка, навіть якщо кнопки
+                // ширші за неї і заходять на сусідню; над списком камер — кнопок немає.
+                let sticky = self
+                    .buttons_rect
+                    .get()
+                    .filter(|r| r.contains(cursor))
+                    .and(self.buttons_tile.get());
+                let over_list = list.is_some_and(|r| r.contains(cursor));
+                let hovered = sticky
+                    .or_else(|| grid::hit(cells, self.tiles.len(), self.cursor.0, self.cursor.1));
+                let mut buttons = None;
+                self.buttons_tile.set(None);
+                if shown
+                    && !over_list
+                    && let Some(i) = hovered.filter(|&i| cells[i].w > 0)
+                {
+                    self.buttons_tile.set(Some(i));
+                    let c = cells[i];
+                    let r = egui::Rect::from_min_size(
+                        egui::pos2(c.x as f32 / ppp, c.y as f32 / ppp),
+                        egui::vec2(c.w as f32 / ppp, c.h as f32 / ppp),
+                    );
+                    buttons = Some(self.tile_buttons(ui.ctx(), i, r, &mut actions));
                 }
+                self.buttons_rect.set(buttons);
             } else {
                 self.toolbar_drawn.set(false);
+                self.buttons_rect.set(None);
             }
         });
         let overlay = Overlay {
@@ -1503,17 +1536,15 @@ impl App {
         }
     }
 
-    /// Чи показувати верхню панель: список камер відкрито, миша рухалася нещодавно
-    /// або курсор над смугою панелі.
+    /// Чи показувати верхню панель і кнопки плитки: список камер відкрито, миша рухалася
+    /// нещодавно або курсор над панеллю чи кнопками.
     fn toolbar_visible(&self, ppp: f32) -> bool {
+        let cursor = egui::pos2(self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp);
+        let over = |r: Option<egui::Rect>| r.is_some_and(|r| r.expand(8.0).contains(cursor));
         self.list_open
             || self.last_motion.elapsed() < TOOLBAR_HIDE
-            || self.toolbar_rect.get().is_some_and(|r| {
-                r.expand(8.0).contains(egui::pos2(
-                    self.cursor.0 as f32 / ppp,
-                    self.cursor.1 as f32 / ppp,
-                ))
-            })
+            || over(self.toolbar_rect.get())
+            || over(self.buttons_rect.get())
     }
 
     /// Верхня панель: список камер, сітка, сторінки, розгортання, архів, інформація,
@@ -1620,6 +1651,89 @@ impl App {
             .rect
     }
 
+    /// Кнопки в правому нижньому куті плитки `i` (прямокутник `r`, точки): розгорнути або
+    /// повернутися до сітки, сусідні камери, архів, інформація.
+    fn tile_buttons(
+        &self,
+        ctx: &egui::Context,
+        i: usize,
+        r: egui::Rect,
+        actions: &mut Vec<UiAction>,
+    ) -> egui::Rect {
+        let maximized = self.maximized == Some(i);
+        let can_archive = self.args.recorder.is_some() && self.tiles[i].spec.channel.is_some();
+        let many = self.tiles.len() > 1;
+        let id = egui::Id::unique(("tile_buttons", i));
+        let before = ctx.memory(|m| m.area_rect(id)).map(|r| r.size());
+        let response = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::RIGHT_BOTTOM)
+            .fixed_pos(r.right_bottom() - egui::vec2(LABEL_MARGIN + 2.0, LABEL_MARGIN + 2.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PLATE)
+                    .corner_radius(3.0)
+                    .inner_margin(3.0)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if maximized && many {
+                                if ui
+                                    .add_enabled(i > 0, egui::Button::new("‹"))
+                                    .on_hover_text("Попередня камера (←)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::Step(-1));
+                                }
+                                if ui
+                                    .add_enabled(i + 1 < self.tiles.len(), egui::Button::new("›"))
+                                    .on_hover_text("Наступна камера (→)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::Step(1));
+                                }
+                                if ui
+                                    .button("До сітки")
+                                    .on_hover_text("Назад до сітки (Esc)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::ToggleMaximize);
+                                }
+                            } else if many
+                                && ui
+                                    .button("Розгорнути")
+                                    .on_hover_text("На все вікно (Enter, подвійний клік)")
+                                    .clicked()
+                            {
+                                actions.push(UiAction::Maximize(i));
+                            }
+                            if can_archive
+                                && ui
+                                    .button("Архів")
+                                    .on_hover_text("Запис цієї камери (A)")
+                                    .clicked()
+                            {
+                                actions.push(UiAction::Archive(i));
+                            }
+                            if ui
+                                .selectable_label(self.info_overlay, "Інфо")
+                                .on_hover_text("Технічна інформація (I)")
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleInfo);
+                            }
+                        });
+                    });
+            })
+            .response;
+        // Розмір з'являється після кадру: якщо набір кнопок змінився, наступний кадр
+        // поставить їх на місце.
+        if before != Some(response.rect.size()) {
+            ctx.request_repaint();
+        }
+        response.rect
+    }
+
     /// Список камер зліва: стан, вибір, розгортання, архів.
     fn camera_list(
         &self,
@@ -1627,7 +1741,7 @@ impl App {
         screen: egui::Rect,
         now: Instant,
         actions: &mut Vec<UiAction>,
-    ) {
+    ) -> egui::Rect {
         let can_archive = self.args.recorder.is_some();
         egui::Area::new(egui::Id::unique("camera_list"))
             .order(egui::Order::Foreground)
@@ -1677,7 +1791,9 @@ impl App {
                                 }
                             });
                     });
-            });
+            })
+            .response
+            .rect
     }
 
     /// Виконати дію з накладки.
@@ -1704,6 +1820,15 @@ impl App {
             UiAction::Archive(i) => self.enter_archive(i, None, None),
             UiAction::ToggleInfo => self.info_overlay = !self.info_overlay,
             UiAction::Fullscreen => self.toggle_fullscreen(),
+            UiAction::Step(d) => {
+                if let Some(m) = self.maximized
+                    && let Some(next) = m.checked_add_signed(d as isize)
+                    && next < self.tiles.len()
+                {
+                    self.select(next);
+                    self.set_maximized(Some(next));
+                }
+            }
         }
         self.redraw_window();
     }
@@ -2369,6 +2494,8 @@ fn main() -> ExitCode {
         last_motion: now,
         toolbar_drawn: std::cell::Cell::new(false),
         toolbar_rect: std::cell::Cell::new(None),
+        buttons_rect: std::cell::Cell::new(None),
+        buttons_tile: std::cell::Cell::new(None),
         start_queue: VecDeque::new(),
         next_start: now,
         hidden_since: None,

@@ -468,6 +468,7 @@
 - [ ] Перевірка Wayland і X11
 
 ### 13.4 macOS
+- [ ] Тестовий пакет HikView.app (2026-12-15, на прохання користувача раніше за Фазу 13): `scripts/package-macos.sh` збирає `hikview` у release, кладе в `Contents/Frameworks` бібліотеки FFmpeg з `third_party/ffmpeg` (посилання переписуються на `@executable_path/../Frameworks`), додає запускач із діалогами macOS (адреса, логін, пароль; пароль не зберігається, передається через `HIK_PASS`), ліцензію FFmpeg, ad-hoc підпис і zip із SHA-256. Перевірити на Intel Mac: збірка пакета, запуск подвійним кліком, вікно з камерами, журнал `~/Library/Logs/HikView/hikview.log`, діалог помилки
 - [ ] Збірка для Apple Silicon і Intel (universal)
 - [ ] Перевірка VideoToolbox
 - [ ] Підпис і нотаризація
