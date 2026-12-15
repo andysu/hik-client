@@ -95,7 +95,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>HikView</string>
   <key>CFBundleDisplayName</key><string>HikView</string>
   <key>CFBundleIdentifier</key><string>local.hikview.client</string>
-  <key>CFBundleExecutable</key><string>HikView</string>
+  <key>CFBundleExecutable</key><string>HikViewLauncher</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -106,7 +106,9 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 # Запускач: діалоги macOS для адреси, логіна і пароля, далі hikview.
-cat > "$APP/Contents/MacOS/HikView" <<'LAUNCHER'
+# Ім'я відрізняється від `hikview` не лише регістром: файлова система macOS зазвичай
+# нечутлива до регістру, і `HikView` перезаписав би сам застосунок.
+cat > "$APP/Contents/MacOS/HikViewLauncher" <<'LAUNCHER'
 #!/bin/bash
 # Запускач HikView: питає адресу реєстратора, логін і пароль і запускає hikview.
 set -u
@@ -174,7 +176,13 @@ $(tail -n 6 "$LOG")
 fi
 exit "$code"
 LAUNCHER
-chmod +x "$APP/Contents/MacOS/HikView"
+chmod +x "$APP/Contents/MacOS/HikViewLauncher"
+
+# Застосунок має лишитися двійковим файлом Mach-O, а не скриптом.
+if ! file "$APP/Contents/MacOS/hikview" | grep -q 'Mach-O'; then
+  echo "Contents/MacOS/hikview не є двійковим файлом Mach-O" >&2
+  exit 1
+fi
 
 echo "== підпис (ad-hoc)"
 for f in "$FW"/*.dylib; do
