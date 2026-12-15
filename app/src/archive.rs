@@ -75,6 +75,9 @@ pub struct ArchiveView {
     pub seek: Option<(i64, Instant)>,
     /// Позиція на момент зупинки (вікно приховане): з неї продовжити.
     pub resume_at: Option<i64>,
+    /// Запасні моменти старту «сьогодні», раніше за поточний: реєстратор може ще не
+    /// віддавати останні хвилини, хоча пошук їх показує. Наступний — після «запису немає».
+    pub fallback: Vec<i64>,
 }
 
 impl ArchiveView {
@@ -95,6 +98,7 @@ impl ArchiveView {
             waiting: None,
             seek: None,
             resume_at: None,
+            fallback: Vec::new(),
         }
     }
 
@@ -176,6 +180,16 @@ fn capitalize(s: &str) -> String {
     c.next()
         .map(|f| f.to_uppercase().collect::<String>() + c.as_str())
         .unwrap_or_default()
+}
+
+/// Запасні моменти для старту «сьогодні» з `t`: 1, 5, 15 і 60 хв раніше, не раніше початку
+/// доби `day`; порядок — від найближчого.
+pub fn fallback_times(t: i64, day: i64) -> Vec<i64> {
+    [60_000, 300_000, 900_000, 3_600_000]
+        .iter()
+        .map(|back| t - back)
+        .filter(|&f| f >= day)
+        .collect()
 }
 
 /// Пошук відрізків доби у фоновому потоці; результат — у `done`. `false` — потік не запустився.
@@ -320,6 +334,25 @@ mod tests {
         });
         v.records.clear();
         assert_eq!(v.start_time(Start::First), None);
+    }
+
+    #[test]
+    fn fallback_steps_back_inside_the_day() {
+        let day = 1_000_000_000;
+        assert_eq!(
+            fallback_times(day + 7_200_000, day),
+            vec![
+                day + 7_140_000,
+                day + 6_900_000,
+                day + 6_300_000,
+                day + 3_600_000
+            ]
+        );
+        assert_eq!(
+            fallback_times(day + 400_000, day),
+            vec![day + 340_000, day + 100_000]
+        );
+        assert!(fallback_times(day + 10_000, day).is_empty());
     }
 
     #[test]

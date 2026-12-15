@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use hikview_core::rtsp;
 use hikview_core::time::RecTime;
 use hikview_render::{Rect, grid as grid_cells, grid_dims};
-use hikview_stream::{Archive, Control, FrameSlot, SourceConfig, SourceEvent, Speed};
+use hikview_stream::{Archive, Control, FrameSlot, SourceConfig, SourceEvent, Speed, StreamError};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -63,6 +63,19 @@ const REAP: Duration = Duration::from_millis(100);
 /// Як часто оновлювати накладку без нових кадрів (зворотний відлік, «немає сигналу»).
 const TICK: Duration = Duration::from_millis(500);
 
+/// Дія, вибрана кнопкою чи кліком у накладці `egui`; виконується після кадру.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum UiAction {
+    /// Архів: доба назад (-1) чи вперед (+1).
+    Day(i64),
+    /// Архів: сьогоднішня доба.
+    Today,
+    /// Архів: масштаб смуги.
+    Zoom,
+    /// Архів: перемотка на час (мс).
+    Seek(i64),
+}
+
 /// Події з потоків джерел у головний цикл.
 enum UserEvent {
     /// У слоті потоку плитки новий кадр.
@@ -83,6 +96,10 @@ struct App {
     tiles: Vec<Tile>,
     gpu: Option<Gpu>,
     egui: egui::Context,
+    /// Ввід winit для `egui` (миша, клавіатура, курсор); є, коли є вікно.
+    egui_input: Option<egui_winit::State>,
+    /// Коли `egui` просить наступний кадр (анімація наведення, підказки).
+    egui_wake: Option<Instant>,
     selected: usize,
     /// Плитка, розгорнута на все вікно.
     maximized: Option<usize>,
@@ -428,10 +445,15 @@ impl App {
         self.paused = false;
         self.queue_all();
         if let Some(at) = self.archive.as_mut().and_then(|a| a.resume_at.take()) {
-            let pause = self.archive.as_ref().is_some_and(|a| a.pending_pause);
+            let (pause, fallback) = self
+                .archive
+                .as_mut()
+                .map(|a| (a.pending_pause, std::mem::take(&mut a.fallback)))
+                .unwrap_or_default();
             self.archive_play(at);
             if let Some(a) = self.archive.as_mut() {
                 a.pending_pause = pause;
+                a.fallback = fallback;
             }
         } else if self.archive.is_some() {
             // Архів не відтворювався (кінець, помилка, пошук): живий потік не потрібен.
@@ -526,25 +548,18 @@ impl App {
     }
 
     /// Накладка: підписи, стан плиток, рамка вибраної.
-    fn overlay(&self, cells: &[Rect]) -> Overlay {
+    /// Накладка `egui` над відео і дії, вибрані в ній за цей кадр.
+    fn overlay(
+        &self,
+        cells: &[Rect],
+        input: egui::RawInput,
+    ) -> (Overlay, egui::FullOutput, Vec<UiAction>) {
         let gpu = self.gpu.as_ref().expect("накладка малюється лише з вікном");
         let ppp = gpu.window.scale_factor() as f32;
-        let (w, h) = gpu.size();
-        let mut input = egui::RawInput {
-            screen_rect: Some(egui::Rect::from_min_size(
-                egui::Pos2::ZERO,
-                egui::vec2(w as f32 / ppp, h as f32 / ppp),
-            )),
-            ..Default::default()
-        };
-        input
-            .viewports
-            .entry(egui::ViewportId::ROOT)
-            .or_default()
-            .native_pixels_per_point = Some(ppp);
         let now = Instant::now();
         let many = self.tiles.len() > 1;
-        let output = self.egui.run_ui(input, |ui| {
+        let mut actions = Vec::new();
+        let mut output = self.egui.run_ui(input, |ui| {
             let painter = ui.painter();
             for (i, (tile, cell)) in self.tiles.iter().zip(cells).enumerate() {
                 if cell.w == 0 || cell.h == 0 {
@@ -574,7 +589,7 @@ impl App {
                         painter.rect_filled(plate, 3.0, PLATE);
                         painter.galley(pos, galley, egui::Color32::WHITE);
                     }
-                    self.draw_archive_panel(&painter, a, r.width(), r.height());
+                    self.archive_panel(ui.ctx(), a, r, &mut actions);
                     continue;
                 }
                 let status = tile.status_text(now);
@@ -659,11 +674,14 @@ impl App {
                 }
             }
         });
-        Overlay {
-            primitives: self.egui.tessellate(output.shapes, output.pixels_per_point),
-            textures: output.textures_delta,
+        let overlay = Overlay {
+            primitives: self
+                .egui
+                .tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point),
+            textures: std::mem::take(&mut output.textures_delta),
             pixels_per_point: output.pixels_per_point,
-        }
+        };
+        (overlay, output, actions)
     }
 
     fn redraw(&mut self) {
@@ -733,11 +751,37 @@ impl App {
             }
         }
         let cells = self.cells();
-        let overlay = self.overlay(&cells);
+        let window = self.gpu.as_ref().expect("перевірено вище").window.clone();
+        let input = self
+            .egui_input
+            .as_mut()
+            .expect("стан вводу створюється разом з вікном")
+            .take_egui_input(&window);
+        let (overlay, output, actions) = self.overlay(&cells, input);
+        // Клавіатуру `egui` бере лише для поля вводу. Фокус кнопки (після Tab) знімаємо,
+        // інакше пробіл натискав би кнопку, а стрілки водили б фокусом замість перемотки.
+        if !self.egui.text_edit_focused()
+            && let Some(id) = self.egui.memory(|m| m.focused())
+        {
+            self.egui.memory_mut(|m| m.surrender_focus(id));
+        }
         let gpu = self.gpu.as_mut().expect("перевірено вище");
         if let Some(waited) = gpu.draw(&cells, overlay) {
             self.surface_wait.add(waited);
             self.redraw_time.add(started.elapsed());
+        }
+        if let Some(input) = self.egui_input.as_mut() {
+            input.handle_platform_output(&window, output.platform_output);
+        }
+        // Наступний кадр, якого просить `egui`: одразу (зміна стану) чи згодом (підказка).
+        self.egui_wake = output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .filter(|d| *d < Duration::from_secs(10))
+            .map(|d| Instant::now() + d);
+        for action in actions {
+            self.ui_action(action);
         }
         let elapsed = self.title_at.elapsed();
         if elapsed >= Duration::from_secs(1) {
@@ -916,8 +960,8 @@ impl App {
     }
 
     fn click(&mut self) {
+        // В архіві відео кліків не приймає: керування — панеллю `egui`.
         if self.archive.is_some() {
-            self.archive_click();
             return;
         }
         let now = Instant::now();
@@ -961,6 +1005,11 @@ impl App {
         // Накладка змінюється з часом: зворотний відлік і «немає сигналу».
         if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
             earliest(self.next_tick);
+        }
+        if self.hidden_since.is_none()
+            && let Some(at) = self.egui_wake
+        {
+            earliest(at);
         }
         // Стан архіву (буферизація, перепідключення) і позиція в заголовку.
         if self.hidden_since.is_none() && self.archive.is_some() {
@@ -1098,6 +1147,7 @@ impl App {
         a.paused = false;
         a.pending_pause = false;
         a.waiting = None;
+        a.fallback.clear();
         let tile = a.tile;
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.clear(tile);
@@ -1114,13 +1164,10 @@ impl App {
             a.waiting = Some(start);
         }
         if !self.start_search() {
-            let t = self.archive.as_mut().and_then(|a| {
-                a.waiting.take();
-                a.start_time(start)
-            });
-            if let Some(t) = t {
-                self.archive_play(t);
+            if let Some(a) = self.archive.as_mut() {
+                a.waiting = None;
             }
+            self.archive_start(start);
         }
         self.update_title();
         self.redraw_window();
@@ -1168,6 +1215,7 @@ impl App {
         let paused = self.paused;
         let a = self.archive.as_mut().expect("перевірено вище");
         a.waiting = None;
+        a.fallback.clear();
         a.paused = false;
         a.pending_pause = false;
         // Вікно приховане: почати, коли його знову буде видно.
@@ -1212,6 +1260,7 @@ impl App {
             Some(source) if live => {
                 source.send(Control::Seek(RecTime::from_seconds(t.div_euclid(1000))));
                 a.seek = Some((t, Instant::now()));
+                a.fallback.clear();
                 a.paused = false;
                 eprintln!("архів: перемотка на {}", clock(t));
                 self.redraw_window();
@@ -1307,28 +1356,13 @@ impl App {
         }
     }
 
-    /// Клік у режимі архіву: шкала і кнопки панелі.
-    fn archive_click(&mut self) {
-        let Some(gpu) = &self.gpu else { return };
-        let ppp = gpu.window.scale_factor() as f32;
-        let (w, h) = gpu.size();
-        let l = timeline::layout(w as f32 / ppp, h as f32 / ppp);
-        let (x, y) = (self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp);
-        let Some(a) = self.archive.as_ref() else {
-            return;
-        };
-        if l.bar.contains(x, y) || l.labels.contains(x, y) {
-            let win = timeline::window(a.day, a.zoom, a.position());
-            let t = timeline::time_at(x, l.bar.x, l.bar.w, win);
-            self.archive_seek(t, true);
-        } else if l.prev.contains(x, y) {
-            self.archive_shift_day(-1);
-        } else if l.next.contains(x, y) {
-            self.archive_shift_day(1);
-        } else if l.today.contains(x, y) {
-            self.archive_today();
-        } else if l.zoom.contains(x, y) {
-            self.archive_zoom();
+    /// Виконати дію з накладки.
+    fn ui_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::Day(days) => self.archive_shift_day(days),
+            UiAction::Today => self.archive_today(),
+            UiAction::Zoom => self.archive_zoom(),
+            UiAction::Seek(t) => self.archive_seek(t, true),
         }
     }
 
@@ -1349,6 +1383,8 @@ impl App {
                 info.hw_device.as_deref().unwrap_or("немає")
             ),
             SourceEvent::Running => {
+                // Старт вдався: запасні моменти більше не потрібні.
+                a.fallback.clear();
                 if a.pending_pause
                     && let Some(s) = a.feed.source()
                 {
@@ -1372,6 +1408,22 @@ impl App {
                 "архів: {error}; спроба {attempt}, наступна через {:.1} с",
                 delay.as_secs_f64()
             ),
+            SourceEvent::Failed(StreamError::NoRecord) if !a.fallback.is_empty() => {
+                let next = a.fallback.remove(0);
+                let rest = std::mem::take(&mut a.fallback);
+                let pause = a.pending_pause;
+                eprintln!(
+                    "архів: запис з {} ще недоступний, старт з {}",
+                    a.position().map(clock).unwrap_or_else(|| "—".into()),
+                    clock(next)
+                );
+                self.archive_play(next);
+                if let Some(a) = self.archive.as_mut() {
+                    a.fallback = rest;
+                    a.pending_pause = pause;
+                }
+                return;
+            }
             SourceEvent::Failed(e) => {
                 a.seek = None;
                 eprintln!("архів: {e}");
@@ -1420,132 +1472,186 @@ impl App {
             }
         }
         if let Some(start) = a.waiting.take() {
-            // `None` — записів за добу немає: нічого не відкривати.
-            if let Some(t) = a.start_time(start) {
-                self.archive_play(t);
-            }
+            self.archive_start(start);
         }
         self.redraw_window();
     }
 
-    /// Панель архіву внизу вікна.
-    fn draw_archive_panel(
-        &self,
-        painter: &egui::Painter,
-        a: &ArchiveView,
-        width: f32,
-        height: f32,
-    ) {
-        let l = timeline::layout(width, height);
-        let rect = |r: timeline::Area| {
-            egui::Rect::from_min_size(egui::pos2(r.x, r.y), egui::vec2(r.w, r.h))
+    /// Почати відтворення доби за запитом `start` (див. [`ArchiveView::start_time`]).
+    fn archive_start(&mut self, start: Start) {
+        let Some(a) = self.archive.as_ref() else {
+            return;
         };
-        let font = egui::FontId::proportional(13.0);
-        let small = egui::FontId::proportional(11.0);
-        let white = egui::Color32::WHITE;
-        painter.rect_filled(rect(l.panel), 0.0, PLATE);
-        let button = |r: timeline::Area, text: &str| {
-            painter.rect_filled(rect(r), 3.0, egui::Color32::from_white_alpha(28));
-            painter.text(
-                rect(r).center(),
-                egui::Align2::CENTER_CENTER,
-                text,
-                font.clone(),
-                white,
-            );
+        // `None` — записів за добу немає: нічого не відкривати.
+        let Some(t) = a.start_time(start) else {
+            return;
         };
-        button(l.prev, "<");
-        button(l.date, a.day_time().isapi().get(..10).unwrap_or_default());
-        button(l.next, ">");
-        button(l.today, "Сьогодні");
-        button(l.zoom, a.zoom.label());
-        // Рядок стану: камера, позиція, швидкість, пауза, пошук.
-        let mut parts = vec![self.tiles[a.tile].spec.label.clone()];
-        parts.push(a.position().map(clock).unwrap_or_else(|| "—".into()));
-        if a.speed == Speed::Half {
-            parts.push("x0.5".into());
-        }
-        if a.paused || a.pending_pause {
-            parts.push("пауза".into());
-        }
-        parts.push(a.search_text());
-        let mut job =
-            egui::text::LayoutJob::simple_singleline(parts.join(" · "), font.clone(), white);
-        job.wrap = egui::text::TextWrapping::truncate_at_width(l.status.w.max(1.0));
-        let galley = painter.layout_job(job);
-        painter.galley(
-            egui::pos2(
-                l.status.x,
-                l.status.y + (l.status.h - galley.size().y) / 2.0,
-            ),
-            galley,
-            white,
-        );
-        // Смуга: фон, відрізки запису, позиція.
-        let bar = rect(l.bar);
-        painter.rect_filled(bar, 2.0, egui::Color32::from_gray(55));
-        let win = timeline::window(a.day, a.zoom, a.position());
-        let x = |t: i64| timeline::x_at(t, l.bar.x, l.bar.w, win);
-        let bar_painter = painter.with_clip_rect(bar);
-        for s in a
-            .records
-            .iter()
-            .filter(|s| s.end > win.start && s.start < win.end)
+        let day = a.day;
+        self.archive_play(t);
+        if matches!(start, Start::Recent(_))
+            && let Some(a) = self.archive.as_mut()
         {
-            let (x0, x1) = (x(s.start.max(win.start)), x(s.end.min(win.end)));
-            bar_painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(x0, bar.top() + 3.0),
-                    egui::pos2((x1).max(x0 + 1.0), bar.bottom() - 3.0),
-                ),
-                0.0,
-                SELECTED,
-            );
+            a.fallback = archive::fallback_times(t, day);
         }
-        if let Some(p) = a.position().filter(|&p| win.contains(p)) {
-            let px = x(p);
-            bar_painter.rect_filled(
-                egui::Rect::from_min_max(
-                    egui::pos2(px - 1.0, bar.top()),
-                    egui::pos2(px + 1.0, bar.bottom()),
-                ),
-                0.0,
-                white,
-            );
-        }
-        // Позначки і підписи під смугою.
-        for (t, label) in timeline::ticks(win, a.day) {
-            let tx = x(t);
-            painter.line_segment(
-                [
-                    egui::pos2(tx, bar.bottom()),
-                    egui::pos2(tx, bar.bottom() + 3.0),
-                ],
-                egui::Stroke::new(1.0, egui::Color32::from_gray(170)),
-            );
-            let align = if tx <= l.bar.x + 1.0 {
-                egui::Align2::LEFT_TOP
-            } else if tx >= l.bar.x + l.bar.w - 1.0 {
-                egui::Align2::RIGHT_TOP
-            } else {
-                egui::Align2::CENTER_TOP
-            };
-            painter.text(
-                egui::pos2(tx, l.labels.y + 2.0),
-                align,
-                label,
-                small.clone(),
-                egui::Color32::from_gray(210),
-            );
-        }
-        let mut job = egui::text::LayoutJob::simple_singleline(
-            "Пробіл — пауза · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · PageUp/PageDown — доба · Z — масштаб · Esc — живе відео".into(),
-            small,
-            egui::Color32::from_gray(190),
-        );
-        job.wrap = egui::text::TextWrapping::truncate_at_width(l.hint.w.max(1.0));
-        let galley = painter.layout_job(job);
-        painter.galley(egui::pos2(l.hint.x, l.hint.y + 2.0), galley, white);
+    }
+
+    /// Панель архіву внизу плитки `r`: кнопки доби і масштабу, рядок стану, смуга часу.
+    fn archive_panel(
+        &self,
+        ctx: &egui::Context,
+        a: &ArchiveView,
+        r: egui::Rect,
+        actions: &mut Vec<UiAction>,
+    ) {
+        let l = timeline::layout(r.width(), r.height());
+        let at = |b: timeline::Area| {
+            egui::Rect::from_min_size(r.min + egui::vec2(b.x, b.y), egui::vec2(b.w, b.h))
+        };
+        let panel = at(l.panel);
+        // Окремий шар над відео: курсор над панеллю — кліки і колесо йдуть у `egui`.
+        egui::Area::new(egui::Id::unique("archive_panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(panel.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                ui.set_min_size(panel.size());
+                ui.set_clip_rect(panel);
+                let painter = ui.painter().clone();
+                let small = egui::FontId::proportional(11.0);
+                let white = egui::Color32::WHITE;
+                painter.rect_filled(panel, 0.0, PLATE);
+                let mut button = |area: timeline::Area, text: &str, hint: &str, enabled: bool| {
+                    ui.add_enabled_ui(enabled, |ui| {
+                        ui.put(at(area), egui::Button::new(text)).on_hover_text(hint).clicked()
+                    })
+                    .inner
+                };
+                if button(l.prev, "<", "Доба назад (PageUp)", true) {
+                    actions.push(UiAction::Day(-1));
+                }
+                if button(l.next, ">", "Доба вперед (PageDown)", !a.today) {
+                    actions.push(UiAction::Day(1));
+                }
+                if button(l.today, "Сьогодні", "Сьогоднішня доба (Home)", !a.today) {
+                    actions.push(UiAction::Today);
+                }
+                let zoom = a.zoom.label().to_string();
+                if button(l.zoom, &zoom, "Масштаб смуги: доба чи година (Z)", true) {
+                    actions.push(UiAction::Zoom);
+                }
+                painter.text(
+                    at(l.date).center(),
+                    egui::Align2::CENTER_CENTER,
+                    a.day_time().isapi().get(..10).unwrap_or_default(),
+                    egui::FontId::proportional(13.0),
+                    white,
+                );
+                // Рядок стану: камера, позиція, швидкість, пауза, пошук.
+                let mut parts = vec![self.tiles[a.tile].spec.label.clone()];
+                parts.push(a.position().map(clock).unwrap_or_else(|| "—".into()));
+                if a.speed == Speed::Half {
+                    parts.push("x0.5".into());
+                }
+                if a.paused || a.pending_pause {
+                    parts.push("пауза".into());
+                }
+                parts.push(a.search_text());
+                let status = at(l.status);
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    parts.join(" · "),
+                    egui::FontId::proportional(13.0),
+                    white,
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(status.width().max(1.0));
+                let galley = painter.layout_job(job);
+                painter.galley(
+                    egui::pos2(status.left(), status.center().y - galley.size().y / 2.0),
+                    galley,
+                    white,
+                );
+                // Смуга: фон, відрізки запису, позиція; клік по смузі чи підписах — перемотка.
+                let bar = at(l.bar);
+                let labels = at(l.labels);
+                let win = timeline::window(a.day, a.zoom, a.position());
+                let x = |t: i64| timeline::x_at(t, bar.left(), bar.width(), win);
+                let hit = ui.interact(
+                    bar.union(labels),
+                    egui::Id::unique("archive_bar"),
+                    egui::Sense::click(),
+                );
+                if hit.clicked()
+                    && let Some(p) = hit.interact_pointer_pos()
+                {
+                    actions.push(UiAction::Seek(timeline::time_at(
+                        p.x,
+                        bar.left(),
+                        bar.width(),
+                        win,
+                    )));
+                }
+                painter.rect_filled(bar, 2.0, egui::Color32::from_gray(55));
+                let bar_painter = painter.with_clip_rect(bar);
+                for s in a
+                    .records
+                    .iter()
+                    .filter(|s| s.end > win.start && s.start < win.end)
+                {
+                    let (x0, x1) = (x(s.start.max(win.start)), x(s.end.min(win.end)));
+                    bar_painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(x0, bar.top() + 3.0),
+                            egui::pos2(x1.max(x0 + 1.0), bar.bottom() - 3.0),
+                        ),
+                        0.0,
+                        SELECTED,
+                    );
+                }
+                if let Some(p) = a.position().filter(|&p| win.contains(p)) {
+                    let px = x(p);
+                    bar_painter.rect_filled(
+                        egui::Rect::from_min_max(
+                            egui::pos2(px - 1.0, bar.top()),
+                            egui::pos2(px + 1.0, bar.bottom()),
+                        ),
+                        0.0,
+                        white,
+                    );
+                }
+                // Позначки і підписи під смугою.
+                for (t, label) in timeline::ticks(win, a.day) {
+                    let tx = x(t);
+                    painter.line_segment(
+                        [
+                            egui::pos2(tx, bar.bottom()),
+                            egui::pos2(tx, bar.bottom() + 3.0),
+                        ],
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(170)),
+                    );
+                    let align = if tx <= bar.left() + 1.0 {
+                        egui::Align2::LEFT_TOP
+                    } else if tx >= bar.right() - 1.0 {
+                        egui::Align2::RIGHT_TOP
+                    } else {
+                        egui::Align2::CENTER_TOP
+                    };
+                    painter.text(
+                        egui::pos2(tx, labels.top() + 2.0),
+                        align,
+                        label,
+                        small.clone(),
+                        egui::Color32::from_gray(210),
+                    );
+                }
+                let hint = at(l.hint);
+                let mut job = egui::text::LayoutJob::simple_singleline(
+                    "Пробіл — пауза · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · PageUp/PageDown — доба · Z — масштаб · Esc — живе відео".into(),
+                    small,
+                    egui::Color32::from_gray(190),
+                );
+                job.wrap = egui::text::TextWrapping::truncate_at_width(hint.width().max(1.0));
+                let galley = painter.layout_job(job);
+                painter.galley(egui::pos2(hint.left(), hint.top() + 2.0), galley, white);
+            });
     }
 }
 
@@ -1612,6 +1718,17 @@ impl ApplicationHandler<UserEvent> for App {
         match gpu {
             Ok(gpu) => {
                 eprintln!("{}", gpu.describe());
+                // Масштаб накладки клавішами (Ctrl +/-) зсунув би її відносно відео:
+                // комірки плиток переводяться в точки лише за масштабом екрана.
+                self.egui.options_mut(|o| o.zoom_with_keyboard = false);
+                self.egui_input = Some(egui_winit::State::new(
+                    self.egui.clone(),
+                    egui::ViewportId::ROOT,
+                    &*gpu.window,
+                    Some(gpu.window.scale_factor() as f32),
+                    None,
+                    None,
+                ));
                 self.gpu = Some(gpu);
                 self.queue_all();
                 self.start_due();
@@ -1708,6 +1825,20 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        // Спершу подія йде в `egui`: клавіші й кліки, які він взяв (курсор над панеллю,
+        // фокус у полі вводу), до відео не доходять.
+        let consumed = match (self.egui_input.as_mut(), self.gpu.as_ref()) {
+            (Some(input), Some(gpu)) => {
+                let r = input.on_window_event(&gpu.window, &event);
+                // На саму перерисовку egui теж відповідає «перемалювати»: без цієї
+                // перевірки вікно перемальовується безперервно.
+                if r.repaint && !matches!(event, WindowEvent::RedrawRequested) {
+                    gpu.window.request_redraw();
+                }
+                r.consumed
+            }
+            _ => false,
+        };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -1731,7 +1862,7 @@ impl ApplicationHandler<UserEvent> for App {
                         ..
                     },
                 ..
-            } => self.key(logical_key, physical_key),
+            } if !consumed => self.key(logical_key, physical_key),
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
             }
@@ -1739,7 +1870,7 @@ impl ApplicationHandler<UserEvent> for App {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } => self.click(),
+            } if !consumed => self.click(),
             _ => {}
         }
     }
@@ -1749,6 +1880,10 @@ impl ApplicationHandler<UserEvent> for App {
         if self.close_at.is_some_and(|at| now >= at) {
             event_loop.exit();
             return;
+        }
+        if self.egui_wake.is_some_and(|at| now >= at) {
+            self.egui_wake = None;
+            self.redraw_window();
         }
         if self.hidden_since.is_some_and(|h| now >= h + HIDE_PAUSE) {
             self.pause();
@@ -1869,6 +2004,8 @@ fn main() -> ExitCode {
         tiles,
         gpu: None,
         egui: egui::Context::default(),
+        egui_input: None,
+        egui_wake: None,
         selected: 0,
         maximized: None,
         start_queue: VecDeque::new(),
