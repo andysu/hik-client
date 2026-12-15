@@ -8,10 +8,11 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hikview-stream.workspace = true
+wgpu.workspace = true
 
 [dev-dependencies]
 winit.workspace = true
-wgpu.workspace = true
 pollster.workspace = true
 
 [lints]

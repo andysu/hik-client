@@ -7,7 +7,6 @@
 //!   hikview-probe /шлях/до/запису.mp4 --seconds 0
 
 mod args;
-mod hw;
 mod res;
 mod stats;
 mod worker;
@@ -20,6 +19,7 @@ use std::time::{Duration, Instant};
 
 use ffmpeg_next as ffmpeg;
 use hikview_core::rtsp;
+use hikview_stream::hw;
 
 use args::{Args, FfmpegLog, Parsed};
 use stats::{Counters, kbps, rate};

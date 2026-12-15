@@ -22,6 +22,8 @@ rust-version = "1.95"
 [workspace.dependencies]
 # Крейти workspace.
 hikview-core = { path = "crates/core" }
+hikview-stream = { path = "crates/stream" }
+hikview-render = { path = "crates/render" }
 
 # FFmpeg. Мінорна версія крейта відповідає мінорній версії FFmpeg, і між мінорними
 # версіями бувають несумісні зміни, тому фіксуємо 9.1.x. Підтримує FFmpeg від 3.4 до 9.1
@@ -56,7 +58,7 @@ arc-swap = "1"
 # Звук live.
 cpal = "0.18"
 
-# Блокуюче очікування async-викликів wgpu у прикладах.
+# Блокуюче очікування async-викликів wgpu (створення адаптера і пристрою).
 pollster = "1"
 
 # Системні виклики для замірів ресурсів процесу (getrusage, proc_pidinfo на macOS).

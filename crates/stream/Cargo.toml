@@ -12,5 +12,8 @@ ffmpeg-next.workspace = true
 thiserror.workspace = true
 arc-swap.workspace = true
 
+[dev-dependencies]
+hikview-core.workspace = true
+
 [lints]
 workspace = true

@@ -8,6 +8,12 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hikview-core.workspace = true
+hikview-stream.workspace = true
+hikview-render.workspace = true
+winit.workspace = true
+wgpu.workspace = true
+pollster.workspace = true
 
 [lints]
 workspace = true

@@ -8,8 +8,8 @@ use ffmpeg::media::Type;
 use ffmpeg_next as ffmpeg;
 
 use crate::args::Args;
-use crate::hw;
 use crate::stats::{Counters, Durations, Gop, Summary, rate};
+use hikview_stream::hw;
 
 /// Коди завершення: 0 — успіх, 1 — аргументи, 2 — підключення, 3 — помилка під час читання.
 pub const EXIT_USAGE: u8 = 1;

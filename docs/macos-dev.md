@@ -158,6 +158,14 @@ target/release/hikview-probe --host IP --user USER --channel 1 --stream sub --se
 target/release/hikview-probe --host IP --user USER --channel 1 --stream main --seconds 60 --interval 0 --ffmpeg-log error 2>&1 | grep -E 'відео|кадрів:|відеопакетів|помилок|процес'
 ```
 
+### Вікно однієї камери `hikview` (Фаза 3)
+
+Збірка: `cargo build --release -p hikview`. Пароль — через `HIK_PASS`. Кожен запуск — 25 с; поки вікно відкрите, клацніть на нього, щоб воно було зверху (закрите вікно macOS оновлює рідше, і кадри відкидаються), порівняйте кольори з вебінтерфейсом реєстратора і перевірте `F`, `F11`, подвійний клік, `Esc`.
+```bash
+for s in sub main; do for hw in "" "--hwaccel videotoolbox"; do echo "== $s ${hw:-програмне}"; /usr/bin/time -l target/release/hikview --host IP --user USER --channel 1 --stream $s $hw --seconds 25 2>&1 | grep -E 'GPU|відкрито|помилка|декодовано|перерисовка|очікування|real|maximum resident'; done; done
+```
+Очікувано: GPU з backend `Metal`; «показано» близьке до «декодовано»; режим декодування `апаратне (videotoolbox)` у другому і четвертому запусках. CPU процесу: `user` і `sys` з виводу `time` поділити на 25 с; поки йде запуск з VideoToolbox, перевірте `VTDecoderXPCService` у `top`, як у Фазі 1.4.
+
 ## 4. Що надіслати у звіті
 
 - Вивід команди з розділу 2.

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::error::{
-    ECONNABORTED, ECONNREFUSED, ECONNRESET, EHOSTUNREACH, ENETDOWN, ENETRESET, ENETUNREACH,
+    ECONNABORTED, ECONNREFUSED, ECONNRESET, EHOSTUNREACH, ENETDOWN, ENETRESET, ENETUNREACH, ENOENT,
     ENOTCONN, EPIPE, ETIMEDOUT,
 };
 
@@ -37,7 +37,7 @@ pub enum StreamError {
     /// RTSP 403: у користувача немає права на перегляд.
     #[error("доступ заборонено (немає права на перегляд)")]
     Forbidden,
-    /// RTSP 404: такого каналу або потоку немає.
+    /// RTSP 404: такого каналу або потоку немає; для файлу — файлу немає.
     #[error("канал або потік не знайдено")]
     NotFound,
     /// Hikvision відповідає `500` на `SETUP`, коли вичерпано ліміт сесій
@@ -73,6 +73,8 @@ impl StreamError {
             E::HttpUnauthorized => Self::Auth,
             E::HttpForbidden => Self::Forbidden,
             E::HttpNotFound => Self::NotFound,
+            // Файл не знайдено (локальне джерело).
+            E::Other { errno } if errno == ENOENT => Self::NotFound,
             // Під час відкриття 5XX від Hikvision означає вичерпаний ліміт сесій:
             // так реєстратор відповідає на SETUP (перевірено на DS-7108NI-Q1).
             // Чи це SETUP, а не DESCRIBE, з коду помилки FFmpeg не видно.
@@ -142,6 +144,10 @@ mod tests {
         assert_eq!(c(Stage::Open, E::HttpUnauthorized), StreamError::Auth);
         assert_eq!(c(Stage::Open, E::HttpForbidden), StreamError::Forbidden);
         assert_eq!(c(Stage::Open, E::HttpNotFound), StreamError::NotFound);
+        assert_eq!(
+            c(Stage::Open, E::Other { errno: ENOENT }),
+            StreamError::NotFound
+        );
         assert_eq!(
             c(Stage::Open, E::HttpServerError),
             StreamError::SessionLimit
