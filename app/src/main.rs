@@ -3227,6 +3227,48 @@ fn run(
 mod tests {
     use super::*;
 
+    /// Видалення пристрою (Фаза 8.6): файл без пристрою і без пароля, пароль прибрано
+    /// зі сховища; дії зі сховищем виконуються в порядку надходження.
+    #[test]
+    fn delete_device_removes_password_in_order() {
+        let dir = std::env::temp_dir().join(format!("hikview-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("devices.toml");
+        let mut screen = devices_ui::Screen::load(Some(path.clone()));
+        let d = hikview_core::devices::Device::new("d1", "Офіс", "10.0.0.2", "admin");
+        let saved = screen.store(d, true).unwrap();
+        let passwords = Arc::new(secrets::Passwords::with_store(Box::new(
+            secrets::MemoryStore::default(),
+        )));
+        let queue = secret_queue();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        // Збереження і одразу видалення: черга не дає видаленню обігнати запис.
+        for remove in [false, true] {
+            let (p, id, tx) = (Arc::clone(&passwords), saved.id.clone(), done_tx.clone());
+            queue
+                .send(Box::new(move || {
+                    if remove {
+                        p.remove(&id).unwrap();
+                    } else {
+                        p.save(&id, "pa55-secret");
+                    }
+                    tx.send(()).unwrap();
+                }))
+                .unwrap();
+        }
+        done_rx.recv().unwrap();
+        done_rx.recv().unwrap();
+        assert!(matches!(
+            passwords.lookup(&saved.id),
+            secrets::Lookup::Missing
+        ));
+        screen.remove(&saved.id).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("pa55-secret"));
+        assert!(!text.contains("10.0.0.2"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn fullscreen_only_for_plain_f_or_control_command_f() {
         assert!(fullscreen_chord(ModifiersState::empty()));
