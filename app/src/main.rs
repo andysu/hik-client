@@ -10,6 +10,7 @@ mod args;
 mod gpu;
 mod grid;
 mod recorder;
+mod secrets;
 mod tile;
 mod timeline;
 
@@ -2401,6 +2402,16 @@ impl ApplicationHandler<UserEvent> for App {
 }
 
 fn main() -> ExitCode {
+    // Перевірка сховища паролів ОС (Фаза 8.2): запис, читання і видалення тестового запису.
+    if std::env::args().nth(1).as_deref() == Some("--check-secrets") {
+        return match secrets::self_check() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("помилка: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
     let mut args = match args::parse(std::env::args().skip(1)) {
         Ok(Parsed::Run(a)) => *a,
         Ok(Parsed::Help) => {
