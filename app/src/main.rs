@@ -21,13 +21,28 @@ use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
-use winit::keyboard::{Key, KeyCode, NamedKey, PhysicalKey};
+use winit::keyboard::{Key, KeyCode, ModifiersState, NamedKey, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use args::{Args, Parsed};
 use gpu::{Gpu, Overlay};
 use grid::Dir;
 use tile::{State, Tile};
+
+/// Відступ підпису і стану від країв плитки, логічні пікселі.
+const LABEL_MARGIN: f32 = 4.0;
+/// Підкладка під текстом: білий текст на ній має контраст не нижче 6,4:1 на будь-якому кадрі.
+const PLATE: egui::Color32 = egui::Color32::from_black_alpha(160);
+/// Затемнення застиглого кадру (≈55 %), поки плитка не показує живе відео.
+const STALE_DIM: egui::Color32 = egui::Color32::from_black_alpha(140);
+/// Колір рамки вибраної плитки.
+const SELECTED: egui::Color32 = egui::Color32::from_rgb(90, 160, 255);
+
+/// F без модифікаторів або Control-Command-F (стандарт macOS) — повний екран.
+/// Інші поєднання з F (наприклад, Command-F — пошук) не перехоплюються.
+fn fullscreen_chord(m: ModifiersState) -> bool {
+    m.is_empty() || m == ModifiersState::CONTROL | ModifiersState::SUPER
+}
 
 /// Подвійний клік: два натискання лівої кнопки не далі за цей інтервал.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
@@ -64,6 +79,7 @@ struct App {
     hidden_since: Option<Instant>,
     paused: bool,
     cursor: (f64, f64),
+    modifiers: ModifiersState,
     last_click: Option<(Instant, Option<usize>)>,
     close_at: Option<Instant>,
     title_at: Instant,
@@ -310,36 +326,60 @@ impl App {
                     egui::vec2(cell.w as f32 / ppp, cell.h as f32 / ppp),
                 );
                 let font = egui::FontId::proportional(13.0);
-                // Підпис у лівому нижньому куті на напівпрозорому тлі.
-                let galley = painter.layout_no_wrap(
+                // Усе, що належить плитці, малюється лише в її межах.
+                let painter = painter.with_clip_rect(r);
+                let status = tile.status_text(now);
+                if status.is_some() {
+                    // Застиглий або порожній кадр затемнено, щоб його не сприйняли за живе відео.
+                    painter.rect_filled(r, 0.0, STALE_DIM);
+                }
+                // Підпис у лівому нижньому куті; довгий обрізається з «…».
+                let pad = egui::vec2(6.0, 3.0);
+                let mut job = egui::text::LayoutJob::simple_singleline(
                     tile.spec.label.clone(),
                     font.clone(),
                     egui::Color32::WHITE,
                 );
-                let pad = egui::vec2(6.0, 3.0);
+                job.wrap = egui::text::TextWrapping::truncate_at_width(
+                    (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
+                );
+                let galley = painter.layout_job(job);
                 let label = egui::Rect::from_min_size(
                     egui::pos2(
-                        r.left() + 4.0,
-                        r.bottom() - 4.0 - galley.size().y - 2.0 * pad.y,
+                        r.left() + LABEL_MARGIN,
+                        r.bottom() - LABEL_MARGIN - galley.size().y - 2.0 * pad.y,
                     ),
                     galley.size() + 2.0 * pad,
                 );
-                painter.rect_filled(label, 3.0, egui::Color32::from_black_alpha(160));
+                painter.rect_filled(label, 3.0, PLATE);
                 painter.galley(label.min + pad, galley, egui::Color32::WHITE);
-                if let Some(text) = tile.status_text(now) {
-                    painter.text(
-                        r.center(),
-                        egui::Align2::CENTER_CENTER,
+                // Стан по центру на тій самій підкладці; довгий текст переноситься.
+                if let Some(text) = status {
+                    let mut job = egui::text::LayoutJob::simple(
                         text,
                         font,
-                        egui::Color32::from_gray(220),
+                        egui::Color32::WHITE,
+                        (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
                     );
+                    job.halign = egui::Align::Center;
+                    let galley = painter.layout_job(job);
+                    let pos = r.center() - galley.rect.center().to_vec2();
+                    let plate = galley.rect.translate(pos.to_vec2()).expand2(pad);
+                    painter.rect_filled(plate, 3.0, PLATE);
+                    painter.galley(pos, galley, egui::Color32::WHITE);
                 }
                 if many && i == self.selected && self.maximized.is_none() {
+                    // Темна смуга під синьою рамкою: рамку видно і на світлому кадрі.
                     painter.rect_stroke(
                         r,
                         0.0,
-                        egui::Stroke::new(2.0, egui::Color32::from_rgb(90, 160, 255)),
+                        egui::Stroke::new(4.0, egui::Color32::from_black_alpha(200)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        egui::Stroke::new(2.0, SELECTED),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -440,7 +480,11 @@ impl App {
         };
         match logical {
             // F — за фізичною клавішею, щоб працювало на будь-якій розкладці.
-            _ if physical == PhysicalKey::Code(KeyCode::KeyF) => self.toggle_fullscreen(),
+            _ if physical == PhysicalKey::Code(KeyCode::KeyF) => {
+                if fullscreen_chord(self.modifiers) {
+                    self.toggle_fullscreen();
+                }
+            }
             Key::Named(NamedKey::F11) => self.toggle_fullscreen(),
             Key::Named(NamedKey::Escape) => {
                 if self.maximized.is_some() {
@@ -622,6 +666,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::Occluded(hidden) => self.set_hidden(hidden),
             WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput {
                 event:
                     KeyEvent {
@@ -736,6 +781,7 @@ fn main() -> ExitCode {
         hidden_since: None,
         paused: false,
         cursor: (0.0, 0.0),
+        modifiers: ModifiersState::empty(),
         last_click: None,
         close_at,
         title_at: now,
@@ -755,4 +801,55 @@ fn main() -> ExitCode {
     }
     println!("{}", app.summary());
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_only_for_plain_f_or_control_command_f() {
+        assert!(fullscreen_chord(ModifiersState::empty()));
+        assert!(fullscreen_chord(
+            ModifiersState::CONTROL | ModifiersState::SUPER
+        ));
+        assert!(!fullscreen_chord(ModifiersState::SUPER));
+        assert!(!fullscreen_chord(ModifiersState::CONTROL));
+        assert!(!fullscreen_chord(ModifiersState::SHIFT));
+    }
+
+    /// Довгий підпис обрізається до ширини, текст стану переноситься в межах ширини.
+    #[test]
+    fn long_text_fits_the_tile() {
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        let font = egui::FontId::proportional(13.0);
+        let width = 120.0;
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            "дуже-довга-назва-файлу-із-камери-на-вході.mp4".into(),
+            font.clone(),
+            egui::Color32::WHITE,
+        );
+        job.wrap = egui::text::TextWrapping::truncate_at_width(width);
+        let label = ctx.fonts_mut(|f| f.layout_job(job));
+        assert_eq!(label.rows.len(), 1);
+        assert!(label.size().x <= width + 0.5, "{}", label.size().x);
+        assert!(label.text().ends_with('…') || label.rows[0].text().ends_with('…'));
+
+        let mut job = egui::text::LayoutJob::simple(
+            "Перепідключення через 30 с\nServer returned 5XX Server Error reply".into(),
+            font,
+            egui::Color32::WHITE,
+            width,
+        );
+        job.halign = egui::Align::Center;
+        let status = ctx.fonts_mut(|f| f.layout_job(job));
+        assert!(status.rows.len() > 2);
+        assert!(
+            status.rect.width() <= width + 0.5,
+            "{}",
+            status.rect.width()
+        );
+    }
 }
