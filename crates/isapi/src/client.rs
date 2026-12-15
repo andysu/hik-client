@@ -76,6 +76,8 @@ pub struct Client {
     http: Http,
     base: String,
     auth: Mutex<Auth>,
+    /// Реєстратор не приймає `metadataList` у пошуку: наступні пошуки — без нього.
+    pub(crate) search_without_metadata: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for Client {
@@ -113,7 +115,13 @@ impl Client {
             http,
             base,
             auth: Mutex::new(Auth::default()),
+            search_without_metadata: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Таймаут одного запиту з [`Config`].
+    pub fn timeout(&self) -> Duration {
+        self.cfg.timeout
     }
 
     /// Адреса реєстратора без шляху, наприклад `http://IP`.
@@ -170,11 +178,36 @@ impl Client {
         path: &str,
         body: Option<(&str, &[u8])>,
     ) -> Result<Response, IsapiError> {
+        self.send_inner(method, path, body, None)
+    }
+
+    /// Як [`Client::send`], але із загальним таймаутом запиту `timeout` (підключення,
+    /// відповідь і читання тіла) замість таймауту з [`Config`]: для завантажень.
+    pub fn send_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<(&str, &[u8])>,
+        timeout: Duration,
+    ) -> Result<Response, IsapiError> {
+        self.send_inner(method, path, body, Some(timeout))
+    }
+
+    fn send_inner(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<(&str, &[u8])>,
+        timeout: Option<Duration>,
+    ) -> Result<Response, IsapiError> {
         let url = format!("{}{path}", self.base);
         // Чи схему щойно отримано у відповідь на запит із цього виклику.
         let mut fresh = false;
         for _ in 0..3 {
             let mut request = self.http.request(method.clone(), &url);
+            if let Some(t) = timeout {
+                request = request.timeout(t);
+            }
             if let Some(h) = self.authorization(&method, path) {
                 request = request.header(AUTHORIZATION, h);
             }
@@ -183,7 +216,9 @@ impl Client {
                     .header(CONTENT_TYPE, content_type)
                     .body(bytes.to_vec());
             }
-            let response = request.send().map_err(|e| self.error(e))?;
+            let response = request
+                .send()
+                .map_err(|e| timed(e, timeout.unwrap_or(self.cfg.timeout)))?;
             if response.status().as_u16() != 401 {
                 return self.check(path, response);
             }
@@ -208,13 +243,6 @@ impl Client {
             fresh = true;
         }
         Err(self.reject(IsapiError::Unauthorized))
-    }
-
-    fn error(&self, e: reqwest::Error) -> IsapiError {
-        match IsapiError::from(e) {
-            IsapiError::Timeout(_) => IsapiError::Timeout(self.cfg.timeout),
-            other => other,
-        }
     }
 
     /// Успішний код — відповідь як є; інакше помилка з описом від реєстратора.
@@ -247,9 +275,33 @@ impl Client {
         path: &str,
         body: Option<&str>,
     ) -> Result<T, IsapiError> {
+        self.xml_request_timeout(method, path, body, None)
+    }
+
+    /// Як [`Client::xml_request`], з іншим таймаутом запиту.
+    pub(crate) fn xml_request_timeout<T: serde::de::DeserializeOwned>(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<T, IsapiError> {
         let body = body.map(|b| ("application/xml", b.as_bytes()));
-        let response = self.send(method, path, body)?;
-        let text = read_text(response).map_err(|e| self.error(e))?;
+        let response = self.send_inner(method, path, body, timeout)?;
+        let text =
+            read_text(response).map_err(|e| timed(e, timeout.unwrap_or(self.cfg.timeout)))?;
+        // Частина прошивок повідомляє помилку кодом 200 з `ResponseStatus`: без цієї
+        // перевірки вона розібралася б як порожня відповідь.
+        if let Some(rs) = ResponseStatus::from_root(&text) {
+            return Err(if rs.not_supported() {
+                IsapiError::NotSupported(path.split('?').next().unwrap_or(path).to_string())
+            } else {
+                IsapiError::Http {
+                    status: 200,
+                    message: rs.message(),
+                }
+            });
+        }
         xml::parse(&text)
     }
 
@@ -377,6 +429,14 @@ fn skippable(e: &IsapiError) -> bool {
             | IsapiError::Http { .. }
             | IsapiError::Xml(_)
     )
+}
+
+/// Помилка reqwest; таймаут — з тривалістю, яку задав викликач.
+pub(crate) fn timed(e: reqwest::Error, timeout: Duration) -> IsapiError {
+    match IsapiError::from(e) {
+        IsapiError::Timeout(_) => IsapiError::Timeout(timeout),
+        other => other,
+    }
 }
 
 fn number(s: &str) -> Option<u32> {

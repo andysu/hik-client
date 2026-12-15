@@ -32,6 +32,12 @@ pub enum IsapiError {
     Http { status: u16, message: String },
     #[error("некоректна відповідь XML: {0}")]
     Xml(String),
+    /// Пошук дав більше сторінок, ніж клієнт запитує за раз.
+    #[error("забагато відрізків: показано перші {0}; звузьте період")]
+    Truncated(usize),
+    /// Невірні параметри запиту (до звернення до реєстратора).
+    #[error("невірний запит: {0}")]
+    Invalid(String),
 }
 
 fn detail(message: &str) -> String {

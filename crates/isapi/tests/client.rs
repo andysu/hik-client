@@ -21,6 +21,7 @@ struct Request {
     method: String,
     path: String,
     authorization: Option<String>,
+    body: String,
 }
 
 /// Відповідь: код, додаткові заголовки, тіло.
@@ -116,6 +117,7 @@ fn serve(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request>>) {
         method,
         path,
         authorization,
+        body: String::from_utf8_lossy(&body).into_owned(),
     };
     log.lock().unwrap().push(request.clone());
     let Some(reply) = handler(&request) else {
@@ -123,11 +125,21 @@ fn serve(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request>>) {
         thread::sleep(Duration::from_secs(3));
         return;
     };
-    let mut out = format!(
-        "HTTP/1.1 {} X\r\nConnection: close\r\nContent-Type: application/xml\r\nContent-Length: {}\r\n",
-        reply.status,
-        reply.body.len()
-    );
+    let has = |name: &str| {
+        reply
+            .headers
+            .iter()
+            .any(|h| h.to_ascii_lowercase().starts_with(name))
+    };
+    let mut out = format!("HTTP/1.1 {} X\r\nConnection: close\r\n", reply.status);
+    if !has("content-type:") {
+        out.push_str("Content-Type: application/xml\r\n");
+    }
+    if !has("content-length:") {
+        out.push_str(&format!("Content-Length: {}\r\n", reply.body.len()));
+    }
+    // X-Test-Hold: після відповіді тримати з'єднання відкритим (недоданий кінець тіла).
+    let hold = has("x-test-hold:");
     for h in &reply.headers {
         out.push_str(h);
         out.push_str("\r\n");
@@ -136,6 +148,9 @@ fn serve(stream: TcpStream, handler: &Handler, log: &Mutex<Vec<Request>>) {
     out.push_str(&reply.body);
     let mut stream = stream;
     let _ = stream.write_all(out.as_bytes());
+    if hold {
+        thread::sleep(Duration::from_secs(3));
+    }
 }
 
 /// Значення параметра із заголовка Digest.
@@ -491,4 +506,337 @@ fn channels_stop_on_wrong_password() {
     );
     // Після першої відмови інші ендпоінти не пробуємо.
     assert_eq!(server.requests().len(), 2);
+}
+
+// ---- Пошук і завантаження записів (етап 6.2) ----
+
+use hikview_isapi::{RecTime, RecordType};
+
+fn item(n: u32, kind: &str) -> String {
+    format!(
+        "<searchMatchItem><sourceID>x</sourceID><trackID>101</trackID>\
+         <timeSpan><startTime>2026-12-14T0{n}:00:00Z</startTime><endTime>2026-12-14T0{n}:30:00Z</endTime></timeSpan>\
+         <mediaSegmentDescriptor><contentType>video</contentType><codecType>H.265</codecType>\
+         <playbackURI>rtsp://0.0.0.0/Streaming/tracks/101/?starttime=20261214T0{n}0000Z&amp;endtime=20261214T0{n}3000Z&amp;name=00{n}&amp;size=1</playbackURI></mediaSegmentDescriptor>\
+         <metadataMatches><metadataDescriptor>recordType.meta.hikvision.com/{kind}</metadataDescriptor></metadataMatches>\
+         </searchMatchItem>"
+    )
+}
+
+fn page(status: &str, items: &[String]) -> Reply {
+    Reply::xml(format!(
+        "<CMSearchResult {NS}><searchID>x</searchID><responseStatus>true</responseStatus>\
+         <responseStatusStrg>{status}</responseStatusStrg><numOfMatches>{}</numOfMatches>\
+         <matchList>{}</matchList></CMSearchResult>",
+        items.len(),
+        items.concat()
+    ))
+}
+
+fn device_error() -> Reply {
+    Reply::status(
+        500,
+        format!(
+            "<ResponseStatus {NS}><statusCode>3</statusCode><statusString>Device Error</statusString>\
+             <subStatusCode>deviceError</subStatusCode></ResponseStatus>"
+        ),
+    )
+}
+
+fn day() -> (RecTime, RecTime) {
+    let from = RecTime::parse("2026-12-14").unwrap();
+    (from, from.next_day())
+}
+
+/// Сервер пошуку: відповідь за номером запиту з автентифікацією (0, 1, ...) і тілом.
+fn search_server(reply: impl Fn(usize, &str) -> Reply + Send + Sync + 'static) -> Server {
+    let n = Arc::new(Mutex::new(0usize));
+    Server::start(move |req| {
+        if !valid(req, "n1", None) {
+            return Some(unauthorized("n1", None, false));
+        }
+        let mut n = n.lock().unwrap();
+        let r = reply(*n, &req.body);
+        *n += 1;
+        Some(r)
+    })
+}
+
+fn authed(server: &Server) -> Vec<Request> {
+    server
+        .requests()
+        .into_iter()
+        .filter(|r| r.authorization.is_some())
+        .collect()
+}
+
+#[test]
+fn search_pages_until_ok() {
+    let server = search_server(|n, _| match n {
+        0 => page("MORE", &[item(1, "timing"), item(2, "motion")]),
+        _ => page("OK", &[item(3, "AlarmInput")]),
+    });
+    let (from, to) = day();
+    let r = server.client(PASS).search(1, from, to).unwrap();
+    assert_eq!(r.segments.len(), 3);
+    assert_eq!(r.pages, 2);
+    assert!(r.incomplete.is_none() && !r.without_metadata);
+    let s = &r.segments[0];
+    assert_eq!(s.track, 101);
+    assert_eq!(s.start.to_string(), "2026-12-14T01:00:00");
+    assert_eq!(s.duration(), Duration::from_secs(1800));
+    assert_eq!(s.kind, RecordType::Continuous);
+    assert!(s.playback_uri.contains("&endtime="), "{}", s.playback_uri);
+    assert_eq!(r.segments[1].kind, RecordType::Motion);
+    assert_eq!(r.segments[2].kind, RecordType::Alarm);
+
+    let reqs = authed(&server);
+    assert_eq!(reqs.len(), 2);
+    assert!(
+        reqs.iter()
+            .all(|r| r.method == "POST" && r.path == "/ISAPI/ContentMgmt/search")
+    );
+    assert!(
+        reqs[0]
+            .body
+            .contains("<searchResultPostion>0</searchResultPostion>")
+    );
+    assert!(
+        reqs[1]
+            .body
+            .contains("<searchResultPostion>2</searchResultPostion>")
+    );
+    let id = |b: &str| {
+        b.split("<searchID>")
+            .nth(1)
+            .unwrap()
+            .split('<')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    assert_eq!(id(&reqs[0].body), id(&reqs[1].body));
+    assert!(reqs[0].body.contains("<trackID>101</trackID>"));
+}
+
+#[test]
+fn search_kind_sends_filter_and_keeps_reported_types() {
+    let server = search_server(|_, body| {
+        assert!(body.contains("recordType.meta.std-cgi.com/VMD"), "{body}");
+        page("OK", &[item(1, "allEvent"), item(2, "AlarmInput")])
+    });
+    let (from, to) = day();
+    let r = server
+        .client(PASS)
+        .search_kind(1, from, to, Some("VMD"))
+        .unwrap();
+    // Тип — лише з відповіді, не з фільтра.
+    assert_eq!(r.segments[0].kind, RecordType::Unknown);
+    assert_eq!(r.segments[1].kind, RecordType::Alarm);
+}
+
+#[test]
+fn search_keeps_segments_when_a_later_page_fails() {
+    let server = search_server(|n, _| match n {
+        0 => page("MORE", &[item(1, "timing")]),
+        _ => device_error(),
+    });
+    let (from, to) = day();
+    let r = server.client(PASS).search(5, from, to).unwrap();
+    assert_eq!(r.segments.len(), 1);
+    assert!(matches!(
+        r.incomplete,
+        Some(IsapiError::Http { status: 500, .. })
+    ));
+}
+
+#[test]
+fn search_device_error_means_no_records() {
+    let server = search_server(|_, _| device_error());
+    let (from, to) = day();
+    let r = server.client(PASS).search(5, from, to).unwrap();
+    assert!(r.segments.is_empty());
+    assert!(r.without_metadata);
+    // Перша сторінка з metadataList, потім без нього; deviceError не повторюється.
+    assert_eq!(authed(&server).len(), 2);
+}
+
+#[test]
+fn search_error_with_status_200_is_not_empty_archive() {
+    let server = search_server(|_, _| {
+        Reply::xml(format!(
+            "<?xml version=\"1.0\"?>\n<ResponseStatus {NS}><statusCode>5</statusCode>\
+             <statusString>Invalid XML Format</statusString><subStatusCode>badXmlContent</subStatusCode></ResponseStatus>"
+        ))
+    });
+    let (from, to) = day();
+    assert_eq!(
+        server.client(PASS).search(1, from, to),
+        Err(IsapiError::Http {
+            status: 200,
+            message: "badXmlContent (Invalid XML Format)".into()
+        })
+    );
+}
+
+#[test]
+fn search_reports_truncation() {
+    let server = search_server(|_, _| page("MORE", &[item(1, "timing")]));
+    let (from, to) = day();
+    let r = server.client(PASS).search(1, from, to).unwrap();
+    assert_eq!(r.pages, hikview_isapi::MAX_PAGES);
+    assert_eq!(r.incomplete, Some(IsapiError::Truncated(r.segments.len())));
+}
+
+#[test]
+fn search_remembers_rejected_metadata() {
+    let server = search_server(|_, body| {
+        if body.contains("metadataList") {
+            device_error()
+        } else {
+            page("OK", &[item(1, "timing")])
+        }
+    });
+    let (from, to) = day();
+    let c = server.client(PASS);
+    c.search(1, from, to).unwrap();
+    let before = authed(&server).len();
+    let r = c.search(2, from, to).unwrap();
+    // Другий пошук — одразу без metadataList, один запит.
+    assert_eq!(authed(&server).len(), before + 1);
+    assert_eq!(r.segments.len(), 1);
+}
+
+#[test]
+fn search_without_metadata_when_firmware_rejects_it() {
+    let server = search_server(|_, body| {
+        if body.contains("metadataList") {
+            device_error()
+        } else {
+            page("OK", &[item(1, "timing")])
+        }
+    });
+    let (from, to) = day();
+    let r = server.client(PASS).search(1, from, to).unwrap();
+    assert!(r.without_metadata);
+    assert_eq!(r.segments.len(), 1);
+}
+
+#[test]
+fn search_retries_transient_500() {
+    let server = search_server(|n, _| match n {
+        0 => Reply::status(500, ""),
+        _ => page("NO MATCHES", &[]),
+    });
+    let (from, to) = day();
+    let r = server.client(PASS).search(1, from, to).unwrap();
+    assert!(r.segments.is_empty() && !r.without_metadata);
+    assert_eq!(authed(&server).len(), 2);
+}
+
+#[test]
+fn search_rejects_bad_arguments() {
+    let server = search_server(|_, _| page("OK", &[]));
+    let (from, to) = day();
+    let c = server.client(PASS);
+    assert!(matches!(c.search(0, from, to), Err(IsapiError::Invalid(_))));
+    assert!(matches!(c.search(1, to, from), Err(IsapiError::Invalid(_))));
+    assert!(server.requests().is_empty());
+}
+
+#[test]
+fn download_falls_back_to_post_and_streams() {
+    let data = "x".repeat(200_000);
+    let n = Arc::new(Mutex::new(0usize));
+    let server = Server::start({
+        let data = data.clone();
+        move |req| {
+            if !valid(req, "n1", None) {
+                return Some(unauthorized("n1", None, false));
+            }
+            *n.lock().unwrap() += 1;
+            Some(if req.method == "GET" {
+                Reply::status(405, "")
+            } else {
+                Reply {
+                    status: 200,
+                    headers: vec!["Content-Type: video/mp4".into()],
+                    body: data.clone(),
+                }
+            })
+        }
+    });
+    let mut out = Vec::new();
+    let mut calls = 0;
+    let d = server
+        .client(PASS)
+        .download(
+            "rtsp://h/t?a=1&b=2",
+            &mut out,
+            Duration::from_secs(10),
+            |_| {
+                calls += 1;
+                true
+            },
+        )
+        .unwrap();
+    assert_eq!(d.bytes, 200_000);
+    assert_eq!(d.method, "POST");
+    assert!(!d.stopped);
+    assert_eq!(out.len(), 200_000);
+    assert!(calls >= 1);
+    assert_eq!(d.content_type, "video/mp4");
+    // playbackURI екрановано в тілі запиту.
+    assert!(server.requests().iter().any(|r| {
+        r.body
+            .contains("<playbackURI>rtsp://h/t?a=1&amp;b=2</playbackURI>")
+    }));
+
+    // Помилка XML з кодом 200 замість запису.
+    let server2 = search_server(|_, _| {
+        Reply::xml(format!(
+            "<ResponseStatus {NS}><statusCode>4</statusCode><subStatusCode>invalidOperation</subStatusCode></ResponseStatus>"
+        ))
+    });
+    let mut sink = Vec::new();
+    let e = server2
+        .client(PASS)
+        .download("rtsp://h/t", &mut sink, Duration::from_secs(5), |_| true)
+        .unwrap_err();
+    assert!(
+        matches!(&e, IsapiError::Http { message, .. } if message.contains("invalidOperation")),
+        "{e}"
+    );
+    assert!(sink.is_empty());
+
+    // Зупинка колбеком.
+    let mut out = Vec::new();
+    let d = server
+        .client(PASS)
+        .download("rtsp://h/t", &mut out, Duration::from_secs(10), |_| false)
+        .unwrap();
+    assert!(d.stopped && d.bytes > 0 && d.bytes < 200_000);
+}
+
+#[test]
+fn download_timeout_while_reading_body() {
+    let server = search_server(|_, _| Reply {
+        status: 200,
+        headers: vec![
+            "Content-Type: video/mp4".into(),
+            "Content-Length: 100000".into(),
+            "X-Test-Hold: 1".into(),
+        ],
+        body: "x".repeat(1000),
+    });
+    let mut sink = Vec::new();
+    let started = Instant::now();
+    let e = server
+        .client(PASS)
+        .download("rtsp://h/t", &mut sink, Duration::from_millis(800), |_| {
+            true
+        })
+        .unwrap_err();
+    assert_eq!(e, IsapiError::Timeout(Duration::from_millis(800)));
+    assert!(started.elapsed() < Duration::from_secs(2));
 }

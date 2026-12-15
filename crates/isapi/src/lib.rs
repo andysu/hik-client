@@ -1,14 +1,19 @@
 //! Клієнт Hikvision ISAPI: канали, пошук і завантаження записів, події, PTZ.
 //!
-//! Фаза 6.1: автентифікація (Digest MD5/SHA-256, Basic), `deviceInfo`, список каналів.
+//! Фаза 6: автентифікація (Digest MD5/SHA-256, Basic), `deviceInfo`, список каналів,
+//! пошук і завантаження записів.
 
 pub mod auth;
 mod client;
 mod error;
+mod records;
 mod xml;
 
 pub use client::{Channels, Client, Config};
 pub use error::IsapiError;
+pub use records::{
+    Download, MAX_PAGES, PAGE_SIZE, RecTime, RecordType, Search, Segment, search_id,
+};
 pub use reqwest::Method;
 pub use xml::DeviceInfo;
 

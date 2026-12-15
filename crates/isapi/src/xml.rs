@@ -29,6 +29,21 @@ impl ResponseStatus {
     }
 
     /// «subStatusCode (statusString)» або те, що є.
+    /// Розібрати, лише якщо `ResponseStatus` — кореневий елемент (після оголошення XML
+    /// і коментарів).
+    pub fn from_root(body: &str) -> Option<Self> {
+        let mut rest = body.trim_start_matches('\u{feff}').trim_start();
+        while rest.starts_with("<?") || rest.starts_with("<!--") {
+            let end = if rest.starts_with("<?") { "?>" } else { "-->" };
+            rest = rest[rest.find(end)? + end.len()..].trim_start();
+        }
+        if rest.starts_with("<ResponseStatus") {
+            Self::from_body(body)
+        } else {
+            None
+        }
+    }
+
     pub fn message(&self) -> String {
         match (
             self.sub_status_code.as_deref(),
@@ -181,6 +196,11 @@ mod tests {
         assert!(s.not_supported());
         assert_eq!(s.message(), "notSupport (Invalid Operation)");
         assert!(ResponseStatus::from_body("<html>404</html>").is_none());
+        assert!(ResponseStatus::from_root(&body).is_some());
+        // ResponseStatus усередині іншого елемента — не помилка.
+        assert!(
+            ResponseStatus::from_root(&format!("<DeviceInfo {NS}>{body}</DeviceInfo>")).is_none()
+        );
     }
 
     #[test]

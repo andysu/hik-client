@@ -208,6 +208,14 @@ target/release/hikview --host IP --user USER --stream sub --seconds 20 2>&1 | gr
 ```
 У звіт — вивід обох команд і помилки збірки, якщо будуть.
 
+### ISAPI: пошук і завантаження записів (Фаза 6.2)
+
+```bash
+target/release/examples/isapi_info --host IP --user USER --search 1 --date $(date +%F) | grep -E '^пошук|увага|playbackURI' ; date +%T
+target/release/examples/isapi_info --host IP --user USER --search 1 --date $(date +%F) --download 1 --out /tmp/hik-test.bin --max-mb 5
+```
+Очікується: «пошук: канал 1 … відрізків N, сторінок M», без «увага»; завантаження «зупинено за лімітом --max-mb». Файл після перевірки видаліть (`rm /tmp/hik-test.bin`): у ньому запис з камери.
+
 ## 4. Що надіслати у звіті
 
 - Вивід команди з розділу 2.

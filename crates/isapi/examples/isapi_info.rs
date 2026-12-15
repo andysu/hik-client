@@ -1,4 +1,4 @@
-//! Опитати реєстратор через ISAPI: пристрій і список каналів.
+//! Опитати реєстратор через ISAPI: пристрій, список каналів, пошук і завантаження записів.
 //!
 //!   read -rs HIK_PASS && export HIK_PASS
 //!   cargo run --release -p hikview-isapi --example isapi_info -- --host IP --user USER
@@ -8,7 +8,9 @@
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use hikview_isapi::{Client, Config, mask_serial};
+use std::io::Write;
+
+use hikview_isapi::{Client, Config, RecTime, mask_serial};
 
 const USAGE: &str = "\
 isapi_info: пристрій і канали реєстратора через ISAPI
@@ -16,6 +18,14 @@ isapi_info: пристрій і канали реєстратора через I
 Використання:
   isapi_info --host IP --user USER [--port N] [--https [--insecure-tls]]
              [--timeout-ms N] [--show-serial]
+             [--search CH (--date YYYY-MM-DD | --from T --to T) [--type NAME]]
+             [--download N --out FILE [--max-mb N] [--max-seconds N]]
+
+  --search CH     відрізки запису каналу CH за добу --date або період --from/--to
+                  (час реєстратора, YYYY-MM-DDTHH:MM:SS)
+  --type NAME     лише записи типу NAME (metadataDescriptor ISAPI): timing, VMD, alarm, ...
+  --download N    завантажити відрізок N зі списку пошуку у FILE; зупинитися після
+                  --max-mb МБ (за замовчуванням 20) або --max-seconds с (за замовчуванням 120)
 
 Пароль — змінною середовища HIK_PASS.";
 
@@ -27,6 +37,15 @@ fn main() -> ExitCode {
     let mut insecure = false;
     let mut timeout = Duration::from_secs(5);
     let mut show_serial = false;
+    let mut search: Option<u32> = None;
+    let mut date = None;
+    let mut from = None;
+    let mut to = None;
+    let mut download: Option<usize> = None;
+    let mut kind: Option<String> = None;
+    let mut out_path = None;
+    let mut max_mb: u64 = 20;
+    let mut max_seconds: u64 = 120;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg}: немає значення"));
@@ -43,6 +62,19 @@ fn main() -> ExitCode {
                     )
                 }
                 "--show-serial" => show_serial = true,
+                "--search" => search = Some(value()?.parse().map_err(|_| "--search: не число")?),
+                "--date" => date = Some(value()?),
+                "--from" => from = Some(value()?),
+                "--to" => to = Some(value()?),
+                "--type" => kind = Some(value()?),
+                "--download" => {
+                    download = Some(value()?.parse().map_err(|_| "--download: не число")?)
+                }
+                "--out" => out_path = Some(value()?),
+                "--max-mb" => max_mb = value()?.parse().map_err(|_| "--max-mb: не число")?,
+                "--max-seconds" => {
+                    max_seconds = value()?.parse().map_err(|_| "--max-seconds: не число")?
+                }
                 "-h" | "--help" => return Err(String::new()),
                 other => return Err(format!("невідома опція: {other}")),
             }
@@ -126,7 +158,7 @@ fn main() -> ExitCode {
     );
 
     let t = Instant::now();
-    match client.channels() {
+    let code = match client.channels() {
         Ok(found) => {
             println!(
                 "канали за {:.0} мс, джерела: {}",
@@ -157,6 +189,153 @@ fn main() -> ExitCode {
         Err(e) => {
             eprintln!("канали: помилка: {e}");
             ExitCode::from(3)
+        }
+    };
+    let Some(channel) = search else {
+        if download.is_some() {
+            eprintln!("помилка: --download потребує --search");
+            return ExitCode::from(1);
+        }
+        return code;
+    };
+    let period = match (&date, &from, &to) {
+        (Some(d), None, None) => RecTime::parse(d).map(|f| (f, f.next_day())),
+        (None, Some(f), Some(t)) => RecTime::parse(f).zip(RecTime::parse(t)),
+        _ => None,
+    };
+    let Some((from, to)) = period else {
+        eprintln!("помилка: для --search задайте --date YYYY-MM-DD або --from і --to");
+        return ExitCode::from(1);
+    };
+    let t = Instant::now();
+    let found = match client.search_kind(channel, from, to, kind.as_deref()) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("пошук: помилка: {e}");
+            return ExitCode::from(4);
+        }
+    };
+    // Відрізки різних типів перекриваються: рахувати об'єднання інтервалів.
+    let mut spans: Vec<(i64, i64)> = found
+        .segments
+        .iter()
+        .map(|s| {
+            (
+                s.start.seconds().max(from.seconds()),
+                s.end.seconds().min(to.seconds()),
+            )
+        })
+        .filter(|(a, b)| b > a)
+        .collect();
+    spans.sort_unstable();
+    let mut total = 0u64;
+    let mut cur: Option<(i64, i64)> = None;
+    for (a, b) in spans {
+        match cur {
+            Some((ca, cb)) if a <= cb => cur = Some((ca, cb.max(b))),
+            Some((ca, cb)) => {
+                total += (cb - ca) as u64;
+                cur = Some((a, b));
+            }
+            None => cur = Some((a, b)),
+        }
+    }
+    if let Some((ca, cb)) = cur {
+        total += (cb - ca) as u64;
+    }
+    println!(
+        "пошук: канал {channel}, {from} … {to}: відрізків {}, сторінок {}, записано (без перекриттів) {} год {} хв, за {:.0} мс{}",
+        found.segments.len(),
+        found.pages,
+        total / 3600,
+        total % 3600 / 60,
+        t.elapsed().as_secs_f64() * 1000.0,
+        if found.without_metadata {
+            ", без metadataList (тип запису невідомий)"
+        } else {
+            ""
+        }
+    );
+    if let Some(e) = &found.incomplete {
+        println!("  увага: пошук обірвався, список неповний: {e}");
+    }
+    for (i, s) in found.segments.iter().enumerate() {
+        println!(
+            "  {:>4}  {} … {}  {:>6} с  {:<10} трек {}",
+            i + 1,
+            s.start,
+            s.end,
+            s.duration().as_secs(),
+            s.kind.to_string(),
+            s.track
+        );
+    }
+    if let Some(first) = found.segments.first() {
+        // Адреса без облікових даних (реєстратор їх туди не пише), лише для довідки.
+        println!("  playbackURI першого: {}", first.playback_uri);
+    }
+    let Some(n) = download else {
+        return ExitCode::SUCCESS;
+    };
+    let (Some(seg), Some(path)) = (
+        n.checked_sub(1).and_then(|i| found.segments.get(i)),
+        out_path,
+    ) else {
+        eprintln!("помилка: --download N потребує --out FILE і номера зі списку");
+        return ExitCode::from(1);
+    };
+    let mut file = match std::fs::File::create(&path) {
+        Ok(f) => std::io::BufWriter::new(f),
+        Err(e) => {
+            eprintln!("помилка: {path}: {e}");
+            return ExitCode::from(1);
+        }
+    };
+    let limit = max_mb * 1024 * 1024;
+    let t = Instant::now();
+    let mut next_report = 0u64;
+    let result = client.download(
+        &seg.playback_uri,
+        &mut file,
+        Duration::from_secs(max_seconds),
+        |bytes| {
+            if bytes >= next_report {
+                eprint!("\r  завантажено {:.1} МБ", bytes as f64 / 1_048_576.0);
+                next_report = bytes + 1_048_576;
+            }
+            bytes < limit
+        },
+    );
+    eprintln!();
+    let _ = file.flush();
+    match result {
+        Ok(d) => {
+            let secs = t.elapsed().as_secs_f64();
+            println!(
+                "завантаження ({}): {:.1} МБ за {:.1} с ({:.1} Мбіт/с), Content-Type: {}{}",
+                d.method,
+                d.bytes as f64 / 1_048_576.0,
+                secs,
+                d.bytes as f64 * 8.0 / 1e6 / secs.max(0.001),
+                if d.content_type.is_empty() {
+                    "—"
+                } else {
+                    &d.content_type
+                },
+                if d.stopped {
+                    ", зупинено за лімітом --max-mb"
+                } else {
+                    ""
+                }
+            );
+            println!("файл: {path}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            eprintln!("завантаження: помилка: {e}");
+            ExitCode::from(5)
         }
     }
 }
