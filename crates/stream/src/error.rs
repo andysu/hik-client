@@ -63,6 +63,13 @@ pub enum StreamError {
     /// Помилка декодера.
     #[error("помилка декодування: {0}")]
     Decode(String),
+    /// Ключ розшифровки відео (код перевірки пристрою) відсутній або не підходить.
+    #[error("{0}")]
+    Key(String),
+    /// Сервер відмовив так, що повтор не допоможе (наприклад, пристрій не підключений до
+    /// ретранслятора Hik-Connect або сесія акаунта закінчилася).
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl StreamError {
@@ -146,7 +153,12 @@ impl StreamError {
     pub fn is_retryable(&self) -> bool {
         !matches!(
             self,
-            Self::Auth | Self::Forbidden | Self::NotFound | Self::Format(_)
+            Self::Auth
+                | Self::Forbidden
+                | Self::NotFound
+                | Self::Format(_)
+                | Self::Key(_)
+                | Self::Refused(_)
         )
     }
 }

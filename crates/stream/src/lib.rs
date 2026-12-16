@@ -1,10 +1,12 @@
-//! Обгортка над FFmpeg: підключення RTSP, декодування, слот останнього кадру.
+//! Обгортка над FFmpeg: підключення RTSP, елементарний потік H.265 (ретранслятор),
+//! декодування, слот останнього кадру.
 
 pub mod backoff;
 pub mod convert;
 pub mod error;
 pub mod frame;
 pub mod hw;
+pub mod nal;
 pub mod slot;
 pub mod source;
 
@@ -12,6 +14,7 @@ pub use backoff::Backoff;
 pub use convert::{ConvertError, Converter};
 pub use error::{Stage, StreamError};
 pub use frame::{ColorMatrix, ColorRange, Frame, FrameError, PixelFormat, Plane};
+pub use nal::{NalInput, NalOpener, NalStream, NalUnit};
 pub use slot::{FrameSlot, Stamped};
 pub use source::{
     Archive, Control, Source, SourceConfig, SourceEvent, SourceStats, Speed, StreamInfo,

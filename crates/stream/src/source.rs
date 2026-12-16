@@ -28,6 +28,7 @@ use crate::convert::Converter;
 use crate::error::{Stage, StreamError};
 use crate::frame::Frame;
 use crate::hw;
+use crate::nal::{AuAssembler, NalInput};
 use crate::slot::FrameSlot;
 
 /// Налаштування джерела.
@@ -66,6 +67,9 @@ pub struct SourceConfig {
     pub archive: Option<Archive>,
     /// Архів: з якого часу почати (у межах періоду); без нього — з `Archive::start`.
     pub archive_from: Option<RecTime>,
+    /// Елементарний потік H.265 замість `url` (ретранслятор Hik-Connect, Фаза 11.9.3).
+    /// Лише живе джерело: архів через ретранслятор — Фаза 11.9.5.
+    pub nal: Option<NalInput>,
 }
 
 /// Період архіву в часі реєстратора.
@@ -127,7 +131,19 @@ impl SourceConfig {
             watchdog: Duration::from_secs(10),
             archive: None,
             archive_from: None,
+            nal: None,
         }
+    }
+
+    /// Живе джерело з елементарного потоку H.265: перепідключення, апаратне декодування,
+    /// слот кадру і події — як у RTSP. `url` — лише опис для журналу.
+    pub fn nal(input: NalInput) -> Self {
+        let mut cfg = Self::new(input.0.describe());
+        cfg.live = true;
+        cfg.reconnect = true;
+        cfg.realtime = false;
+        cfg.nal = Some(input);
+        cfg
     }
 
     /// Архів: `url` — RTSP-адреса з `{start}` і `{end}` або файл. Живим джерелом не є:
@@ -691,6 +707,9 @@ impl Run<'_> {
         mut archive: Option<&mut ArchiveState>,
     ) -> Result<End, StreamError> {
         let cfg = self.config;
+        if let Some(input) = &cfg.nal {
+            return self.session_nal(input, events, backoff, was_running);
+        }
         let url = self.url(archive.as_deref());
         let rtsp = is_rtsp(&url);
         let deadline = Arc::new(Deadline {
@@ -981,6 +1000,159 @@ impl Run<'_> {
                             }
                             Delivery::PastEnd => return Ok(End::Ended),
                             Delivery::Skipped => {}
+                        }
+                    }
+                    Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
+                    Err(ffmpeg::Error::Eof) => break,
+                    Err(_) => {
+                        self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Сеанс елементарного потоку H.265: відкрити, збирати NAL у кадри, декодувати.
+    /// Кадр без контейнера: розмір відомий лише з першого декодованого кадру, тож
+    /// `Opened` надсилається перед ним.
+    fn session_nal(
+        &self,
+        input: &NalInput,
+        events: &impl Fn(SourceEvent),
+        backoff: &mut Backoff,
+        was_running: &mut bool,
+    ) -> Result<End, StreamError> {
+        let cfg = self.config;
+        let fail = |stage, e: &ffmpeg::Error| StreamError::classify(stage, e, cfg.timeout);
+        // Відкриття (запити до хмари, з'єднання з ретранслятором) перервати не можна, тож
+        // воно йде в окремому потоці: зупинка джерела не чекає на нього, результат
+        // запізнілого відкриття відкидається.
+        let (tx, rx) = mpsc::channel();
+        let opener = Arc::clone(&input.0);
+        thread::Builder::new()
+            .name("hikview-nal-open".into())
+            .spawn(move || {
+                let _ = tx.send(opener.open());
+            })
+            .map_err(|e| StreamError::Network(e.to_string()))?;
+        let mut stream = loop {
+            if self.stopped() {
+                return Ok(End::Stopped);
+            }
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(r) => break r?,
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(StreamError::Network("відкриття потоку перервано".into()));
+                }
+            }
+        };
+        if self.stopped() {
+            return Ok(End::Stopped);
+        }
+        let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::HEVC)
+            .ok_or_else(|| StreamError::Format("FFmpeg зібрано без декодера H.265".into()))?;
+        let mut codec_ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
+        if cfg.threads > 1 {
+            codec_ctx.set_threading(ffmpeg::threading::Config {
+                kind: ffmpeg::threading::Type::Frame,
+                count: cfg.threads,
+            });
+        }
+        let hw = cfg
+            .hwaccel
+            .as_deref()
+            .and_then(|wanted| hw::attach(&mut codec_ctx, wanted).ok());
+        let mut decoder = codec_ctx
+            .decoder()
+            .video()
+            .map_err(|e| fail(Stage::Open, &e))?;
+        let time_base = ffmpeg::Rational::new(1, 90_000);
+
+        let mut frame = ffmpeg::frame::Video::empty();
+        let mut sw_frame = ffmpeg::frame::Video::empty();
+        let mut converter = Converter::new();
+        let mut pacer = Pacer::new(false);
+        let mut assembler = AuAssembler::default();
+        let mut seen_key = false;
+        let mut running = false;
+        let mut opened = false;
+        let mut last_data = Instant::now();
+        let mut last_output = Instant::now();
+        loop {
+            if self.stopped() {
+                return Ok(End::Stopped);
+            }
+            let limit = if seen_key {
+                cfg.watchdog
+            } else {
+                cfg.watchdog.saturating_mul(3)
+            };
+            if last_output.elapsed() > limit {
+                return Err(StreamError::NoFrames(limit));
+            }
+            let until = Instant::now() + cfg.timeout.min(Duration::from_millis(100));
+            let Some(nal) = stream.next(until)? else {
+                if last_data.elapsed() > cfg.timeout {
+                    return Err(StreamError::Timeout(cfg.timeout));
+                }
+                continue;
+            };
+            last_data = Instant::now();
+            self.stats
+                .bytes
+                .fetch_add(nal.data.len() as u64, Ordering::Relaxed);
+            let Some(au) = assembler.push(&nal) else {
+                continue;
+            };
+            // До першого ключового кадру декодеру нема від чого відштовхнутися.
+            if !seen_key {
+                if !au.key {
+                    continue;
+                }
+                seen_key = true;
+                last_output = Instant::now();
+            }
+            let mut packet = ffmpeg::Packet::copy(&au.data);
+            packet.set_pts(i64::try_from(au.ts).ok());
+            if au.key {
+                packet.set_flags(ffmpeg::packet::Flags::KEY);
+            }
+            if decoder.send_packet(&packet).is_err() {
+                self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            loop {
+                match decoder.receive_frame(&mut frame) {
+                    Ok(()) => {
+                        last_output = Instant::now();
+                        if !opened {
+                            opened = true;
+                            events(SourceEvent::Opened(StreamInfo {
+                                width: frame.width(),
+                                height: frame.height(),
+                                codec: codec.name().to_string(),
+                                hw_device: hw.as_ref().map(|h| h.device.clone()),
+                            }));
+                        }
+                        let shown = self.deliver(
+                            &frame,
+                            &hw,
+                            &mut sw_frame,
+                            &mut converter,
+                            time_base,
+                            &mut pacer,
+                            None,
+                            &mut None,
+                            None,
+                            None,
+                        );
+                        if matches!(shown, Delivery::Shown) && !running {
+                            running = true;
+                            *was_running = true;
+                            backoff.reset();
+                            events(SourceEvent::Running);
                         }
                     }
                     Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
