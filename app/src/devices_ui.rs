@@ -8,6 +8,8 @@ use std::path::PathBuf;
 
 use hikview_core::devices::{self, DEFAULT_RTSP_PORT, Device, DeviceList};
 
+use crate::hikconnect_ui::{HcAction, HcWindow};
+
 /// Дія користувача на екрані пристроїв.
 pub enum Action {
     /// Відкрити перегляд пристрою.
@@ -30,6 +32,8 @@ pub enum Action {
         stored: Option<String>,
         token: u64,
     },
+    /// Дія у вікні Hik-Connect.
+    HikConnect(HcAction),
     /// Пароль введено у запиті перед відкриттям.
     Password {
         id: String,
@@ -87,6 +91,10 @@ pub struct Screen {
     editor: Option<Editor>,
     confirm_delete: Option<String>,
     prompt: Option<Prompt>,
+    /// Вікно Hik-Connect, якщо відкрите.
+    pub hikconnect: Option<HcWindow>,
+    /// Ідентифікатор установки для нового акаунта Hik-Connect: один на весь час роботи.
+    pub hc_feature_code: String,
     /// Пристрій, що зараз відкривається.
     pub opening: Option<String>,
     /// Модель і канали з останньої перевірки, за ідентифікатором.
@@ -115,6 +123,8 @@ impl Screen {
             editor: None,
             confirm_delete: None,
             prompt: None,
+            hikconnect: None,
+            hc_feature_code: hikview_hikconnect::new_feature_code(),
             opening: None,
             info: HashMap::new(),
             next_token: 0,
@@ -157,6 +167,29 @@ impl Screen {
                 Err(e.to_string())
             }
         }
+    }
+
+    /// Змінити список і записати файл; якщо файл не записано, список не змінюється.
+    /// Файл не переписується, якщо список не змінився.
+    pub fn update_list<R>(&mut self, f: impl FnOnce(&mut DeviceList) -> R) -> Result<R, String> {
+        let path = self.path.clone().ok_or("каталог налаштувань невідомий")?;
+        if !self.writable() {
+            return Err("файл пристроїв не прочитано, зміни не зберігаються".into());
+        }
+        let before = self.list.clone();
+        let result = f(&mut self.list);
+        if self.list == before {
+            return Ok(result);
+        }
+        if let Err(e) = self
+            .list
+            .check()
+            .and_then(|()| devices::save(&path, &self.list))
+        {
+            self.list = before;
+            return Err(e.to_string());
+        }
+        Ok(result)
     }
 
     /// Видалити пристрій зі списку і файлу.
@@ -259,12 +292,21 @@ impl Screen {
                 ui.add_space(8.0);
                 self.device_table(ui, busy, &mut actions);
                 ui.add_space(8.0);
-                if ui
-                    .add_enabled(self.writable() && !busy, egui::Button::new("Додати пристрій"))
-                    .clicked()
-                {
-                    self.open_editor(None);
-                }
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.writable() && !busy, egui::Button::new("Додати пристрій"))
+                        .clicked()
+                    {
+                        self.open_editor(None);
+                    }
+                    if ui
+                        .add_enabled(!busy, egui::Button::new("Додати з Hik-Connect"))
+                        .clicked()
+                        && self.hikconnect.is_none()
+                    {
+                        self.hikconnect = Some(HcWindow::new(&self.list, &self.hc_feature_code));
+                    }
+                });
                 if let Some(p) = &self.path {
                     ui.add_space(12.0);
                     ui.small(format!("Файл: {}", p.display()));
@@ -274,6 +316,15 @@ impl Screen {
         self.editor_window(&ctx, &mut actions);
         self.delete_window(&ctx, &mut actions);
         self.prompt_window(&ctx, &mut actions);
+        if let Some(w) = &mut self.hikconnect {
+            let mut open = true;
+            let writable = self.broken.is_none() && self.path.is_some();
+            let acts = w.draw(&ctx, &self.list, writable, &mut open);
+            actions.extend(acts.into_iter().map(Action::HikConnect));
+            if !open {
+                self.hikconnect = None;
+            }
+        }
         actions
     }
 
@@ -603,6 +654,13 @@ impl Editor {
                 let mut d = base.clone();
                 d.name = self.name.trim().to_owned();
                 d.host = self.host.trim().to_owned();
+                // Інша основна адреса — інший пристрій: запасна адреса старого сюди не
+                // переноситься, щоб пароль не пішов на чужий хост.
+                if !d.host.eq_ignore_ascii_case(&base.host) {
+                    d.remote_host = None;
+                    d.remote_http_port = None;
+                    d.remote_rtsp_port = None;
+                }
                 d.user = self.user.trim().to_owned();
                 d
             }
@@ -635,13 +693,17 @@ fn same_target(a: &Device, b: &Device) -> bool {
         && a.https == b.https
 }
 
-/// Адреса для списку: хост і порт RTSP, якщо він не стандартний.
+/// Адреса для списку: хост і порт RTSP, якщо він не стандартний; запасна адреса.
 fn address(d: &Device) -> String {
-    if d.rtsp_port == DEFAULT_RTSP_PORT {
+    let mut s = if d.rtsp_port == DEFAULT_RTSP_PORT {
         d.host.clone()
     } else {
         format!("{} (RTSP {})", d.host, d.rtsp_port)
+    };
+    if let Some(r) = &d.remote_host {
+        s.push_str(&format!(", запасна {r}"));
     }
+    s
 }
 
 #[cfg(test)]
@@ -680,14 +742,21 @@ mod tests {
         let mut e = editor();
         e.id = Some("d4".into());
         e.base = Some(base.clone());
+        // Основна адреса та сама: запасна лишається.
+        e.host = base.host.clone();
         let d = e.device().unwrap();
         assert_eq!(d.name, "Офіс");
-        assert_eq!(d.host, "10.0.0.2");
         assert_eq!(d.source, base.source);
         assert_eq!(d.serial, base.serial);
         assert_eq!(d.remote_host, base.remote_host);
         assert_eq!(d.remote_rtsp_port, Some(10554));
         assert_eq!(d.channels, base.channels);
+        // Інша основна адреса: запасну старого пристрою прибрано.
+        e.host = "10.0.0.2".into();
+        let d = e.device().unwrap();
+        assert_eq!(d.host, "10.0.0.2");
+        assert_eq!((d.remote_host, d.remote_rtsp_port), (None, None));
+        assert_eq!(d.serial, base.serial);
     }
 
     #[test]
@@ -734,6 +803,34 @@ mod tests {
         assert!(s2.broken.is_some());
         assert!(s2.store(editor().device().unwrap(), true).is_err());
         assert!(s2.list.devices.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn update_list_saves_only_valid_changes() {
+        let dir = std::env::temp_dir().join(format!("hikview-ui-upd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("devices.toml");
+        let mut s = Screen::load(Some(path.clone()));
+        // Без змін файл не створюється.
+        s.update_list(|_| ()).unwrap();
+        assert!(!path.exists());
+        let account = devices::HikConnectAccount {
+            account: "user@example.com".into(),
+            api: Some("https://api.example.com".into()),
+            feature_code: "0123456789abcdef0123456789abcdef".into(),
+        };
+        s.update_list(|l| l.hikconnect = Some(account.clone()))
+            .unwrap();
+        assert_eq!(
+            Screen::load(Some(path.clone())).list.hikconnect,
+            Some(account.clone())
+        );
+        // Неправильний акаунт не записується, список лишається як був.
+        let mut bad = account.clone();
+        bad.feature_code = "x".into();
+        assert!(s.update_list(|l| l.hikconnect = Some(bad)).is_err());
+        assert_eq!(s.list.hikconnect, Some(account));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

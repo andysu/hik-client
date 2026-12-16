@@ -1436,6 +1436,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "hikview-core",
+ "hikview-hikconnect",
  "hikview-isapi",
  "hikview-render",
  "hikview-stream",

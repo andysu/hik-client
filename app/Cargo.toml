@@ -12,6 +12,7 @@ hikview-core.workspace = true
 hikview-stream.workspace = true
 hikview-render.workspace = true
 hikview-isapi.workspace = true
+hikview-hikconnect.workspace = true
 winit.workspace = true
 wgpu.workspace = true
 egui.workspace = true

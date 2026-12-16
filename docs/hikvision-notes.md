@@ -142,4 +142,6 @@ Main `101`, 30 с: 607 з 607 кадрів апаратні, перший кад
 - Словники за серійним номером: `connectionInfos` (`localIp` — часто порожній, `netIp`, `wanIp`, `local*Port`/`net*Port` для Cmd, Http, Rtsp, Stream — зазвичай 0, `upnp`), `statusInfos` (`globalStatus`: 1 — у мережі; `optionals.httpPort`, `optionals.wanIp`), `hiddnsInfos` (`domain` — адреса хмарного сервера, не пристрою; `hiddnsHttpPort` — HTTP-порт для зовнішньої адреси; `mapping*Port` — 0 без UPnP), `wifiInfos` (`address` — локальна адреса пристрою).
 - `cameraInfos[]` верхнього рівня (`deviceSerial`, `channelNo`, `cameraName`) — лише для окремих IP-камер; канали реєстраторів API у списку не віддає, назви беруться через ISAPI.
 - Порт RTSP зовнішньої адреси у відповіді не віддається.
+- Оновлення сесії: `PUT /v3/apigateway/login` (`refreshSessionId`, `featureCode`) → `sessionInfo`. Сесія в сховищі секретів зберігається JSON-рядком разом із логіном акаунта.
+- Пристрої за NAT: локальна адреса з хмари належить мережі об'єкта, зовнішня без прокинутих портів не відповідає або відхиляє з'єднання. Відео з таких пристроїв застосунок Hik-Connect отримує через хмарний ретранслятор (VTM/VTDU) або P2P; відео на пристроях користувача зашифроване кодом перевірки. Дослідження — TODO 11.8.
 

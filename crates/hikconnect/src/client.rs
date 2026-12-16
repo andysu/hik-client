@@ -99,6 +99,39 @@ pub struct Session {
     pub expires_at: Option<u64>,
 }
 
+impl Session {
+    /// Рядок для сховища секретів ОС (JSON) з логіном акаунта, якому належить сесія.
+    pub fn to_secret(&self, account: &str) -> String {
+        serde_json::json!({
+            "account": account,
+            "base_url": self.base_url,
+            "session_id": self.session_id,
+            "refresh_id": self.refresh_id,
+            "user_id": self.user_id,
+            "expires_at": self.expires_at,
+        })
+        .to_string()
+    }
+
+    /// Сесія зі сховища для акаунта `account`; `None` — запис пошкоджений, порожній або
+    /// належить іншому акаунту.
+    pub fn from_secret(text: &str, account: &str) -> Option<Self> {
+        let v: Value = serde_json::from_str(text).ok()?;
+        let s = |k: &str| v.get(k).and_then(Value::as_str).map(str::to_owned);
+        if !s("account").is_some_and(|a| a.trim().eq_ignore_ascii_case(account.trim())) {
+            return None;
+        }
+        let session_id = s("session_id").filter(|x| !x.is_empty())?;
+        Some(Self {
+            base_url: s("base_url").filter(|x| !x.is_empty())?,
+            session_id,
+            refresh_id: s("refresh_id").unwrap_or_default(),
+            user_id: s("user_id").unwrap_or_default(),
+            expires_at: v.get("expires_at").and_then(Value::as_u64),
+        })
+    }
+}
+
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session")
@@ -615,6 +648,22 @@ mod tests {
         let text = format!("{s:?}");
         assert!(!text.contains("secret"));
         assert!(!text.contains("user-12"));
+    }
+
+    #[test]
+    fn session_secret_round_trip() {
+        let s = Session {
+            base_url: "https://apiieu.hik-connect.com".into(),
+            session_id: "a".into(),
+            refresh_id: "b".into(),
+            user_id: "c".into(),
+            expires_at: Some(5),
+        };
+        let text = s.to_secret("User@example.com");
+        assert_eq!(Session::from_secret(&text, "user@example.com"), Some(s));
+        assert_eq!(Session::from_secret(&text, "other@example.com"), None);
+        assert_eq!(Session::from_secret("{}", "user@example.com"), None);
+        assert_eq!(Session::from_secret("x", "user@example.com"), None);
     }
 
     #[test]

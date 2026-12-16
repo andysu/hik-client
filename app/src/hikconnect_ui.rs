@@ -1,0 +1,506 @@
+//! Вікно Hik-Connect на екрані пристроїв (Фаза 11.6): вхід в акаунт, список пристроїв
+//! акаунта, додавання вибраних і оновлення адрес уже доданих.
+//!
+//! Як і екран пристроїв, вікно лише малює і збирає дії; вхід і список виконуються у
+//! фоновому потоці `main.rs`, а результат повертається методами `done`/`failed`.
+
+use std::collections::HashSet;
+
+use hikview_core::devices::DeviceList;
+use hikview_hikconnect::{Device as CloudDevice, sync};
+
+/// Дія у вікні.
+pub enum HcAction {
+    /// Увійти (або оновити список зі збереженими даними, якщо `password` — `None`).
+    Sync {
+        /// Номер запиту: результат застосовується, лише якщо вікно чекає саме на нього.
+        token: u64,
+        account: String,
+        feature_code: String,
+        api: Option<String>,
+        password: Option<String>,
+        code: Option<String>,
+        remember: bool,
+    },
+    /// Додати вибрані пристрої акаунта до списку.
+    Add(Vec<String>),
+    /// Забути акаунт: прибрати його з файлу і пароль та сесію зі сховища.
+    Forget,
+}
+
+/// Чому вхід не вдався: від цього залежить, що показати.
+pub enum HcFailure {
+    /// Потрібен код підтвердження.
+    NeedCode(String),
+    /// Потрібен пароль (збереженого немає або сесія закінчилась).
+    NeedPassword(String),
+    Other(String),
+}
+
+pub struct HcWindow {
+    account: String,
+    password: String,
+    code: String,
+    need_code: bool,
+    remember: bool,
+    /// Ідентифікатор установки: зі збереженого акаунта або новий (тоді записується у файл
+    /// разом з акаунтом після першого вдалого входу).
+    feature_code: String,
+    api: Option<String>,
+    /// Акаунт збережено у файлі: можна спробувати без пароля (збережені сесія чи пароль).
+    saved: bool,
+    busy: bool,
+    /// Запит, на результат якого чекає вікно.
+    pending: Option<u64>,
+    next_token: u64,
+    error: Option<String>,
+    /// Пристрої акаунта після входу.
+    cloud: Option<Vec<CloudDevice>>,
+    selected: HashSet<String>,
+    note: Option<String>,
+}
+
+impl HcWindow {
+    /// Вікно для акаунта з файлу пристроїв або порожня форма входу. `feature_code` —
+    /// ідентифікатор установки для нового акаунта (один на весь час роботи застосунку:
+    /// код підтвердження сервер прив'язує до нього).
+    pub fn new(list: &DeviceList, feature_code: &str) -> Self {
+        let saved = list.hikconnect.as_ref();
+        Self {
+            account: saved.map(|a| a.account.clone()).unwrap_or_default(),
+            password: String::new(),
+            code: String::new(),
+            need_code: false,
+            remember: true,
+            feature_code: saved
+                .map(|a| a.feature_code.clone())
+                .unwrap_or_else(|| feature_code.to_owned()),
+            api: saved.and_then(|a| a.api.clone()),
+            saved: saved.is_some(),
+            busy: false,
+            pending: None,
+            next_token: 0,
+            error: None,
+            cloud: None,
+            selected: HashSet::new(),
+            note: None,
+        }
+    }
+
+    /// Дія входу з даними форми, або `None`, якщо форма неповна (тоді показано помилку).
+    fn sync_action(&mut self) -> Option<HcAction> {
+        let account = self.account.trim().to_owned();
+        if account.is_empty() {
+            self.error = Some("введіть логін акаунта (e-mail або телефон)".into());
+            return None;
+        }
+        let password = Some(self.password.clone()).filter(|p| !p.is_empty());
+        if password.is_none() && !self.saved {
+            self.error = Some("введіть пароль акаунта".into());
+            return None;
+        }
+        self.busy = true;
+        self.next_token += 1;
+        self.pending = Some(self.next_token);
+        self.error = None;
+        self.note = None;
+        Some(HcAction::Sync {
+            token: self.next_token,
+            account,
+            feature_code: self.feature_code.clone(),
+            api: self.api.clone(),
+            password,
+            code: Some(self.code.trim().to_owned()).filter(|c| !c.is_empty()),
+            remember: self.remember,
+        })
+    }
+
+    /// Пристрої акаунта після входу.
+    pub fn cloud(&self) -> Option<&[CloudDevice]> {
+        self.cloud.as_deref()
+    }
+
+    /// Чи чекає вікно на результат запиту `token`.
+    pub fn waits_for(&self, token: u64) -> bool {
+        self.pending == Some(token)
+    }
+
+    /// Вхід вдався: список пристроїв акаунта. `note` — підсумок оновлення адрес.
+    pub fn done(&mut self, api: String, devices: Vec<CloudDevice>, note: Option<String>) {
+        self.busy = false;
+        self.pending = None;
+        self.saved = true;
+        self.api = Some(api);
+        self.password.clear();
+        self.code.clear();
+        self.need_code = false;
+        self.error = None;
+        self.note = note;
+        self.selected
+            .retain(|s| devices.iter().any(|d| &d.serial == s));
+        self.cloud = Some(devices);
+    }
+
+    pub fn failed(&mut self, failure: HcFailure) {
+        self.busy = false;
+        self.pending = None;
+        let text = match failure {
+            HcFailure::NeedCode(t) => {
+                self.need_code = true;
+                t
+            }
+            HcFailure::NeedPassword(t) => {
+                self.cloud = None;
+                t
+            }
+            HcFailure::Other(t) => t,
+        };
+        self.error = Some(text);
+    }
+
+    pub fn set_note(&mut self, note: String, error: bool) {
+        if error {
+            self.error = Some(note);
+        } else {
+            self.note = Some(note);
+            self.selected.clear();
+        }
+    }
+
+    /// Намалювати вікно. `false` у `open` — користувач закрив вікно.
+    pub fn draw(
+        &mut self,
+        ctx: &egui::Context,
+        list: &DeviceList,
+        writable: bool,
+        open: &mut bool,
+    ) -> Vec<HcAction> {
+        let mut actions = Vec::new();
+        let mut close = false;
+        egui::Window::new("Hik-Connect")
+            .collapsible(false)
+            .resizable(true)
+            .default_width(720.0)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                if self.cloud.is_some() {
+                    self.devices_view(ui, list, writable, &mut actions);
+                } else {
+                    self.login_view(ui, &mut actions);
+                }
+                if let Some(e) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                }
+                if let Some(n) = &self.note {
+                    ui.label(n);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if self.busy {
+                        ui.spinner();
+                    }
+                    if ui.button("Закрити").clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            *open = false;
+        }
+        actions
+    }
+
+    fn login_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<HcAction>) {
+        ui.label(
+            "Вхід в акаунт Hik-Connect, щоб додати його пристрої. Відео йде напряму з \
+             пристрою, тож він має бути доступний з цього комп'ютера: у тій самій мережі \
+             або через прокинутий порт.",
+        );
+        ui.add_space(6.0);
+        let mut submit = false;
+        egui::Grid::new("hc_login")
+            .num_columns(2)
+            .spacing([12.0, 8.0])
+            .show(ui, |ui| {
+                ui.label("Логін");
+                ui.add_enabled(
+                    !self.busy,
+                    egui::TextEdit::singleline(&mut self.account).desired_width(260.0),
+                );
+                ui.end_row();
+                ui.label("Пароль");
+                let hint = if self.saved {
+                    "порожньо — збережений"
+                } else {
+                    ""
+                };
+                let r = ui.add_enabled(
+                    !self.busy,
+                    egui::TextEdit::singleline(&mut self.password)
+                        .password(true)
+                        .hint_text(hint)
+                        .desired_width(260.0),
+                );
+                submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                ui.end_row();
+                if self.need_code {
+                    ui.label("Код підтвердження");
+                    let r = ui.add_enabled(
+                        !self.busy,
+                        egui::TextEdit::singleline(&mut self.code).desired_width(120.0),
+                    );
+                    submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    ui.end_row();
+                }
+            });
+        ui.checkbox(
+            &mut self.remember,
+            "Зберегти пароль акаунта в сховищі паролів",
+        );
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            submit |= ui
+                .add_enabled(!self.busy, egui::Button::new("Увійти"))
+                .clicked();
+            if self.saved
+                && ui
+                    .add_enabled(!self.busy, egui::Button::new("Забути акаунт"))
+                    .clicked()
+            {
+                actions.push(HcAction::Forget);
+            }
+        });
+        if submit
+            && !self.busy
+            && let Some(a) = self.sync_action()
+        {
+            actions.push(a);
+        }
+    }
+
+    fn devices_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        list: &DeviceList,
+        writable: bool,
+        actions: &mut Vec<HcAction>,
+    ) {
+        let devices = self.cloud.as_deref().unwrap_or_default();
+        ui.label(format!(
+            "Акаунт {}: пристроїв {}. Позначте ті, що треба додати.",
+            self.account,
+            devices.len()
+        ));
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .max_height(360.0)
+            .show(ui, |ui| {
+                egui::Grid::new("hc_devices")
+                    .num_columns(6)
+                    .striped(true)
+                    .spacing([12.0, 6.0])
+                    .show(ui, |ui| {
+                        ui.label("");
+                        ui.strong("Назва");
+                        ui.strong("Пристрій");
+                        ui.strong("Стан");
+                        ui.strong("Локальна адреса");
+                        ui.strong("Зовнішня адреса");
+                        ui.end_row();
+                        for d in devices {
+                            let added = sync::find(list, &d.serial).is_some();
+                            if added {
+                                ui.label("додано");
+                            } else {
+                                let mut on = self.selected.contains(&d.serial);
+                                let enabled = writable && !self.busy && has_address(d);
+                                if ui
+                                    .add_enabled(enabled, egui::Checkbox::new(&mut on, ""))
+                                    .changed()
+                                {
+                                    if on {
+                                        self.selected.insert(d.serial.clone());
+                                    } else {
+                                        self.selected.remove(&d.serial);
+                                    }
+                                }
+                            }
+                            ui.label(sync::display_name(d));
+                            ui.label(if d.device_type.is_empty() {
+                                "—"
+                            } else {
+                                &d.device_type
+                            });
+                            ui.label(match d.online {
+                                Some(true) => "у мережі",
+                                Some(false) => "не в мережі",
+                                None => "—",
+                            });
+                            ui.label(or_dash(&d.local.host));
+                            ui.label(match (&d.net.host, d.net.http_port) {
+                                (h, _) if h.is_empty() => "—".to_owned(),
+                                (h, Some(p)) => format!("{h} (ISAPI {p})"),
+                                (h, None) => h.clone(),
+                            });
+                            ui.end_row();
+                        }
+                    });
+            });
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            let n = self.selected.len();
+            if ui
+                .add_enabled(
+                    writable && !self.busy && n > 0,
+                    egui::Button::new(format!("Додати вибрані ({n})")),
+                )
+                .clicked()
+            {
+                actions.push(HcAction::Add(self.selected.iter().cloned().collect()));
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Оновити список"))
+                .clicked()
+                && let Some(a) = self.sync_action()
+            {
+                actions.push(a);
+            }
+            if ui
+                .add_enabled(!self.busy, egui::Button::new("Вийти з акаунта"))
+                .clicked()
+            {
+                actions.push(HcAction::Forget);
+            }
+        });
+        if !writable {
+            ui.colored_label(
+                ui.visuals().error_fg_color,
+                "Файл пристроїв не прочитано: додавати пристрої не можна.",
+            );
+        }
+    }
+
+    /// Акаунт забуто: порожня форма входу; запит, що ще виконується, відкидається.
+    pub fn forgotten(&mut self, feature_code: &str) {
+        let next_token = self.next_token;
+        *self = Self::new(&DeviceList::default(), feature_code);
+        self.next_token = next_token;
+        self.note = Some("Акаунт забуто. Додані пристрої лишились у списку.".into());
+    }
+}
+
+fn has_address(d: &CloudDevice) -> bool {
+    !d.local.is_empty() || !d.net.is_empty() || !d.ddns.is_empty()
+}
+
+fn or_dash(s: &str) -> &str {
+    if s.is_empty() { "—" } else { s }
+}
+
+/// Текст підсумку синхронізації для людини.
+pub fn report_text(r: &sync::Report, list: &DeviceList) -> Option<String> {
+    let names = |ids: &[String]| {
+        ids.iter()
+            .map(|id| list.get(id).map_or(id.as_str(), |d| d.name.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut parts = Vec::new();
+    if !r.added.is_empty() {
+        parts.push(format!("Додано: {}.", names(&r.added)));
+    }
+    if !r.updated.is_empty() {
+        parts.push(format!("Оновлено адреси: {}.", names(&r.updated)));
+    }
+    if !r.skipped.is_empty() {
+        parts.push(format!(
+            "Без правильної адреси, не додано чи не оновлено: {}.",
+            r.skipped.join(", ")
+        ));
+    }
+    if !r.missing.is_empty() {
+        parts.push(format!(
+            "Немає в акаунті (лишаються в списку): {}.",
+            names(&r.missing)
+        ));
+    }
+    (!parts.is_empty()).then(|| parts.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hikview_core::devices::{Device, HikConnectAccount, Source};
+
+    #[test]
+    fn form_needs_account_and_password_unless_saved() {
+        let mut w = HcWindow::new(&DeviceList::default(), "f".repeat(32).as_str());
+        assert_eq!(w.feature_code, "f".repeat(32));
+        assert!(w.sync_action().is_none());
+        w.account = "user@example.com".into();
+        assert!(w.sync_action().is_none());
+        assert!(!w.busy);
+        w.password = "secret".into();
+        let Some(HcAction::Sync {
+            password,
+            code,
+            token,
+            ..
+        }) = w.sync_action()
+        else {
+            panic!("очікувався вхід");
+        };
+        assert_eq!((password.as_deref(), code), (Some("secret"), None));
+        assert!(w.busy && w.waits_for(token));
+        // Новий запит замінює попередній: результат старого не застосовується.
+        let Some(HcAction::Sync { token: t2, .. }) = w.sync_action() else {
+            panic!("очікувався вхід");
+        };
+        assert!(!w.waits_for(token) && w.waits_for(t2));
+        w.forgotten("e".repeat(32).as_str());
+        assert!(!w.waits_for(t2));
+        assert_eq!(w.feature_code, "e".repeat(32));
+
+        let list = DeviceList {
+            hikconnect: Some(HikConnectAccount {
+                account: "user@example.com".into(),
+                api: Some("https://apiieu.hik-connect.com".into()),
+                feature_code: "0123456789abcdef0123456789abcdef".into(),
+            }),
+            ..DeviceList::default()
+        };
+        let mut w = HcWindow::new(&list, "f".repeat(32).as_str());
+        assert_eq!(w.feature_code, "0123456789abcdef0123456789abcdef");
+        // Збережений акаунт: можна без пароля.
+        let Some(HcAction::Sync { password, api, .. }) = w.sync_action() else {
+            panic!("очікувався вхід");
+        };
+        assert_eq!(password, None);
+        assert_eq!(api.as_deref(), Some("https://apiieu.hik-connect.com"));
+        // Після входу пароль і код у формі стираються.
+        w.password = "secret".into();
+        w.code = "123456".into();
+        w.done("https://apiieu.hik-connect.com".into(), Vec::new(), None);
+        assert!(w.password.is_empty() && w.code.is_empty() && !w.busy);
+    }
+
+    #[test]
+    fn report_names_devices() {
+        let mut list = DeviceList::default();
+        let mut d = Device::new("d1", "Склад", "10.0.0.5", "admin");
+        d.source = Source::Hikconnect;
+        d.serial = Some("SN-1".into());
+        list.upsert(d).unwrap();
+        let r = sync::Report {
+            added: vec!["d1".into()],
+            updated: Vec::new(),
+            missing: vec!["d1".into()],
+            skipped: vec!["*****1234".into()],
+        };
+        let t = report_text(&r, &list).unwrap();
+        assert!(t.contains("Додано: Склад."), "{t}");
+        assert!(t.contains("*****1234"), "{t}");
+        assert!(t.contains("Немає в акаунті"), "{t}");
+        assert_eq!(report_text(&sync::Report::default(), &list), None);
+    }
+}

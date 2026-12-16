@@ -10,6 +10,7 @@ mod args;
 mod devices_ui;
 mod gpu;
 mod grid;
+mod hikconnect_ui;
 mod recorder;
 mod secrets;
 mod tile;
@@ -145,6 +146,116 @@ enum DevEvent {
         name: String,
         result: Result<(), String>,
     },
+    /// Вхід в акаунт Hik-Connect і список його пристроїв.
+    HikConnect(Box<HcEvent>),
+}
+
+/// Результат входу в Hik-Connect (фоновий потік).
+enum HcEvent {
+    Synced {
+        token: u64,
+        account: String,
+        feature_code: String,
+        session: hikview_hikconnect::Session,
+        devices: Vec<hikview_hikconnect::Device>,
+        /// Пароль, введений у вікні (не зі сховища), і чи зберігати його.
+        typed_password: Option<(String, bool)>,
+    },
+    Failed(u64, hikconnect_ui::HcFailure),
+}
+
+/// Запит входу в Hik-Connect: дані форми і збережені сесія та пароль.
+struct HcRequest {
+    token: u64,
+    account: String,
+    feature_code: String,
+    api: Option<String>,
+    password: Option<String>,
+    code: Option<String>,
+    remember: bool,
+    stored_session: Option<hikview_hikconnect::Session>,
+    stored_password: Option<String>,
+    /// Сховище секретів недоступне: чому немає збережених сесії і пароля.
+    store_error: Option<String>,
+}
+
+/// Увійти і отримати пристрої акаунта: введений пароль, інакше збережена сесія (з
+/// оновленням), інакше збережений пароль.
+fn hikconnect_sync(req: HcRequest) -> HcEvent {
+    use hikconnect_ui::HcFailure;
+    use hikview_hikconnect::{Client, Config, HikConnectError as E};
+    let mut cfg = Config::new(req.feature_code.clone());
+    if let Some(api) = &req.api {
+        // Недовірену адресу з файлу не беремо: вхід піде на типовий сервер.
+        let _ = cfg.set_saved_api(api);
+    }
+    let token = req.token;
+    let client = match Client::new(cfg) {
+        Ok(c) => c,
+        Err(e) => return HcEvent::Failed(token, HcFailure::Other(e.to_string())),
+    };
+    let fail = |e: E, typed: bool| {
+        HcEvent::Failed(
+            token,
+            match e {
+                E::VerificationRequired => HcFailure::NeedCode(
+                    "Hik-Connect надіслав код підтвердження (SMS або e-mail): введіть його і \
+                 натисніть «Увійти»."
+                        .into(),
+                ),
+                E::WrongCredentials if !typed => HcFailure::NeedPassword(
+                    "Збережений пароль акаунта не підходить: введіть пароль.".into(),
+                ),
+                E::WrongCredentials => HcFailure::NeedPassword(e.to_string()),
+                e => HcFailure::Other(e.to_string()),
+            },
+        )
+    };
+    let synced = |session, devices, typed_password| HcEvent::Synced {
+        token,
+        account: req.account.clone(),
+        feature_code: req.feature_code.clone(),
+        session,
+        devices,
+        typed_password,
+    };
+    if let Some(p) = &req.password {
+        let session = match client.login(&req.account, p, req.code.as_deref()) {
+            Ok(s) => s,
+            Err(e) => return fail(e, true),
+        };
+        return match client.devices(&session) {
+            Ok(d) => synced(session, d, Some((p.clone(), req.remember))),
+            Err(e) => fail(e, true),
+        };
+    }
+    if let Some(mut session) = req.stored_session {
+        match client.devices(&session) {
+            Ok(d) => return synced(session, d, None),
+            Err(E::SessionExpired) => {
+                if client.refresh(&mut session).is_ok()
+                    && let Ok(d) = client.devices(&session)
+                {
+                    return synced(session, d, None);
+                }
+            }
+            Err(e) => return fail(e, false),
+        }
+    }
+    let Some(p) = req.stored_password else {
+        let text = match req.store_error {
+            Some(e) => format!("Сховище паролів недоступне ({e}): введіть пароль акаунта."),
+            None => "Сесія закінчилась, пароль акаунта не збережено: введіть пароль.".into(),
+        };
+        return HcEvent::Failed(token, HcFailure::NeedPassword(text));
+    };
+    match client.login(&req.account, &p, req.code.as_deref()) {
+        Ok(session) => match client.devices(&session) {
+            Ok(d) => synced(session, d, None),
+            Err(e) => fail(e, false),
+        },
+        Err(e) => fail(e, false),
+    }
 }
 
 /// Що робити з паролем, введеним у запиті, після вдалого відкриття.
@@ -2395,6 +2506,7 @@ impl App {
                 }
                 Err(m) => screen.set_status(format!("Не видалено: {m}"), true),
             },
+            devices_ui::Action::HikConnect(a) => self.hikconnect_action(a),
             devices_ui::Action::Check {
                 device,
                 password,
@@ -2428,6 +2540,194 @@ impl App {
         self.redraw_window();
     }
 
+    fn hikconnect_action(&mut self, action: hikconnect_ui::HcAction) {
+        use hikconnect_ui::{HcAction, HcFailure};
+        let Some(screen) = self.devices.as_mut() else {
+            return;
+        };
+        match action {
+            HcAction::Sync {
+                token,
+                account,
+                feature_code,
+                api,
+                password,
+                code,
+                remember,
+            } => {
+                // Збережені сесію і пароль беремо лише для того самого акаунта.
+                let same = screen
+                    .list
+                    .hikconnect
+                    .as_ref()
+                    .is_some_and(|a| a.account.eq_ignore_ascii_case(&account));
+                if password.is_none() && !same {
+                    if let Some(w) = screen.hikconnect.as_mut().filter(|w| w.waits_for(token)) {
+                        w.failed(HcFailure::NeedPassword("Введіть пароль акаунта.".into()));
+                    }
+                    return;
+                }
+                let api = if same { api } else { None };
+                self.secret_job(move |passwords, proxy| {
+                    let mut store_error = None;
+                    let (stored_session, stored_password) = if same && password.is_none() {
+                        let mut get = |k| match passwords.lookup(k) {
+                            secrets::Lookup::Found(v) => Some(v),
+                            secrets::Lookup::Missing => None,
+                            secrets::Lookup::Unavailable(e) => {
+                                store_error = Some(e.to_string());
+                                None
+                            }
+                        };
+                        let session = get(secrets::HIKCONNECT_SESSION)
+                            .and_then(|s| hikview_hikconnect::Session::from_secret(&s, &account));
+                        (session, get(secrets::HIKCONNECT_PASSWORD))
+                    } else {
+                        (None, None)
+                    };
+                    let req = HcRequest {
+                        token,
+                        account,
+                        feature_code,
+                        api,
+                        password,
+                        code,
+                        remember,
+                        stored_session,
+                        stored_password,
+                        store_error,
+                    };
+                    let proxy = proxy.clone();
+                    std::thread::spawn(move || {
+                        let event = hikconnect_sync(req);
+                        let _ = proxy
+                            .send_event(UserEvent::Devices(DevEvent::HikConnect(Box::new(event))));
+                    });
+                });
+            }
+            HcAction::Add(serials) => {
+                let Some(cloud) = screen
+                    .hikconnect
+                    .as_ref()
+                    .and_then(|w| w.cloud().map(<[_]>::to_vec))
+                else {
+                    return;
+                };
+                let refs: Vec<&str> = serials.iter().map(String::as_str).collect();
+                let result =
+                    screen.update_list(|l| hikview_hikconnect::sync::apply(l, &cloud, &refs));
+                let note = match &result {
+                    Ok(r) => (
+                        hikconnect_ui::report_text(r, &screen.list)
+                            .unwrap_or_else(|| "Нічого не додано.".into()),
+                        false,
+                    ),
+                    Err(m) => (format!("Не додано: {m}"), true),
+                };
+                if let Some(w) = &mut screen.hikconnect {
+                    w.set_note(note.0, note.1);
+                }
+            }
+            HcAction::Forget => {
+                let result = screen.update_list(|l| l.hikconnect = None);
+                self.secret_job(|passwords, _| {
+                    let _ = passwords.remove(secrets::HIKCONNECT_SESSION);
+                    let _ = passwords.remove(secrets::HIKCONNECT_PASSWORD);
+                });
+                let Some(screen) = self.devices.as_mut() else {
+                    return;
+                };
+                let code = screen.hc_feature_code.clone();
+                if let Some(w) = &mut screen.hikconnect {
+                    w.forgotten(&code);
+                    if let Err(m) = result {
+                        w.set_note(format!("Акаунт не прибрано з файлу: {m}"), true);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Вхід у Hik-Connect завершено: записати акаунт, оновити адреси доданих пристроїв,
+    /// показати список, зберегти сесію і пароль. Результат застосовується лише тоді, коли
+    /// вікно, що його запросило, ще відкрите і чекає саме на нього: після закриття вікна,
+    /// «Забути акаунт» чи нового запиту він відкидається разом із сесією і паролем.
+    fn hikconnect_event(&mut self, event: HcEvent) {
+        let Some(screen) = self.devices.as_mut().or(self.devices_hidden.as_mut()) else {
+            return;
+        };
+        let token = match &event {
+            HcEvent::Synced { token, .. } | HcEvent::Failed(token, _) => *token,
+        };
+        if !screen
+            .hikconnect
+            .as_ref()
+            .is_some_and(|w| w.waits_for(token))
+        {
+            return;
+        }
+        match event {
+            HcEvent::Failed(_, f) => {
+                if let Some(w) = &mut screen.hikconnect {
+                    w.failed(f);
+                }
+            }
+            HcEvent::Synced {
+                token: _,
+                account,
+                feature_code,
+                session,
+                devices,
+                typed_password,
+            } => {
+                let api = session.base_url.clone();
+                let record = hikview_core::devices::HikConnectAccount {
+                    account: account.clone(),
+                    api: Some(api.clone()),
+                    feature_code,
+                };
+                let result = screen.update_list(|l| {
+                    l.hikconnect = Some(record);
+                    hikview_hikconnect::sync::apply(l, &devices, &[])
+                });
+                let (note, error) = match &result {
+                    Ok(r) => (hikconnect_ui::report_text(r, &screen.list), None),
+                    Err(m) => (None, Some(format!("Акаунт не записано у файл: {m}"))),
+                };
+                let written = error.is_none();
+                if let Some(w) = &mut screen.hikconnect {
+                    w.done(api, devices, note);
+                    if let Some(e) = error {
+                        w.set_note(e, true);
+                    }
+                }
+                // Акаунт не записано у файл: сесію і пароль не зберігаємо, інакше вони
+                // лишились би поруч із логіном іншого акаунта.
+                if !written {
+                    return;
+                }
+                let secret = session.to_secret(&account);
+                self.secret_job(move |passwords, proxy| {
+                    let _ = passwords.save(secrets::HIKCONNECT_SESSION, &secret);
+                    match typed_password {
+                        Some((p, true)) => {
+                            let saved = passwords.save(secrets::HIKCONNECT_PASSWORD, &p);
+                            let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
+                                saved,
+                                name: "акаунт Hik-Connect".into(),
+                            }));
+                        }
+                        Some((p, false)) => {
+                            let _ = passwords.remove(secrets::HIKCONNECT_PASSWORD);
+                            passwords.remember_for_session(secrets::HIKCONNECT_PASSWORD, &p);
+                        }
+                        None => {}
+                    }
+                });
+            }
+        }
+    }
+
     /// Відкрити пристрій: пароль (переданий або зі сховища), опитування ISAPI у фоні.
     fn open_device(&mut self, id: String, password: Option<String>, remember: Remember) {
         let Some(screen) = self.devices.as_mut() else {
@@ -2443,6 +2743,8 @@ impl App {
                 return;
             }
         };
+        // Запасна (зовнішня) адреса: якщо основна не відповідає.
+        let fallback = device.remote().and_then(|d| args::for_device(&d).ok());
         screen.status = None;
         screen.opening = Some(id.clone());
         self.secret_job(move |passwords, proxy| {
@@ -2469,7 +2771,20 @@ impl App {
             };
             let proxy = proxy.clone();
             std::thread::spawn(move || {
-                let event = query_device(id, args, password, remember);
+                let event = match query_device(id, args, password.clone(), remember) {
+                    DevEvent::Unreachable { id, message } if fallback.is_some() => {
+                        let args = fallback.expect("перевірено вище");
+                        eprintln!("основна адреса не відповідає ({message}); запасна адреса");
+                        match query_device(id, args, password, remember) {
+                            DevEvent::Unreachable { id, message: m2 } => DevEvent::Unreachable {
+                                id,
+                                message: format!("{message}; запасна адреса: {m2}"),
+                            },
+                            other => other,
+                        }
+                    }
+                    other => other,
+                };
                 let _ = proxy.send_event(UserEvent::Devices(event));
             });
         });
@@ -2571,6 +2886,7 @@ impl App {
                     screen.set_status(format!("«{name}» не відповідає: {message}"), true);
                 }
             }
+            DevEvent::HikConnect(e) => self.hikconnect_event(*e),
             DevEvent::Checked { token, id, result } => {
                 if let Some(screen) = self.devices.as_mut().or(self.devices_hidden.as_mut()) {
                     screen.check_done(token, id.as_deref(), result);

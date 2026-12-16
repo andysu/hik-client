@@ -43,10 +43,8 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// Запис пароля акаунта Hik-Connect (не пристрою; ідентифікатори пристроїв «/» не містять).
-#[cfg_attr(not(test), expect(dead_code, reason = "екран Hik-Connect — етап 11.6"))]
 pub const HIKCONNECT_PASSWORD: &str = "hikconnect/password";
 /// Запис сесії Hik-Connect (ідентифікатори сесії, щоб не входити на кожному запуску).
-#[cfg_attr(not(test), expect(dead_code, reason = "екран Hik-Connect — етап 11.6"))]
 pub const HIKCONNECT_SESSION: &str = "hikconnect/session";
 
 /// Ім'я запису в сховищі: для пристрою — `device/<id>`, записи з «/» — як є.
