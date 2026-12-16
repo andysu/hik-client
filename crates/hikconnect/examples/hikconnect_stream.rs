@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hikview_hikconnect::hevc;
 use hikview_hikconnect::ps;
+use hikview_hikconnect::relay;
 use hikview_hikconnect::vtm::{self, LiveUrl, Transport, channel, code};
 use hikview_hikconnect::{Client, Config, HikConnectError, Value, mask_tail, new_feature_code};
 
@@ -644,24 +645,6 @@ fn report_records(root: &Value) -> Vec<(String, String)> {
     out
 }
 
-/// Значення кодів відмови з довідника кодів помилок EZVIZ (не перевірено для Hik-Connect).
-fn result_hint(code: u64) -> &'static str {
-    match code {
-        5402 => " (немає запису за цей час)",
-        5404 => " (пристрій не підключений до ретранслятора)",
-        5405 => " (ретранслятор не дочекався відповіді пристрою)",
-        5406 => " (токен VTDU недійсний)",
-        5409 => " (на пристрої ввімкнено захист приватності)",
-        5411 => " (немає прав для токена)",
-        5415 => " (неправильний канал)",
-        5451 => " (пристрій не підтримує цей потік)",
-        5452 | 5458 => " (пристрій не зміг з'єднатися з ретранслятором)",
-        5454 | 5455 | 5457 => " (час з'єднання пристрою з ретранслятором вичерпано)",
-        5456 => " (камера каналу недоступна; трапляється на порожніх каналах)",
-        _ => "",
-    }
-}
-
 /// Записати пакет із довжиною (4 байти, big-endian): межі пакетів зберігаються.
 fn write_framed(f: &mut std::fs::File, body: &[u8]) -> std::io::Result<()> {
     f.write_all(&(body.len() as u32).to_be_bytes())?;
@@ -692,7 +675,7 @@ fn capture(
     if let Some(r) = info.result.filter(|&r| r != 0) {
         return Err(format!(
             "сервер відмовив у потоці: код {r}{}, перенаправлень {redirects}",
-            result_hint(r)
+            relay::result_hint(r)
         ));
     }
     println!(
@@ -954,8 +937,8 @@ mod tests {
         assert_eq!(pct(&mut [], 0.5), "—");
         assert_eq!(mask_name("camera 11@ABCDEFGH"), "camera 11@****EFGH");
         assert_eq!(mask_name("01"), "01");
-        assert!(result_hint(5404).contains("не підключений"));
-        assert_eq!(result_hint(1), "");
+        assert!(relay::result_hint(5404).contains("не підключений"));
+        assert_eq!(relay::result_hint(1), "");
         let root: Value = serde_json::json!({
             "meta": {"code": 200},
             "data": {"records": [

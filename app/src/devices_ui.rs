@@ -32,6 +32,10 @@ pub enum Action {
         /// Пристрій, чий збережений пароль можна взяти, якщо поле пароля порожнє: лише
         /// коли адреса, порти, логін і HTTPS у формі ті самі, що й у збереженого пристрою.
         stored: Option<String>,
+        /// Перевірка за адресою (у пристрою з Hik-Connect адреси може не бути).
+        by_address: bool,
+        /// Перевірка через Hik-Connect (лише для пристроїв з Hik-Connect).
+        relay: Option<RelayCheck>,
         token: u64,
     },
     /// Дія у вікні Hik-Connect.
@@ -42,6 +46,25 @@ pub enum Action {
         password: String,
         remember: bool,
     },
+}
+
+/// Перевірка пристрою через ретранслятор Hik-Connect.
+#[derive(Clone, PartialEq, Eq)]
+pub struct RelayCheck {
+    pub serial: String,
+    /// Код з форми, ще не збережений.
+    pub code: Option<String>,
+    /// Пристрій, чий збережений код узяти, якщо поле коду порожнє.
+    pub stored_code: Option<String>,
+}
+
+impl std::fmt::Debug for RelayCheck {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayCheck")
+            .field("code", &self.code.as_ref().map(|_| "***"))
+            .field("stored_code", &self.stored_code)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Що зробити зі збереженим кодом перевірки (ключем шифрування відео) пристрою.
@@ -88,7 +111,10 @@ struct Editor {
     https: bool,
     insecure_tls: bool,
     errors: Vec<String>,
+    /// Перевірка за адресою.
     check: Check,
+    /// Перевірка через Hik-Connect.
+    relay_check: Check,
 }
 
 impl Editor {
@@ -97,6 +123,34 @@ impl Editor {
         self.base
             .as_ref()
             .is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect)
+    }
+
+    /// Що перевіряти кнопкою «Перевірити підключення»: за адресою (якщо вона є) і, для
+    /// пристроїв з Hik-Connect, через ретранслятор з кодом з форми або збереженим.
+    fn check_plan(&self, device: &Device) -> (bool, Option<RelayCheck>) {
+        let relay = self.hikconnect().then(|| {
+            let typed = self.verify.trim();
+            let (code, stored_code) = if self.verify_remove {
+                (None, None)
+            } else if !typed.is_empty() {
+                (Some(typed.to_owned()), None)
+            } else {
+                (None, self.id.clone())
+            };
+            RelayCheck {
+                serial: device.serial.clone().unwrap_or_default(),
+                code,
+                stored_code,
+            }
+        });
+        (
+            !device.host.is_empty() || device.remote_host.is_some(),
+            relay,
+        )
+    }
+
+    fn running(&self) -> bool {
+        matches!(self.check, Check::Running(_)) || matches!(self.relay_check, Check::Running(_))
     }
 
     fn verify_change(&self) -> VerifyChange {
@@ -284,6 +338,15 @@ impl Screen {
         }
     }
 
+    /// Результат перевірки через Hik-Connect.
+    pub fn relay_check_done(&mut self, token: u64, result: Result<String, String>) {
+        if let Some(e) = &mut self.editor
+            && matches!(e.relay_check, Check::Running(t) if t == token)
+        {
+            e.relay_check = Check::Done(result);
+        }
+    }
+
     /// Запам'ятати опис пристрою після вдалого відкриття.
     pub fn set_info(&mut self, id: &str, text: String) {
         self.info.insert(id.to_owned(), text);
@@ -452,6 +515,7 @@ impl Screen {
                 insecure_tls: d.insecure_tls,
                 errors: Vec::new(),
                 check: Check::Idle,
+                relay_check: Check::Idle,
             },
             None => Editor {
                 id: None,
@@ -468,15 +532,19 @@ impl Screen {
                 insecure_tls: false,
                 errors: Vec::new(),
                 check: Check::Idle,
+                relay_check: Check::Idle,
             },
         });
     }
 
     fn editor_window(&mut self, ctx: &egui::Context, actions: &mut Vec<Action>) {
+        let account = self.list.hikconnect.as_ref().map(|a| a.account.clone());
         let Some(e) = &mut self.editor else { return };
-        let title = match &e.id {
-            Some(_) => "Змінити пристрій",
-            None => "Новий пристрій",
+        let hc = e.hikconnect();
+        let title = match (&e.id, hc) {
+            (Some(_), true) => "Змінити пристрій Hik-Connect",
+            (Some(_), false) => "Змінити пристрій",
+            (None, _) => "Новий пристрій",
         };
         let mut close = false;
         egui::Window::new(title)
@@ -498,8 +566,35 @@ impl Screen {
                                 );
                                 ui.end_row();
                             };
+                        if hc {
+                            let base = e.base.as_ref();
+                            ui.label("Hik-Connect");
+                            ui.label(format!(
+                                "акаунт {}, пристрій {}",
+                                account.as_deref().unwrap_or("не додано"),
+                                hikview_hikconnect::mask_tail(
+                                    base.and_then(|d| d.serial.as_deref()).unwrap_or(""),
+                                    4
+                                )
+                            ));
+                            ui.end_row();
+                        }
                         field(ui, "Назва", &mut e.name, "Офіс");
-                        field(ui, "Адреса", &mut e.host, "IP або ім'я, без http://");
+                        if hc {
+                            field(
+                                ui,
+                                "Адреса в мережі",
+                                &mut e.host,
+                                "необов'язково: IP у локальній мережі",
+                            );
+                            if let Some(r) = e.base.as_ref().and_then(|d| d.remote_host.as_ref()) {
+                                ui.label("Зовнішня адреса");
+                                ui.label(format!("{r} (з Hik-Connect, запасна)"));
+                                ui.end_row();
+                            }
+                        } else {
+                            field(ui, "Адреса", &mut e.host, "IP або ім'я, без http://");
+                        }
                         field(ui, "Логін", &mut e.user, "admin");
                         ui.label("Пароль");
                         let hint = if e.id.is_some() {
@@ -553,24 +648,47 @@ impl Screen {
                 for err in &e.errors {
                     ui.colored_label(ui.visuals().error_fg_color, err);
                 }
-                match &e.check {
-                    Check::Idle => {}
-                    Check::Running(_) => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Перевірка підключення…");
-                        });
-                    }
-                    Check::Done(Ok(t)) => {
-                        ui.label(format!("Підключено: {t}"));
-                    }
-                    Check::Done(Err(t)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, format!("Не вдалося: {t}"));
+                // Результати перевірок: для пристрою з Hik-Connect — окремо за адресою і
+                // через Hik-Connect.
+                let rows: [(&str, &Check); 2] = if hc {
+                    [
+                        ("За адресою", &e.check),
+                        ("Через Hik-Connect", &e.relay_check),
+                    ]
+                } else {
+                    [("", &e.check), ("", &Check::Idle)]
+                };
+                for (label, check) in rows {
+                    let prefix = if label.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{label}: ")
+                    };
+                    match check {
+                        Check::Idle => {}
+                        Check::Running(_) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(format!("{prefix}перевірка…"));
+                            });
+                        }
+                        Check::Done(Ok(t)) if label.is_empty() => {
+                            ui.label(format!("Підключено: {t}"));
+                        }
+                        Check::Done(Ok(t)) => {
+                            ui.label(format!("{prefix}{t}"));
+                        }
+                        Check::Done(Err(t)) => {
+                            ui.colored_label(
+                                ui.visuals().error_fg_color,
+                                format!("{prefix}не вдалося: {t}"),
+                            );
+                        }
                     }
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let running = matches!(e.check, Check::Running(_));
+                    let running = e.running();
                     if ui
                         .add_enabled(!running, egui::Button::new("Перевірити підключення"))
                         .clicked()
@@ -579,7 +697,20 @@ impl Screen {
                             Ok(device) => {
                                 self.next_token += 1;
                                 e.errors.clear();
-                                e.check = Check::Running(self.next_token);
+                                let (by_address, relay) = e.check_plan(&device);
+                                let token = self.next_token;
+                                e.check = if by_address {
+                                    Check::Running(token)
+                                } else {
+                                    Check::Done(Err(
+                                        "адреси немає, перевіряється лише Hik-Connect".into()
+                                    ))
+                                };
+                                e.relay_check = if relay.is_some() {
+                                    Check::Running(token)
+                                } else {
+                                    Check::Idle
+                                };
                                 let stored =
                                     e.id.as_deref()
                                         .and_then(|id| self.list.get(id))
@@ -589,7 +720,9 @@ impl Screen {
                                     device,
                                     password: (!e.password.is_empty()).then(|| e.password.clone()),
                                     stored,
-                                    token: self.next_token,
+                                    by_address,
+                                    relay,
+                                    token,
                                 });
                             }
                             Err(errors) => e.errors = errors,
@@ -724,8 +857,12 @@ impl Editor {
                 d.name = self.name.trim().to_owned();
                 d.host = self.host.trim().to_owned();
                 // Інша основна адреса — інший пристрій: запасна адреса старого сюди не
-                // переноситься, щоб пароль не пішов на чужий хост.
-                if !d.host.eq_ignore_ascii_case(&base.host) {
+                // переноситься, щоб пароль не пішов на чужий хост. Пристрій з Hik-Connect без
+                // адреси в мережі (до чи після зміни) лишає запасну, отриману з хмари.
+                if !d.host.is_empty()
+                    && !base.host.is_empty()
+                    && !d.host.eq_ignore_ascii_case(&base.host)
+                {
                     d.remote_host = None;
                     d.remote_http_port = None;
                     d.remote_rtsp_port = None;
@@ -795,6 +932,7 @@ mod tests {
             insecure_tls: true,
             errors: Vec::new(),
             check: Check::Idle,
+            relay_check: Check::Idle,
         }
     }
 
@@ -828,6 +966,57 @@ mod tests {
         assert_eq!(d.host, "10.0.0.2");
         assert_eq!((d.remote_host, d.remote_rtsp_port), (None, None));
         assert_eq!(d.serial, base.serial);
+    }
+
+    #[test]
+    fn check_plan_for_hikconnect_and_local_devices() {
+        let mut e = editor();
+        let d = e.device().unwrap();
+        // Пристрій вручну: лише за адресою.
+        assert_eq!(e.check_plan(&d), (true, None));
+        let mut base = Device::new("d4", "Склад", "10.0.0.9", "admin");
+        base.source = hikview_core::devices::Source::Hikconnect;
+        base.serial = Some("SN0001".into());
+        base.remote_host = Some("203.0.113.5".into());
+        e.base = Some(base);
+        e.id = Some("d4".into());
+        e.host = String::new();
+        let d = e.device().unwrap();
+        // Без адреси в мережі запасна адреса з хмари лишається і перевіряється.
+        assert_eq!(d.remote_host.as_deref(), Some("203.0.113.5"));
+        let (by_address, relay) = e.check_plan(&d);
+        assert!(by_address);
+        assert_eq!(
+            relay,
+            Some(RelayCheck {
+                serial: "SN0001".into(),
+                code: None,
+                stored_code: Some("d4".into()),
+            })
+        );
+        // Код з форми перевіряється до збереження; «видалити код» — перевірка без коду.
+        e.verify = " ABCDEF ".into();
+        e.host = "10.0.0.9".into();
+        let d = e.device().unwrap();
+        // Збережений без адреси, тепер з адресою: запасна з хмари не губиться.
+        let mut saved = e.base.clone().unwrap();
+        saved.host = String::new();
+        e.base = Some(saved);
+        let d2 = e.device().unwrap();
+        assert_eq!(d2.remote_host.as_deref(), Some("203.0.113.5"));
+        // Без жодної адреси — лише Hik-Connect.
+        let mut bare = d2.clone();
+        bare.host = String::new();
+        bare.remote_host = None;
+        assert!(!e.check_plan(&bare).0);
+        let (by_address, relay) = e.check_plan(&d);
+        assert!(by_address);
+        let relay = relay.unwrap();
+        assert_eq!(relay.code.as_deref(), Some("ABCDEF"));
+        assert!(!format!("{relay:?}").contains("ABCDEF"));
+        e.verify_remove = true;
+        let relay = e.check_plan(&d).1.unwrap();
+        assert_eq!((relay.code, relay.stored_code), (None, None));
     }
 
     #[test]

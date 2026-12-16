@@ -1,14 +1,15 @@
 //! Клієнт Hik-Connect: вхід, список пристроїв, адреси.
 //!
 //! API хмари неофіційний: відомості — з версії застосунку на Go (гілка `main`) і відкритої
-//! бібліотеки `tomasbedrich/hikconnect`. Хмара віддає лише адреси пристроїв; відео йде
-//! напряму по RTSP, тож пристрій має бути доступний за однією з адрес.
+//! бібліотеки `tomasbedrich/hikconnect`. Хмара віддає адреси пристроїв для прямого RTSP, а
+//! для пристроїв за NAT — відео через ретранслятор VTM/VTDU (`vtm`, `relay`).
 
 mod client;
 mod device;
 mod error;
 pub mod hevc;
 pub mod ps;
+pub mod relay;
 mod shape;
 pub mod sync;
 pub mod vtm;

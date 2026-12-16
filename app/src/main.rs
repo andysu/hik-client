@@ -10,6 +10,7 @@ mod args;
 mod devices_ui;
 mod gpu;
 mod grid;
+mod hc_check;
 mod hikconnect_ui;
 mod recorder;
 mod secrets;
@@ -139,6 +140,14 @@ enum DevEvent {
     NeedPassword { id: String, reason: String },
     /// Пристрій не відповідає: перегляд не відкрито.
     Unreachable { id: String, message: String },
+    /// Результат перевірки через Hik-Connect; `session` — нова сесія акаунта (секрет для
+    /// сховища), якщо її оновлено.
+    RelayChecked {
+        token: u64,
+        result: Result<String, String>,
+        /// Акаунт, для якого отримано сесію, і сесія.
+        session: Option<(String, String)>,
+    },
     /// Пароль збережено (або лише на час роботи).
     SecretSaved {
         /// «Пароль» або «Код перевірки».
@@ -2545,9 +2554,25 @@ impl App {
                 device,
                 password,
                 stored,
+                by_address,
+                relay,
                 token,
             } => {
-                let timeout = self.args.timeout;
+                if let Some(relay) = relay {
+                    let account = screen.list.hikconnect.clone();
+                    self.relay_check(token, relay, account);
+                }
+                if !by_address {
+                    self.redraw_window();
+                    return;
+                }
+                // Поруч із перевіркою через Hik-Connect адреса перевіряється коротше: для
+                // реєстратора за NAT вона все одно не відповість.
+                let timeout = if device.source == hikview_core::devices::Source::Hikconnect {
+                    self.args.timeout.min(Duration::from_secs(3))
+                } else {
+                    self.args.timeout
+                };
                 self.secret_job(move |passwords, proxy| {
                     let password = password.or_else(|| {
                         stored.as_deref().and_then(|id| match passwords.lookup(id) {
@@ -2559,7 +2584,7 @@ impl App {
                     // Мережа — окремим потоком, щоб не затримувати чергу сховища.
                     std::thread::spawn(move || {
                         let result = match password {
-                            Some(p) => check_device(&device, &p, timeout),
+                            Some(p) => check_with_fallback(&device, &p, timeout),
                             None => Err("введіть пароль".into()),
                         };
                         let _ = proxy.send_event(UserEvent::Devices(DevEvent::Checked {
@@ -2572,6 +2597,73 @@ impl App {
             }
         }
         self.redraw_window();
+    }
+
+    /// Перевірка пристрою через ретранслятор Hik-Connect: сесія, пароль акаунта і код
+    /// перевірки зі сховища — у черзі сховища, мережа — окремим потоком.
+    fn relay_check(
+        &mut self,
+        token: u64,
+        relay: devices_ui::RelayCheck,
+        account: Option<hikview_core::devices::HikConnectAccount>,
+    ) {
+        let Some(account) = account else {
+            let _ = self
+                .proxy
+                .send_event(UserEvent::Devices(DevEvent::RelayChecked {
+                    token,
+                    result: Err("акаунт Hik-Connect не додано: увійдіть у вікні «Додати з \
+                                 Hik-Connect»"
+                        .into()),
+                    session: None,
+                }));
+            return;
+        };
+        let timeout = self.args.timeout;
+        self.secret_job(move |passwords, proxy| {
+            let mut store_error = None;
+            let mut get = |k: &str| match passwords.lookup(k) {
+                secrets::Lookup::Found(v) => Some(v),
+                secrets::Lookup::Missing => None,
+                secrets::Lookup::Unavailable(e) => {
+                    store_error = Some(e.to_string());
+                    None
+                }
+            };
+            let session = get(secrets::HIKCONNECT_SESSION)
+                .and_then(|s| hikview_hikconnect::Session::from_secret(&s, &account.account));
+            let password = get(secrets::HIKCONNECT_PASSWORD);
+            let code = relay.code.clone().or_else(|| {
+                relay
+                    .stored_code
+                    .as_deref()
+                    .and_then(|id| get(&secrets::verify_code_key(id)))
+            });
+            let name = account.account.clone();
+            let req = hc_check::Request {
+                account: account.account,
+                feature_code: account.feature_code,
+                api: account.api,
+                serial: relay.serial,
+                code,
+                session,
+                password,
+                store_error,
+            };
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                let opts = hikview_hikconnect::relay::CheckOptions {
+                    timeout,
+                    ..Default::default()
+                };
+                let out = hc_check::run(req, opts);
+                let _ = proxy.send_event(UserEvent::Devices(DevEvent::RelayChecked {
+                    token,
+                    result: out.result,
+                    session: out.session.map(|s| (name.clone(), s.to_secret(&name))),
+                }));
+            });
+        });
     }
 
     fn hikconnect_action(&mut self, action: hikconnect_ui::HcAction) {
@@ -2792,6 +2884,25 @@ impl App {
         let Some(device) = screen.list.get(&id).cloned() else {
             return;
         };
+        // Пристрій з Hik-Connect без адреси в мережі: лише запасна адреса, а без неї перегляд
+        // можливий тільки через ретранслятор (Фаза 11.9.4).
+        let device = if device.host.is_empty() {
+            match device.remote() {
+                Some(d) => d,
+                None => {
+                    screen.set_status(
+                        format!(
+                            "«{}»: адреси немає; перегляд через Hik-Connect ще не реалізовано",
+                            device.name
+                        ),
+                        true,
+                    );
+                    return;
+                }
+            }
+        } else {
+            device
+        };
         let args = match args::for_device(&device) {
             Ok(a) => a,
             Err(e) => {
@@ -2939,14 +3050,49 @@ impl App {
                     .filter(|s| s.opening.as_deref() == Some(id.as_str()))
                 {
                     screen.opening = None;
-                    let name = screen.list.get(&id).map(|d| d.name.clone()).unwrap_or(id);
-                    screen.set_status(format!("«{name}» не відповідає: {message}"), true);
+                    let device = screen.list.get(&id);
+                    let hc = device
+                        .is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect);
+                    let name = device.map(|d| d.name.clone()).unwrap_or(id);
+                    // Пристрій з Hik-Connect за NAT адресою не відповідає; відео через
+                    // ретранслятор — Фаза 11.9.4.
+                    let note = if hc {
+                        ". Перегляд через Hik-Connect (для пристроїв за NAT) ще не реалізовано; \
+                         «Змінити» → «Перевірити підключення» показує, чи доступне відео через \
+                         Hik-Connect"
+                    } else {
+                        ""
+                    };
+                    screen.set_status(
+                        format!("«{name}» не відповідає за адресою: {message}{note}"),
+                        true,
+                    );
                 }
             }
             DevEvent::HikConnect(e) => self.hikconnect_event(*e),
             DevEvent::Checked { token, id, result } => {
                 if let Some(screen) = self.devices.as_mut().or(self.devices_hidden.as_mut()) {
                     screen.check_done(token, id.as_deref(), result);
+                }
+            }
+            DevEvent::RelayChecked {
+                token,
+                result,
+                session,
+            } => {
+                let mut account = None;
+                if let Some(screen) = self.devices.as_mut().or(self.devices_hidden.as_mut()) {
+                    screen.relay_check_done(token, result);
+                    account = screen.list.hikconnect.as_ref().map(|a| a.account.clone());
+                }
+                // Сесію зберегти, лише якщо акаунт за час перевірки не забули і не змінили:
+                // інакше вона перезапише сесію іншого акаунта чи поверне забутий.
+                if let Some((name, secret)) = session
+                    && account.as_deref() == Some(name.as_str())
+                {
+                    self.secret_job(move |passwords, _| {
+                        let _ = passwords.save(secrets::HIKCONNECT_SESSION, &secret);
+                    });
                 }
             }
             DevEvent::SecretSaved { what, name, saved } => {
@@ -3111,6 +3257,31 @@ impl App {
 }
 
 /// Перевірка підключення з форми: deviceInfo і кількість каналів.
+/// Перевірити за адресою, а якщо її немає або вона не відповідає — за запасною
+/// (зовнішньою з Hik-Connect), як і відкриття пристрою.
+fn check_with_fallback(
+    device: &hikview_core::devices::Device,
+    password: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let remote = device.remote();
+    if device.host.is_empty() {
+        return match remote {
+            Some(r) => {
+                check_device(&r, password, timeout).map(|t| format!("{t} (зовнішня адреса)"))
+            }
+            None => Err("адресу не вказано".into()),
+        };
+    }
+    match (check_device(device, password, timeout), remote) {
+        (Ok(t), _) => Ok(t),
+        (Err(e), None) => Err(e),
+        (Err(e), Some(r)) => check_device(&r, password, timeout)
+            .map(|t| format!("{t} (зовнішня адреса; основна: {e})"))
+            .map_err(|e2| format!("{e}; зовнішня адреса: {e2}")),
+    }
+}
+
 fn check_device(
     device: &hikview_core::devices::Device,
     password: &str,

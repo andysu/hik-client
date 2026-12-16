@@ -14,7 +14,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::error::HikConnectError;
 
@@ -532,6 +532,14 @@ impl<S: Read + Write> Conn<S> {
     /// Наступний пакет. Тайм-аут читання сокета повертається як
     /// [`HikConnectError::Timeout`]; уже прочитані байти лишаються в буфері.
     pub fn read(&mut self) -> Result<Packet, HikConnectError> {
+        self.read_until(None)
+    }
+
+    /// Як [`Conn::read`], але не довше `until`: сервер, що надсилає пакет по байту, не
+    /// затримає виклик. Після межі — [`HikConnectError::Timeout`], прочитане лишається в
+    /// буфері. Межа перевіряється після кожного читання сокета, тож тайм-аут сокета має
+    /// бути коротким.
+    pub fn read_until(&mut self, until: Option<Instant>) -> Result<Packet, HikConnectError> {
         let mut chunk = [0u8; 16 * 1024];
         loop {
             if self.buf.len() >= HEADER_SIZE {
@@ -547,6 +555,9 @@ impl<S: Read + Write> Conn<S> {
                         body,
                     });
                 }
+            }
+            if until.is_some_and(|u| Instant::now() >= u) {
+                return Err(HikConnectError::Timeout(Duration::ZERO));
             }
             match self.io.read(&mut chunk) {
                 Ok(0) => return Err(HikConnectError::Network("сервер закрив з'єднання".into())),
@@ -641,6 +652,37 @@ pub fn open_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Сервер, що надсилає великий пакет по байту: заголовок, потім нулі без кінця.
+    struct Drip(usize);
+
+    impl Read for Drip {
+        fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
+            let header = [MAGIC, channel::STREAM, 0xff, 0xff, 0, 0, 0, 0];
+            std::thread::sleep(Duration::from_millis(1));
+            b[0] = header.get(self.0).copied().unwrap_or(0);
+            self.0 += 1;
+            Ok(1)
+        }
+    }
+
+    impl Write for Drip {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_until_stops_slow_sender() {
+        let mut c = Conn::new(Drip(0));
+        let t = Instant::now();
+        let r = c.read_until(Some(t + Duration::from_millis(50)));
+        assert!(matches!(r, Err(HikConnectError::Timeout(_))));
+        assert!(t.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn packet_round_trip() {

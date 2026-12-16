@@ -191,8 +191,11 @@ impl Device {
         } else if name != name.trim() {
             bad(Field::Name, "назва з пробілами на початку чи в кінці");
         }
+        // Пристрій з Hik-Connect може бути без адреси: відео тоді йде через ретранслятор.
+        let no_host_ok = self.source == Source::Hikconnect && self.host.is_empty();
         match check_host(&self.host) {
             Ok(()) => {}
+            Err(_) if no_host_ok => {}
             Err(m) => bad(Field::Host, m),
         }
         if let Some(h) = &self.remote_host
@@ -890,6 +893,18 @@ mod tests {
         // Файл першої версії читається.
         assert_eq!(parse(p, "version = 1\n").unwrap().version, FORMAT_VERSION);
         assert!(msg.contains("оновіть застосунок"), "{msg}");
+    }
+
+    #[test]
+    fn hikconnect_device_may_have_no_address() {
+        let mut d = device("d1");
+        d.host = String::new();
+        assert!(d.check().iter().any(|e| e.field == Field::Host));
+        d.source = Source::Hikconnect;
+        d.serial = Some("SN1".into());
+        assert!(d.check().is_empty());
+        d.host = "http://x".into();
+        assert!(d.check().iter().any(|e| e.field == Field::Host));
     }
 
     #[test]
