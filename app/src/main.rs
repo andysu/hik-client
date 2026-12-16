@@ -140,7 +140,12 @@ enum DevEvent {
     /// Пристрій не відповідає: перегляд не відкрито.
     Unreachable { id: String, message: String },
     /// Пароль збережено (або лише на час роботи).
-    SecretSaved { name: String, saved: secrets::Saved },
+    SecretSaved {
+        /// «Пароль» або «Код перевірки».
+        what: &'static str,
+        name: String,
+        saved: secrets::Saved,
+    },
     /// Пароль видалено зі сховища (або ні).
     SecretRemoved {
         name: String,
@@ -2475,17 +2480,45 @@ impl App {
                 device,
                 is_new,
                 password,
+                verify,
             } => match screen.store(device, is_new) {
                 Ok(d) => {
                     screen.saved();
                     screen.set_status(format!("Збережено «{}»", d.name), false);
-                    if let Some(p) = password {
+                    if password.is_some() || verify != devices_ui::VerifyChange::Keep {
                         self.secret_job(move |passwords, proxy| {
-                            let saved = passwords.save(&d.id, &p);
-                            let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
-                                saved,
-                                name: d.name,
-                            }));
+                            if let Some(p) = password {
+                                let saved = passwords.save(&d.id, &p);
+                                let _ =
+                                    proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
+                                        what: "Пароль",
+                                        saved,
+                                        name: d.name.clone(),
+                                    }));
+                            }
+                            let key = secrets::verify_code_key(&d.id);
+                            match verify {
+                                devices_ui::VerifyChange::Keep => {}
+                                devices_ui::VerifyChange::Set(code) => {
+                                    let saved = passwords.save(&key, &code);
+                                    let _ = proxy.send_event(UserEvent::Devices(
+                                        DevEvent::SecretSaved {
+                                            saved,
+                                            what: "Код перевірки",
+                                            name: d.name,
+                                        },
+                                    ));
+                                }
+                                devices_ui::VerifyChange::Remove => {
+                                    let result = passwords.remove(&key).map_err(|e| e.to_string());
+                                    let _ = proxy.send_event(UserEvent::Devices(
+                                        DevEvent::SecretRemoved {
+                                            result,
+                                            name: format!("{}: код перевірки", d.name),
+                                        },
+                                    ));
+                                }
+                            }
                         });
                     }
                 }
@@ -2497,7 +2530,8 @@ impl App {
                     self.ui_state.retain_devices(|id| list.get(id).is_some());
                     screen.set_status(format!("Видалено «{}»", d.name), false);
                     self.secret_job(move |passwords, proxy| {
-                        let result = passwords.remove(&d.id).map_err(|e| e.to_string());
+                        let result =
+                            secrets::remove_device(passwords, &d.id).map_err(|e| e.to_string());
                         let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretRemoved {
                             result,
                             name: d.name,
@@ -2605,7 +2639,8 @@ impl App {
                     });
                 });
             }
-            HcAction::Add(serials) => {
+            HcAction::Add(chosen) => {
+                let serials: Vec<String> = chosen.iter().map(|(s, _)| s.clone()).collect();
                 let Some(cloud) = screen
                     .hikconnect
                     .as_ref()
@@ -2624,8 +2659,28 @@ impl App {
                     ),
                     Err(m) => (format!("Не додано: {m}"), true),
                 };
+                // Коди перевірки — у сховище за ідентифікатором доданого пристрою.
+                let codes: Vec<(String, String, String)> = chosen
+                    .into_iter()
+                    .filter_map(|(serial, code)| {
+                        let d = hikview_hikconnect::sync::find(&screen.list, &serial)?;
+                        Some((d.id.clone(), d.name.clone(), code?))
+                    })
+                    .collect();
                 if let Some(w) = &mut screen.hikconnect {
                     w.set_note(note.0, note.1);
+                }
+                if result.is_ok() && !codes.is_empty() {
+                    self.secret_job(move |passwords, proxy| {
+                        for (id, name, code) in codes {
+                            let saved = passwords.save(&secrets::verify_code_key(&id), &code);
+                            let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
+                                what: "Код перевірки",
+                                name,
+                                saved,
+                            }));
+                        }
+                    });
                 }
             }
             HcAction::Forget => {
@@ -2713,6 +2768,7 @@ impl App {
                         Some((p, true)) => {
                             let saved = passwords.save(secrets::HIKCONNECT_PASSWORD, &p);
                             let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
+                                what: "Пароль",
                                 saved,
                                 name: "акаунт Hik-Connect".into(),
                             }));
@@ -2852,6 +2908,7 @@ impl App {
                         self.secret_job(move |passwords, proxy| {
                             let saved = passwords.save(&pid, &pw);
                             let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
+                                what: "Пароль",
                                 saved,
                                 name: n,
                             }));
@@ -2892,11 +2949,11 @@ impl App {
                     screen.check_done(token, id.as_deref(), result);
                 }
             }
-            DevEvent::SecretSaved { name, saved } => {
+            DevEvent::SecretSaved { what, name, saved } => {
                 let text = match saved {
                     secrets::Saved::Stored => None,
                     secrets::Saved::SessionOnly(e) => Some(format!(
-                        "Пароль «{name}» не збережено ({e}); він діятиме до закриття застосунку"
+                        "{what} «{name}» не збережено ({e}); він діятиме до закриття застосунку"
                     )),
                 };
                 if let Some(text) = text {
@@ -2910,10 +2967,7 @@ impl App {
                 if let Err(e) = result
                     && let Some(s) = self.devices.as_mut().or(self.devices_hidden.as_mut())
                 {
-                    s.set_status(
-                        format!("«{name}» видалено, але пароль лишився в сховищі: {e}"),
-                        true,
-                    );
+                    s.set_status(format!("«{name}»: секрет лишився в сховищі: {e}"), true);
                 }
             }
         }
@@ -3563,10 +3617,12 @@ mod tests {
             let (p, id, tx) = (Arc::clone(&passwords), saved.id.clone(), done_tx.clone());
             queue
                 .send(Box::new(move || {
+                    let code = secrets::verify_code_key(&id);
                     if remove {
-                        p.remove(&id).unwrap();
+                        secrets::remove_device(&p, &id).unwrap();
                     } else {
                         p.save(&id, "pa55-secret");
+                        p.save(&code, "c0de-secret");
                     }
                     tx.send(()).unwrap();
                 }))
@@ -3576,6 +3632,10 @@ mod tests {
         done_rx.recv().unwrap();
         assert!(matches!(
             passwords.lookup(&saved.id),
+            secrets::Lookup::Missing
+        ));
+        assert!(matches!(
+            passwords.lookup(&secrets::verify_code_key(&saved.id)),
             secrets::Lookup::Missing
         ));
         screen.remove(&saved.id).unwrap();

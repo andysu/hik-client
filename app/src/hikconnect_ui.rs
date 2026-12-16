@@ -4,7 +4,7 @@
 //! Як і екран пристроїв, вікно лише малює і збирає дії; вхід і список виконуються у
 //! фоновому потоці `main.rs`, а результат повертається методами `done`/`failed`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use hikview_core::devices::DeviceList;
 use hikview_hikconnect::{Device as CloudDevice, sync};
@@ -22,8 +22,9 @@ pub enum HcAction {
         code: Option<String>,
         remember: bool,
     },
-    /// Додати вибрані пристрої акаунта до списку.
-    Add(Vec<String>),
+    /// Додати вибрані пристрої акаунта до списку: серійний номер і код перевірки
+    /// (ключ шифрування відео), якщо його введено.
+    Add(Vec<(String, Option<String>)>),
     /// Забути акаунт: прибрати його з файлу і пароль та сесію зі сховища.
     Forget,
 }
@@ -57,6 +58,8 @@ pub struct HcWindow {
     /// Пристрої акаунта після входу.
     cloud: Option<Vec<CloudDevice>>,
     selected: HashSet<String>,
+    /// Коди перевірки, введені для вибраних пристроїв, за серійним номером.
+    codes: HashMap<String, String>,
     note: Option<String>,
 }
 
@@ -83,6 +86,7 @@ impl HcWindow {
             error: None,
             cloud: None,
             selected: HashSet::new(),
+            codes: HashMap::new(),
             note: None,
         }
     }
@@ -138,6 +142,7 @@ impl HcWindow {
         self.note = note;
         self.selected
             .retain(|s| devices.iter().any(|d| &d.serial == s));
+        self.codes.retain(|s, _| self.selected.contains(s));
         self.cloud = Some(devices);
     }
 
@@ -164,6 +169,7 @@ impl HcWindow {
         } else {
             self.note = Some(note);
             self.selected.clear();
+            self.codes.clear();
         }
     }
 
@@ -296,7 +302,7 @@ impl HcWindow {
             .max_height(360.0)
             .show(ui, |ui| {
                 egui::Grid::new("hc_devices")
-                    .num_columns(6)
+                    .num_columns(7)
                     .striped(true)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
@@ -306,6 +312,10 @@ impl HcWindow {
                         ui.strong("Стан");
                         ui.strong("Локальна адреса");
                         ui.strong("Зовнішня адреса");
+                        ui.strong("Код перевірки").on_hover_text(
+                            "Код перевірки пристрою (шифрування відео): у кожного пристрою свій. \
+                             Можна ввести й пізніше у формі пристрою.",
+                        );
                         ui.end_row();
                         for d in devices {
                             let added = sync::find(list, &d.serial).is_some();
@@ -322,6 +332,7 @@ impl HcWindow {
                                         self.selected.insert(d.serial.clone());
                                     } else {
                                         self.selected.remove(&d.serial);
+                                        self.codes.remove(&d.serial);
                                     }
                                 }
                             }
@@ -342,6 +353,18 @@ impl HcWindow {
                                 (h, Some(p)) => format!("{h} (ISAPI {p})"),
                                 (h, None) => h.clone(),
                             });
+                            if !added && self.selected.contains(&d.serial) {
+                                let code = self.codes.entry(d.serial.clone()).or_default();
+                                ui.add_enabled(
+                                    !self.busy,
+                                    egui::TextEdit::singleline(code)
+                                        .password(true)
+                                        .hint_text("необов'язково")
+                                        .desired_width(120.0),
+                                );
+                            } else {
+                                ui.label("");
+                            }
                             ui.end_row();
                         }
                     });
@@ -356,7 +379,7 @@ impl HcWindow {
                 )
                 .clicked()
             {
-                actions.push(HcAction::Add(self.selected.iter().cloned().collect()));
+                actions.push(HcAction::Add(self.add_list()));
             }
             if ui
                 .add_enabled(!self.busy, egui::Button::new("Оновити список"))
@@ -378,6 +401,25 @@ impl HcWindow {
                 "Файл пристроїв не прочитано: додавати пристрої не можна.",
             );
         }
+    }
+
+    /// Вибрані пристрої з кодами перевірки для дії «Додати».
+    fn add_list(&self) -> Vec<(String, Option<String>)> {
+        let mut v: Vec<_> = self
+            .selected
+            .iter()
+            .map(|s| {
+                let code = self
+                    .codes
+                    .get(s)
+                    .map(|c| c.trim())
+                    .filter(|c| !c.is_empty())
+                    .map(str::to_owned);
+                (s.clone(), code)
+            })
+            .collect();
+        v.sort();
+        v
     }
 
     /// Акаунт забуто: порожня форма входу; запит, що ще виконується, відкидається.
@@ -431,6 +473,27 @@ pub fn report_text(r: &sync::Report, list: &DeviceList) -> Option<String> {
 mod tests {
     use super::*;
     use hikview_core::devices::{Device, HikConnectAccount, Source};
+
+    #[test]
+    fn add_list_carries_trimmed_codes_per_device() {
+        let mut w = HcWindow::new(&DeviceList::default(), "f".repeat(32).as_str());
+        for s in ["SN2", "SN1", "SN3"] {
+            w.selected.insert(s.into());
+        }
+        w.codes.insert("SN1".into(), " ABCDEF ".into());
+        w.codes.insert("SN3".into(), "   ".into());
+        assert_eq!(
+            w.add_list(),
+            vec![
+                ("SN1".into(), Some("ABCDEF".into())),
+                ("SN2".into(), None),
+                ("SN3".into(), None)
+            ]
+        );
+        // Після додавання коди не лишаються в пам'яті вікна.
+        w.set_note("Додано".into(), false);
+        assert!(w.codes.is_empty() && w.selected.is_empty());
+    }
 
     #[test]
     fn form_needs_account_and_password_unless_saved() {

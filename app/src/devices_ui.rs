@@ -20,6 +20,8 @@ pub enum Action {
         /// Новий пристрій: ідентифікатор видається під час збереження.
         is_new: bool,
         password: Option<String>,
+        /// Код перевірки пристрою Hik-Connect.
+        verify: VerifyChange,
     },
     /// Видалити пристрій (уже підтверджено).
     Delete(String),
@@ -42,6 +44,24 @@ pub enum Action {
     },
 }
 
+/// Що зробити зі збереженим кодом перевірки (ключем шифрування відео) пристрою.
+#[derive(Clone, PartialEq, Eq)]
+pub enum VerifyChange {
+    Keep,
+    Set(String),
+    Remove,
+}
+
+impl std::fmt::Debug for VerifyChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            VerifyChange::Keep => "Keep",
+            VerifyChange::Set(_) => "Set(***)",
+            VerifyChange::Remove => "Remove",
+        })
+    }
+}
+
 /// Повідомлення під заголовком.
 pub struct Status {
     pub text: String,
@@ -61,10 +81,35 @@ struct Editor {
     rtsp_port: String,
     user: String,
     password: String,
+    /// Код перевірки (лише для пристроїв з Hik-Connect); порожній — без змін.
+    verify: String,
+    /// Видалити збережений код перевірки.
+    verify_remove: bool,
     https: bool,
     insecure_tls: bool,
     errors: Vec<String>,
     check: Check,
+}
+
+impl Editor {
+    /// Пристрій з Hik-Connect: у формі є код перевірки.
+    fn hikconnect(&self) -> bool {
+        self.base
+            .as_ref()
+            .is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect)
+    }
+
+    fn verify_change(&self) -> VerifyChange {
+        if !self.hikconnect() {
+            VerifyChange::Keep
+        } else if self.verify_remove {
+            VerifyChange::Remove
+        } else if !self.verify.trim().is_empty() {
+            VerifyChange::Set(self.verify.trim().to_owned())
+        } else {
+            VerifyChange::Keep
+        }
+    }
 }
 
 enum Check {
@@ -401,6 +446,8 @@ impl Screen {
                 rtsp_port: d.rtsp_port.to_string(),
                 user: d.user,
                 password: String::new(),
+                verify: String::new(),
+                verify_remove: false,
                 https: d.https,
                 insecure_tls: d.insecure_tls,
                 errors: Vec::new(),
@@ -415,6 +462,8 @@ impl Screen {
                 rtsp_port: DEFAULT_RTSP_PORT.to_string(),
                 user: "admin".into(),
                 password: String::new(),
+                verify: String::new(),
+                verify_remove: false,
                 https: false,
                 insecure_tls: false,
                 errors: Vec::new(),
@@ -465,6 +514,24 @@ impl Screen {
                                 .desired_width(260.0),
                         );
                         ui.end_row();
+                        if e.hikconnect() {
+                            ui.label("Код перевірки");
+                            ui.add_enabled(
+                                !e.verify_remove,
+                                egui::TextEdit::singleline(&mut e.verify)
+                                    .password(true)
+                                    .hint_text("не змінювати")
+                                    .desired_width(260.0),
+                            )
+                            .on_hover_text(
+                                "Код перевірки пристрою (шифрування відео) з наклейки або \
+                                 налаштувань Hik-Connect. Потрібен для відео через Hik-Connect.",
+                            );
+                            ui.end_row();
+                            ui.label("");
+                            ui.checkbox(&mut e.verify_remove, "Видалити збережений код перевірки");
+                            ui.end_row();
+                        }
                         field(ui, "Порт RTSP", &mut e.rtsp_port, "554");
                         field(ui, "Порт HTTP", &mut e.http_port, "80 або 443 з HTTPS");
                         ui.label("");
@@ -536,6 +603,7 @@ impl Screen {
                                     device,
                                     is_new: e.id.is_none(),
                                     password: (!e.password.is_empty()).then(|| e.password.clone()),
+                                    verify: e.verify_change(),
                                 });
                             }
                             Err(errors) => e.errors = errors,
@@ -563,7 +631,8 @@ impl Screen {
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "Видалити «{name}» зі списку? Його пароль теж буде видалено зі сховища паролів."
+                    "Видалити «{name}» зі списку? Його пароль і код перевірки теж буде видалено \
+                     зі сховища паролів."
                 ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -720,6 +789,8 @@ mod tests {
             rtsp_port: "554".into(),
             user: "admin".into(),
             password: "p".into(),
+            verify: String::new(),
+            verify_remove: false,
             https: false,
             insecure_tls: true,
             errors: Vec::new(),
@@ -757,6 +828,25 @@ mod tests {
         assert_eq!(d.host, "10.0.0.2");
         assert_eq!((d.remote_host, d.remote_rtsp_port), (None, None));
         assert_eq!(d.serial, base.serial);
+    }
+
+    #[test]
+    fn verify_code_only_for_hikconnect_devices() {
+        let mut e = editor();
+        e.verify = "ABCDEF".into();
+        // Пристрій, доданий вручну: поля коду немає, код не змінюється.
+        assert_eq!(e.verify_change(), VerifyChange::Keep);
+        let mut base = Device::new("d4", "Склад", "10.0.0.9", "admin");
+        base.source = hikview_core::devices::Source::Hikconnect;
+        e.base = Some(base);
+        e.id = Some("d4".into());
+        assert_eq!(e.verify_change(), VerifyChange::Set("ABCDEF".into()));
+        assert_eq!(format!("{:?}", e.verify_change()), "Set(***)");
+        e.verify = "  ".into();
+        assert_eq!(e.verify_change(), VerifyChange::Keep);
+        e.verify = "ABCDEF".into();
+        e.verify_remove = true;
+        assert_eq!(e.verify_change(), VerifyChange::Remove);
     }
 
     #[test]

@@ -47,6 +47,13 @@ pub const HIKCONNECT_PASSWORD: &str = "hikconnect/password";
 /// Запис сесії Hik-Connect (ідентифікатори сесії, щоб не входити на кожному запуску).
 pub const HIKCONNECT_SESSION: &str = "hikconnect/session";
 
+/// Запис коду перевірки пристрою Hik-Connect (ключ шифрування відео, 11.9.1): окремий
+/// від пароля реєстратора і прив'язаний до пристрою, не до акаунта — пристрої одного
+/// акаунта можуть мати різні коди.
+pub fn verify_code_key(id: &str) -> String {
+    format!("verify/{}", id.to_ascii_lowercase())
+}
+
 /// Ім'я запису в сховищі: для пристрою — `device/<id>`, записи з «/» — як є.
 fn account(id: &str) -> String {
     if id.contains('/') {
@@ -253,6 +260,13 @@ impl Passwords {
     }
 }
 
+/// Видалити всі секрети пристрою: пароль і код перевірки. Пробує обидва, навіть якщо
+/// перший не вдався; якщо не вдалися обидва — повертає помилку пароля.
+pub fn remove_device(passwords: &Passwords, id: &str) -> Result<(), SecretError> {
+    let code = passwords.remove(&verify_code_key(id));
+    passwords.remove(id).and(code)
+}
+
 /// Перевірка сховища ОС: записати, прочитати і видалити тестовий запис `selftest`,
 /// друкуючи кожен крок. Пароль — випадковий, у вивід не потрапляє.
 pub fn self_check() -> Result<(), SecretError> {
@@ -310,6 +324,33 @@ mod tests {
         assert_eq!(account("D7"), "device/d7");
         assert_eq!(account(HIKCONNECT_PASSWORD), "hikconnect/password");
         assert_ne!(account(HIKCONNECT_SESSION), account(HIKCONNECT_PASSWORD));
+        assert_eq!(account(&verify_code_key("D7")), "verify/d7");
+    }
+
+    #[test]
+    fn verify_code_is_separate_from_password() {
+        let p = Passwords::with_store(Box::new(MemoryStore::default()));
+        p.save("d1", "pass");
+        p.save(&verify_code_key("D1"), "code");
+        p.save(&verify_code_key("d2"), "other");
+        assert_eq!(p.lookup("d1"), Lookup::Found("pass".into()));
+        assert_eq!(
+            p.lookup(&verify_code_key("d1")),
+            Lookup::Found("code".into())
+        );
+        p.remove("d1").unwrap();
+        assert_eq!(
+            p.lookup(&verify_code_key("d1")),
+            Lookup::Found("code".into())
+        );
+        p.save("d1", "pass");
+        remove_device(&p, "D1").unwrap();
+        assert_eq!(p.lookup("d1"), Lookup::Missing);
+        assert_eq!(p.lookup(&verify_code_key("d1")), Lookup::Missing);
+        assert_eq!(
+            p.lookup(&verify_code_key("d2")),
+            Lookup::Found("other".into())
+        );
     }
 
     /// Сховище, що завжди недоступне.
