@@ -25,6 +25,7 @@ hikview-core = { path = "crates/core" }
 hikview-stream = { path = "crates/stream" }
 hikview-render = { path = "crates/render" }
 hikview-isapi = { path = "crates/isapi" }
+hikview-hikconnect = { path = "crates/hikconnect" }
 
 # FFmpeg. Мінорна версія крейта відповідає мінорній версії FFmpeg, і між мінорними
 # версіями бувають несумісні зміни, тому фіксуємо 9.1.x. Підтримує FFmpeg від 3.4 до 9.1

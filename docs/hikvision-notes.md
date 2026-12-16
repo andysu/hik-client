@@ -131,3 +131,15 @@ Main `101`, 30 с: 607 з 607 кадрів апаратні, перший кад
 - `metadataList`: частина прошивок вимагає його, старіші відповідають на нього `deviceError`.
 - `500` з `deviceError` на порожньому або вимкненому каналі означає «записів немає».
 - Тимчасові `500` треба повторювати; при помилці на сторінці пагінації зберігати вже отримані відрізки.
+
+## Hik-Connect API (перевірено 2026-12-16 на акаунті користувача, з Linux)
+
+Неофіційний API; назви полів — з відповіді, без значень. Реалізація — `crates/hikconnect`.
+
+- Вхід: `POST /v3/users/login/v2` (форма `account`, `password` = MD5, `featureCode`, `authCode` для коду підтвердження; заголовки `clientType: 55`, `featureCode`). Акаунт в Україні обслуговує `apiieu.hik-connect.com`: глобальний сервер відповідає кодом 1100 з `loginArea.apiDomain`. `loginSession.expireTime` сервер не віддає (термін — у JWT `sessionId`).
+- Список: `GET /v3/userdevices/v1/devices/pagelist?groupId=-1&limit=50&offset=N&filter=CONNECTION,STATUS,WIFI,HIDDNS`, заголовки `sessionId`, `userId`. Сторінки — `page.hasNext`, `page.totalResults`; offset сервер враховує.
+- `deviceInfos[]`: `deviceSerial`, `fullSerial`, `name`, `deviceType`, `deviceCategory`, `deviceSubCategory`, `version`, `status`, `deviceDomain` (коротке ім'я HiDDNS), `casIp`/`casPort` (хмарний сервер потоку).
+- Словники за серійним номером: `connectionInfos` (`localIp` — часто порожній, `netIp`, `wanIp`, `local*Port`/`net*Port` для Cmd, Http, Rtsp, Stream — зазвичай 0, `upnp`), `statusInfos` (`globalStatus`: 1 — у мережі; `optionals.httpPort`, `optionals.wanIp`), `hiddnsInfos` (`domain` — адреса хмарного сервера, не пристрою; `hiddnsHttpPort` — HTTP-порт для зовнішньої адреси; `mapping*Port` — 0 без UPnP), `wifiInfos` (`address` — локальна адреса пристрою).
+- `cameraInfos[]` верхнього рівня (`deviceSerial`, `channelNo`, `cameraName`) — лише для окремих IP-камер; канали реєстраторів API у списку не віддає, назви беруться через ISAPI.
+- Порт RTSP зовнішньої адреси у відповіді не віддається.
+
