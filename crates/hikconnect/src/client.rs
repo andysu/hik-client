@@ -19,6 +19,16 @@ pub const DEFAULT_BASE_URL: &str = "https://api.hik-connect.com";
 /// Домени, на які клієнт погоджується перейти за вказівкою сервера: туди йде пароль.
 pub const TRUSTED_DOMAINS: &[&str] = &["hik-connect.com", "hik-connectru.com", "hikvision.com"];
 
+/// Домени серверів потоку і токенів (етап 11.8): інфраструктура ретранслятора спільна
+/// з EZVIZ. Туди йде ідентифікатор сесії, не пароль.
+pub const STREAM_TRUSTED_DOMAINS: &[&str] = &[
+    "hik-connect.com",
+    "hik-connectru.com",
+    "hikvision.com",
+    "ezvizlife.com",
+    "ys7.com",
+];
+
 /// Пристроїв на сторінку списку.
 pub const PAGE_LIMIT: usize = 50;
 /// Найбільше сторінок списку за раз (захист від зациклення).
@@ -278,6 +288,167 @@ impl Client {
             .collect())
     }
 
+    /// Ресурси ретранслятора відео (етап 11.8): `resourceInfos` (пристрій, канал
+    /// `localIndex`, `resourceId`, `streamBizUrl`) і словник `VTM` за `resourceId` (адреса
+    /// і порт сервера). Сторінки зведено в одну відповідь.
+    pub fn vtm_resources(&self, session: &Session) -> Result<Value, HikConnectError> {
+        let mut resources = Vec::new();
+        let mut vtm = serde_json::Map::new();
+        let mut offset = 0;
+        for _ in 0..MAX_PAGES {
+            let url = format!(
+                "{}/v3/userdevices/v1/resources/pagelist?groupId=-1&limit={PAGE_LIMIT}\
+                 &offset={offset}&filter=VTM",
+                session.base_url
+            );
+            let root = match self.send(self.authed(Method::GET, &url, session)) {
+                Err(HikConnectError::Http(401)) => return Err(HikConnectError::SessionExpired),
+                other => other?,
+            };
+            check_authed(&root)?;
+            let page = root
+                .get("resourceInfos")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            if let Some(m) = root.get("VTM").and_then(Value::as_object) {
+                vtm.extend(m.clone());
+            }
+            let count = page.len();
+            resources.extend(page);
+            let has_next = root
+                .pointer("/page/hasNext")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if !has_next || count == 0 {
+                return Ok(serde_json::json!({ "resourceInfos": resources, "VTM": vtm }));
+            }
+            offset += count;
+        }
+        Err(HikConnectError::Api {
+            code: 0,
+            message: format!("більше {MAX_PAGES} сторінок ресурсів"),
+        })
+    }
+
+    /// Поточний сервер VTM для каналу (`streamServerConfig`).
+    pub fn stream_server_config(
+        &self,
+        session: &Session,
+        serial: &str,
+        channel: u32,
+    ) -> Result<Value, HikConnectError> {
+        let url = format!(
+            "{}/v3/streaming/vtm/{}/{}",
+            session.base_url,
+            percent(serial),
+            channel
+        );
+        let root = match self.send(self.authed(Method::GET, &url, session)) {
+            Err(HikConnectError::Http(401)) => return Err(HikConnectError::SessionExpired),
+            other => other?,
+        };
+        check_authed(&root)?;
+        root.get("streamServerConfig")
+            .filter(|v| v.is_object())
+            .cloned()
+            .ok_or_else(|| HikConnectError::Json("немає streamServerConfig".into()))
+    }
+
+    /// Одноразові токени VTDU для запиту потоку. Спершу через сервер API, потім через
+    /// сервер авторизації з налаштувань акаунта (лише довірені домени, див.
+    /// [`STREAM_TRUSTED_DOMAINS`]). Повертає токени і звідки вони (для журналу).
+    pub fn vtdu_tokens(
+        &self,
+        session: &Session,
+    ) -> Result<(Vec<String>, &'static str), HikConnectError> {
+        let body = encode_form(&[
+            ("sessionId", session.session_id.clone()),
+            ("count", "5".into()),
+        ]);
+        let url = format!("{}/api/user/token/get", session.base_url);
+        match self.send(self.authed(Method::POST, &url, session).form_body(&body)) {
+            Ok(root) => {
+                if matches!(check_authed(&root), Err(HikConnectError::SessionExpired)) {
+                    return Err(HikConnectError::SessionExpired);
+                }
+                let tokens = strings(&root, &["tokenArray", "tokens"]);
+                if !tokens.is_empty() {
+                    return Ok((tokens, "api"));
+                }
+            }
+            Err(HikConnectError::Http(401)) => return Err(HikConnectError::SessionExpired),
+            // Інший збій — спробувати сервер авторизації.
+            Err(_) => {}
+        }
+        let sign = crate::vtm::session_sign(&session.session_id).ok_or_else(|| {
+            HikConnectError::Json("у сесії немає підпису для токенів VTDU".into())
+        })?;
+        let info_url = format!("{}/v3/configurations/system/info", session.base_url);
+        let info = match self.send(self.authed(Method::GET, &info_url, session)) {
+            Err(HikConnectError::Http(401)) => return Err(HikConnectError::SessionExpired),
+            other => other?,
+        };
+        check_authed(&info)?;
+        let auth = info
+            .pointer("/systemConfigInfo/authAddr")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|a| !a.is_empty() && !a.eq_ignore_ascii_case("null"))
+            .ok_or_else(|| HikConnectError::Json("немає authAddr".into()))?;
+        let mut cfg = self.cfg.clone();
+        cfg.trusted_domains = STREAM_TRUSTED_DOMAINS.iter().map(|d| (*d).into()).collect();
+        let base = trusted_base(&cfg, auth)?;
+        let url = format!(
+            "{base}/vtdutoken2?ssid={}&sign={}",
+            percent(&session.session_id),
+            percent(&sign)
+        );
+        let root = self.send(self.request(Method::GET, &url))?;
+        let code = root.get("retcode").and_then(|v| {
+            v.as_i64()
+                .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        });
+        let tokens = strings(&root, &["tokens"]);
+        if code != Some(0) || tokens.is_empty() {
+            return Err(HikConnectError::Api {
+                code: code.unwrap_or(0),
+                message: "токени VTDU не видано".into(),
+            });
+        }
+        Ok((tokens, "auth"))
+    }
+
+    /// Ключ розшифровки відео пристрою за кодом перевірки (`checkcode`).
+    pub fn encrypt_key(
+        &self,
+        session: &Session,
+        serial: &str,
+        check_code: &str,
+    ) -> Result<String, HikConnectError> {
+        let body = encode_form(&[
+            ("serial", serial.to_owned()),
+            ("checkcode", check_code.to_owned()),
+        ]);
+        let url = format!("{}/api/device/query/encryptkey", session.base_url);
+        let root = match self.send(self.authed(Method::POST, &url, session).form_body(&body)) {
+            Err(HikConnectError::Http(401)) => return Err(HikConnectError::SessionExpired),
+            other => other?,
+        };
+        check_authed(&root)?;
+        root.get("encryptkey")
+            .and_then(Value::as_str)
+            .filter(|k| !k.is_empty())
+            .map(str::to_owned)
+            .ok_or_else(|| HikConnectError::Api {
+                code: root
+                    .get("resultCode")
+                    .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or(v.as_i64()))
+                    .unwrap_or(0),
+                message: "ключ розшифровки не видано".into(),
+            })
+    }
+
     /// Відповіді списку пристроїв як є, по сторінці (для звірки структури).
     pub fn device_pages(&self, session: &Session) -> Result<Vec<Value>, HikConnectError> {
         let mut path = "/v3/userdevices/v1/devices/pagelist";
@@ -518,6 +689,20 @@ fn expires(s: &serde_json::Map<String, Value>) -> Option<u64> {
         t if t > 1_000_000_000_000 => Some(t / 1000),
         t => Some(t),
     }
+}
+
+/// Рядки з першого знайденого масиву `keys`.
+fn strings(root: &Value, keys: &[&str]) -> Vec<String> {
+    keys.iter()
+        .find_map(|k| root.get(*k).and_then(Value::as_array))
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn hex(bytes: &[u8]) -> String {

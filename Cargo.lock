@@ -1459,6 +1459,7 @@ dependencies = [
 name = "hikview-hikconnect"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "hikview-core",
  "md-5",
  "reqwest",

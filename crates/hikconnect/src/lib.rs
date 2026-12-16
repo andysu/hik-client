@@ -7,12 +7,14 @@
 mod client;
 mod device;
 mod error;
+pub mod hevc;
 mod shape;
 pub mod sync;
+pub mod vtm;
 
 pub use client::{
-    Client, Config, DEFAULT_BASE_URL, MAX_PAGES, PAGE_LIMIT, Session, TRUSTED_DOMAINS,
-    new_feature_code,
+    Client, Config, DEFAULT_BASE_URL, MAX_PAGES, PAGE_LIMIT, STREAM_TRUSTED_DOMAINS, Session,
+    TRUSTED_DOMAINS, new_feature_code,
 };
 pub use device::{
     Address, Channel, DEFAULT_HTTP_PORT, DEFAULT_RTSP_PORT, Device, Target, TargetKind, mask_tail,
