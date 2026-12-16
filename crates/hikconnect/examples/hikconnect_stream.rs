@@ -468,6 +468,24 @@ fn pct(v: &mut [f64], q: f64) -> String {
     format!("{:.0}", v[i])
 }
 
+/// Значення кодів відмови з довідника кодів помилок EZVIZ (не перевірено для Hik-Connect).
+fn result_hint(code: u64) -> &'static str {
+    match code {
+        5402 => " (немає запису за цей час)",
+        5404 => " (пристрій не підключений до ретранслятора)",
+        5405 => " (ретранслятор не дочекався відповіді пристрою)",
+        5406 => " (токен VTDU недійсний)",
+        5409 => " (на пристрої ввімкнено захист приватності)",
+        5411 => " (немає прав для токена)",
+        5415 => " (неправильний канал)",
+        5451 => " (пристрій не підтримує цей потік)",
+        5452 | 5458 => " (пристрій не зміг з'єднатися з ретранслятором)",
+        5454 | 5455 | 5457 => " (час з'єднання пристрою з ретранслятором вичерпано)",
+        5456 => " (камера каналу недоступна; трапляється на порожніх каналах)",
+        _ => "",
+    }
+}
+
 /// Записати пакет із довжиною (4 байти, big-endian): межі пакетів зберігаються.
 fn write_framed(f: &mut std::fs::File, body: &[u8]) -> std::io::Result<()> {
     f.write_all(&(body.len() as u32).to_be_bytes())?;
@@ -493,8 +511,11 @@ fn capture(
     let (mut conn, info, redirects) = vtm::open(url, timeout).map_err(|e| format!("VTM: {e}"))?;
     st.open_ms = t_open.elapsed().as_millis();
     st.redirects = redirects;
-    if info.result.is_some_and(|r| r != 0) {
-        return Err(format!("сервер відмовив у потоці (код {:?})", info.result));
+    if let Some(r) = info.result.filter(|&r| r != 0) {
+        return Err(format!(
+            "сервер відмовив у потоці: код {r}{}, перенаправлень {redirects}",
+            result_hint(r)
+        ));
     }
     println!(
         "[{:>5} мс] к{ch}: потік відкрито за {} мс",
@@ -685,5 +706,7 @@ mod tests {
         assert_eq!(pct(&mut [], 0.5), "—");
         assert_eq!(mask_name("camera 11@ABCDEFGH"), "camera 11@****EFGH");
         assert_eq!(mask_name("01"), "01");
+        assert!(result_hint(5404).contains("не підключений"));
+        assert_eq!(result_hint(1), "");
     }
 }
