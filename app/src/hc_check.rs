@@ -4,7 +4,7 @@
 //! паролем. Код підтвердження (SMS чи e-mail) тут не запитується: для нього є вікно
 //! «Додати з Hik-Connect». Виконується у фоновому потоці.
 
-use hikview_hikconnect::relay::{self, CheckOptions};
+use hikview_hikconnect::relay::{self, CheckOptions, Relay, RelayError};
 use hikview_hikconnect::{Client, Config, HikConnectError as E, Session};
 
 /// Що потрібно для перевірки.
@@ -41,7 +41,7 @@ fn login_error(e: &E) -> String {
     }
 }
 
-fn outcome(r: Result<relay::CheckResult, E>, session: Option<Session>) -> Outcome {
+fn outcome(r: Result<relay::CheckResult, RelayError>, session: Option<Session>) -> Outcome {
     Outcome {
         result: match r {
             Ok(r) if r.ok() => Ok(r.describe()),
@@ -59,7 +59,7 @@ pub fn run(req: Request, opts: CheckOptions) -> Outcome {
         // Недовірену адресу з файлу не беремо: запит піде на типовий сервер.
         let _ = cfg.set_saved_api(api);
     }
-    let client = match Client::new(cfg) {
+    let mut client = match Client::new(cfg) {
         Ok(c) => c,
         Err(e) => {
             return Outcome {
@@ -68,16 +68,20 @@ pub fn run(req: Request, opts: CheckOptions) -> Outcome {
             };
         }
     };
-    let check = |s: &Session| relay::check(&client, s, &req.serial, req.code.as_deref(), opts);
-    if let Some(mut session) = req.session {
-        match check(&session) {
-            Err(E::SessionExpired) => {
-                if client.refresh(&mut session).is_ok() {
-                    let r = check(&session);
-                    return outcome(r, Some(session));
-                }
+    let code = req.code.as_deref();
+    // Сесія, оновлена до того, як знадобився вхід паролем: зберегти, якщо вхід не вдасться.
+    let mut refreshed = None;
+    if let Some(session) = req.session {
+        // Прострочену сесію `Relay` оновлює сам; не вдалося — вхід паролем нижче.
+        let relay = Relay::new(client, session);
+        let r = relay::check(&relay, &req.serial, code, opts);
+        let updated = relay.take_updated_session();
+        match r {
+            Err(RelayError::Api(E::SessionExpired)) => {
+                refreshed = updated;
+                client = relay.into_client();
             }
-            r => return outcome(r, None),
+            r => return outcome(r, updated),
         }
     }
     let Some(password) = req.password else {
@@ -90,17 +94,18 @@ pub fn run(req: Request, opts: CheckOptions) -> Outcome {
         };
         return Outcome {
             result: Err(text),
-            session: None,
+            session: refreshed,
         };
     };
     match client.login(&req.account, &password, None) {
         Ok(session) => {
-            let r = check(&session);
-            outcome(r, Some(session))
+            let relay = Relay::new(client, session.clone());
+            let r = relay::check(&relay, &req.serial, code, opts);
+            outcome(r, Some(relay.take_updated_session().unwrap_or(session)))
         }
         Err(e) => Outcome {
             result: Err(login_error(&e)),
-            session: None,
+            session: refreshed,
         },
     }
 }

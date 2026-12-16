@@ -1,11 +1,16 @@
-//! Перевірка пристрою через ретранслятор Hik-Connect (Фаза 11.9.1а).
+//! Відео через ретранслятор Hik-Connect (VTM/VTDU): сеанс акаунта, відкриття потоку,
+//! розшифровані NAL H.265 і перевірка пристрою (Фази 11.9.1а, 11.9.2).
 //!
-//! Для реєстратора за NAT перевірка за адресою нічого не показує: відео доступне лише через
-//! ретранслятор VTM/VTDU. Перевірка відкриває субпотік першого каналу з відео і дивиться на
-//! перший VPS: чи він зашифрований і чи розшифровує його код перевірки пристрою. Пароль
-//! реєстратора для цього не потрібен — лише сесія акаунта.
+//! Для реєстратора за NAT відео доступне лише через ретранслятор. [`Relay`] тримає сесію
+//! акаунта (оновлює прострочену), кеш ресурсів VTM і запас одноразових токенів VTDU.
+//! [`RelayStream`] — один відкритий потік: живий (RTP з H.265) або архів (MPEG-PS); він
+//! надсилає keepalive, перевіряє код перевірки на першому зашифрованому VPS і віддає
+//! розшифровані NAL з мітками часу 90 кГц.
 
+use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value};
@@ -18,10 +23,24 @@ pub const CLIENT_TYPE: u32 = 55;
 /// Основний потік і субпотік в адресі потоку.
 pub const STREAM_MAIN: u32 = 1;
 pub const STREAM_SUB: u32 = 2;
-/// Порожній канал реєстратора: перевірка переходить до наступного.
-pub const RESULT_EMPTY_CHANNEL: u64 = 5456;
+/// Немає запису за цей час (архів).
+pub const RESULT_NO_RECORD: u64 = 5402;
 /// Пристрій не підключений до ретранслятора.
 pub const RESULT_NOT_CONNECTED: u64 = 5404;
+/// Токен VTDU недійсний: узяти новий.
+pub const RESULT_BAD_TOKEN: u64 = 5406;
+/// Порожній канал реєстратора: перевірка переходить до наступного.
+pub const RESULT_EMPTY_CHANNEL: u64 = 5456;
+/// Скільки зберігати список ресурсів VTM.
+pub const RESOURCES_TTL: Duration = Duration::from_secs(600);
+/// Період keepalive потоку.
+pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
+/// Тайм-аут читання сокета потоку: межу [`RelayStream::next_nal`] перевіряємо не рідше.
+const READ_SLICE: Duration = Duration::from_millis(200);
+/// Таймаут запиту архіву на сервері (поле 8 `StreamInfoReq`), як у застосунку Hik-Connect.
+const PLAYBACK_SERVER_TIMEOUT_S: u32 = 10;
+
+// ---------- ресурси ----------
 
 /// Канал пристрою в ресурсах ретранслятора.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,6 +104,73 @@ pub fn relay_channels(res: &Value, serial: &str) -> Vec<RelayChannel> {
     out
 }
 
+// ---------- помилки ----------
+
+/// Значення кодів відмови з довідника кодів помилок EZVIZ (не перевірено для Hik-Connect).
+pub fn result_hint(code: u64) -> &'static str {
+    match code {
+        5402 => " (немає запису за цей час)",
+        5404 => " (пристрій не підключений до ретранслятора)",
+        5405 => " (ретранслятор не дочекався відповіді пристрою)",
+        5406 => " (токен VTDU недійсний)",
+        5409 => " (на пристрої ввімкнено захист приватності)",
+        5411 => " (немає прав для токена)",
+        5415 => " (неправильний канал)",
+        5451 => " (пристрій не підтримує цей потік)",
+        5452 | 5458 => " (пристрій не зміг з'єднатися з ретранслятором)",
+        5454 | 5455 | 5457 => " (час з'єднання пристрою з ретранслятором вичерпано)",
+        5456 => " (камера каналу недоступна; трапляється на порожніх каналах)",
+        _ => "",
+    }
+}
+
+/// Помилка відкриття або читання потоку ретранслятора.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum RelayError {
+    /// Ретранслятор відмовив: код `result` з `StreamInfoRsp`.
+    #[error("ретранслятор відмовив: код {0}{hint}", hint = result_hint(*.0))]
+    Refused(u64),
+    #[error("відео зашифроване: потрібен код перевірки пристрою")]
+    NeedCode,
+    #[error("код перевірки не підійшов")]
+    WrongCode,
+    #[error("у Hik-Connect немає каналу {0} цього пристрою")]
+    NoChannel(u32),
+    #[error("Hik-Connect не дав адреси сервера ретранслятора")]
+    NoServer,
+    #[error(transparent)]
+    Api(#[from] HikConnectError),
+}
+
+impl RelayError {
+    /// Чи варто повторити ту саму дію пізніше. Не варто, коли повтор дасть те саме:
+    /// пристрій не підключений до ретранслятора, порожній канал, немає запису, код не
+    /// підходить, сесію не оновити (потрібен вхід).
+    pub fn retryable(&self) -> bool {
+        match self {
+            RelayError::Refused(c) => !matches!(
+                *c,
+                RESULT_NO_RECORD
+                    | RESULT_NOT_CONNECTED
+                    | RESULT_EMPTY_CHANNEL
+                    | 5409
+                    | 5411
+                    | 5415
+                    | 5451
+            ),
+            RelayError::NeedCode | RelayError::WrongCode | RelayError::NoChannel(_) => false,
+            RelayError::NoServer => true,
+            RelayError::Api(e) => match e {
+                HikConnectError::Network(_) | HikConnectError::Timeout(_) => true,
+                HikConnectError::Http(c) => *c >= 500 || *c == 429,
+                _ => false,
+            },
+        }
+    }
+}
+
+// ---------- перевірка першого VPS ----------
+
 /// Що показав перший VPS потоку.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
@@ -116,67 +202,448 @@ pub fn classify_vps(nal: &[u8], flagged: bool, code: Option<&str>) -> Verdict {
     }
 }
 
-/// Читати потік до першого VPS (RTP з H.265 або MPEG-PS). Повертає NAL і позначку
-/// шифрування; `None` — VPS не прийшов до `until`. Тайм-аут читання сокета задає той, хто
-/// викликає: після нього перевіряється `until`.
-pub fn first_vps<S: Read + Write>(
-    conn: &mut Conn<S>,
-    stream_ssn: &str,
-    until: Instant,
-) -> Result<Option<(Vec<u8>, bool)>, HikConnectError> {
-    let mut depack = hevc::Depacketizer::new();
-    let mut demux = ps::PsDemuxer::new();
-    let mut splitter: ps::NalSplitter<bool> = ps::NalSplitter::new();
-    let mut is_ps: Option<bool> = None;
-    let mut next_keepalive = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < until {
-        if !stream_ssn.is_empty() && Instant::now() >= next_keepalive {
-            conn.send(
-                &vtm::keepalive_request(stream_ssn),
-                channel::MESSAGE,
-                code::KEEPALIVE_REQ,
-            )?;
-            next_keepalive += Duration::from_secs(5);
-        }
-        let p = match conn.read_until(Some(until)) {
-            Ok(p) => p,
-            Err(HikConnectError::Timeout(_)) => continue,
-            Err(e) => return Err(e),
+// ---------- потік ----------
+
+/// Мітка часу без переповнення: `bits` — розрядність мітки в потоці (32 для RTP, 33 для
+/// PTS MPEG-PS). Нове значення береться найближчим до попереднього по колу мітки, тож
+/// перехід через нуль і перестановка кадрів (B-кадри) поряд із ним не збивають шкалу.
+/// Від'ємний результат (кадр до першого, на самому початку) обрізається до нуля.
+#[derive(Debug, Default, Clone, Copy)]
+struct Unwrap {
+    last: Option<i128>,
+}
+
+impl Unwrap {
+    fn push(&mut self, v: u64, bits: u32) -> u64 {
+        let period = 1i128 << bits;
+        let v = i128::from(v) & (period - 1);
+        let full = match self.last {
+            None => v,
+            Some(last) => {
+                let mut d = (v - last).rem_euclid(period);
+                if d >= period / 2 {
+                    d -= period;
+                }
+                last + d
+            }
         };
-        if !matches!(p.channel, channel::STREAM | channel::PLAYBACK_STREAM) {
-            continue;
+        self.last = Some(full);
+        u64::try_from(full.max(0)).unwrap_or(u64::MAX)
+    }
+}
+
+/// NAL H.265 з потоку ретранслятора: розшифрований, без стартового коду.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Nal {
+    pub data: Vec<u8>,
+    /// Мітка часу, 90 кГц, без переповнення (RTP для живого потоку, PTS для архіву).
+    pub ts: u64,
+}
+
+impl Nal {
+    pub fn nal_type(&self) -> Option<u8> {
+        hevc::nal_type(&self.data)
+    }
+}
+
+/// Лічильники потоку.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct StreamStats {
+    pub packets: u64,
+    pub bytes: u64,
+    pub nals: u64,
+    pub decrypted: u64,
+    /// Втрачені пакети RTP і відкинуті через це фрагменти.
+    pub rtp_lost: u64,
+    pub rtp_dropped: u64,
+}
+
+/// Відкритий потік ретранслятора.
+pub struct RelayStream<S = TcpStream> {
+    conn: Conn<S>,
+    ssn: String,
+    code: Option<String>,
+    decryptor: Option<hevc::Decryptor>,
+    /// Позначка шифрування першого VPS; `None` — VPS ще не було.
+    encrypted: Option<bool>,
+    depack: hevc::Depacketizer,
+    demux: ps::PsDemuxer,
+    splitter: ps::NalSplitter<(bool, u64)>,
+    is_ps: Option<bool>,
+    rtp_ts: Unwrap,
+    pts: Unwrap,
+    ps_ts: u64,
+    keepalive_every: Duration,
+    next_keepalive: Instant,
+    queue: VecDeque<Nal>,
+    stats: StreamStats,
+}
+
+impl RelayStream<TcpStream> {
+    /// Відкрити потік за адресою `ysproto://…` (з токеном — не друкувати): з'єднання,
+    /// `StreamInfoReq`, перенаправлення VTM → VTDU. Відмова сервера — [`RelayError::Refused`].
+    pub fn open(
+        url: &str,
+        timeout: Duration,
+        playback: bool,
+        code: Option<&str>,
+    ) -> Result<Self, RelayError> {
+        let server_timeout = playback.then_some(PLAYBACK_SERVER_TIMEOUT_S);
+        let (conn, info, _) = vtm::open_with(url, timeout, server_timeout)?;
+        if let Some(r) = info.result.filter(|&r| r != 0) {
+            return Err(RelayError::Refused(r));
         }
-        let mut nals: Vec<(Vec<u8>, bool)> = Vec::new();
-        if *is_ps.get_or_insert_with(|| ps::looks_like_ps(&p.body)) {
+        conn.get_ref()
+            .set_read_timeout(Some(READ_SLICE))
+            .map_err(|e| HikConnectError::Network(e.to_string()))?;
+        Ok(Self::new(conn, info.stream_ssn.unwrap_or_default(), code))
+    }
+}
+
+impl<S: Read + Write> RelayStream<S> {
+    /// Потік над уже відкритим з'єднанням; `ssn` — сеанс потоку для keepalive.
+    pub fn new(conn: Conn<S>, ssn: String, code: Option<&str>) -> Self {
+        let code = code
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(str::to_owned);
+        Self {
+            conn,
+            ssn,
+            decryptor: code
+                .as_deref()
+                .map(|c| hevc::Decryptor::new(&hevc::key_from_str(c))),
+            code,
+            encrypted: None,
+            depack: hevc::Depacketizer::new(),
+            demux: ps::PsDemuxer::new(),
+            splitter: ps::NalSplitter::new(),
+            is_ps: None,
+            rtp_ts: Unwrap::default(),
+            pts: Unwrap::default(),
+            ps_ts: 0,
+            keepalive_every: KEEPALIVE_EVERY,
+            next_keepalive: Instant::now() + KEEPALIVE_EVERY,
+            queue: VecDeque::new(),
+            stats: StreamStats::default(),
+        }
+    }
+
+    /// Чи зашифроване відео (за першим VPS); `None` — VPS ще не прийшов.
+    pub fn encrypted(&self) -> Option<bool> {
+        self.encrypted
+    }
+
+    /// Чи потік — MPEG-PS (архів); `None` — ще не відомо.
+    pub fn is_ps(&self) -> Option<bool> {
+        self.is_ps
+    }
+
+    pub fn stats(&self) -> StreamStats {
+        let mut s = self.stats;
+        s.rtp_lost = self.depack.stats.lost;
+        s.rtp_dropped = self.depack.stats.dropped;
+        s
+    }
+
+    /// Наступний NAL. `Ok(None)` — до `until` нічого не прийшло, потік живий: можна
+    /// викликати знову. NAL до першого VPS пропускаються (декодер почне з нього).
+    /// Зашифрований VPS без коду — [`RelayError::NeedCode`], з чужим кодом —
+    /// [`RelayError::WrongCode`].
+    pub fn next_nal(&mut self, until: Instant) -> Result<Option<Nal>, RelayError> {
+        loop {
+            if let Some(n) = self.queue.pop_front() {
+                return Ok(Some(n));
+            }
+            if Instant::now() >= until {
+                return Ok(None);
+            }
+            if !self.ssn.is_empty() && Instant::now() >= self.next_keepalive {
+                self.conn.send(
+                    &vtm::keepalive_request(&self.ssn),
+                    channel::MESSAGE,
+                    code::KEEPALIVE_REQ,
+                )?;
+                self.next_keepalive = Instant::now() + self.keepalive_every;
+            }
+            let deadline = if self.ssn.is_empty() {
+                until
+            } else {
+                until.min(self.next_keepalive)
+            };
+            let p = match self.conn.read_until(Some(deadline)) {
+                Ok(p) => p,
+                Err(HikConnectError::Timeout(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            self.handle(&p)?;
+        }
+    }
+
+    fn handle(&mut self, p: &vtm::Packet) -> Result<(), RelayError> {
+        if !matches!(p.channel, channel::STREAM | channel::PLAYBACK_STREAM) {
+            return Ok(());
+        }
+        self.stats.packets += 1;
+        self.stats.bytes += p.body.len() as u64;
+        let mut raw: Vec<(Vec<u8>, bool, u64)> = Vec::new();
+        if *self.is_ps.get_or_insert_with(|| ps::looks_like_ps(&p.body)) {
             let mut video = Vec::new();
-            demux.push(&p.body, &mut |pes| {
+            self.demux.push(&p.body, &mut |pes| {
                 if pes.stream_id == ps::VIDEO_ID {
                     video.push(pes);
                 }
             });
             for pes in video {
-                splitter.push(&pes.payload, pes.scrambled, &mut |n, e| nals.push((n, e)));
+                if let Some(pts) = pes.pts {
+                    self.ps_ts = self.pts.push(pts, 33);
+                }
+                self.splitter.push(
+                    &pes.payload,
+                    (pes.scrambled, self.ps_ts),
+                    &mut |n, (e, t)| {
+                        raw.push((n, e, t));
+                    },
+                );
             }
         } else {
             let Some(r) = hevc::parse_rtp(&p.body) else {
-                continue;
+                return Ok(());
             };
             if r.payload_type != hevc::PT_VIDEO {
-                continue;
+                return Ok(());
             }
-            depack.push(r.sequence, r.payload, r.hik_encrypted(), &mut |n, e| {
-                nals.push((n, e))
-            });
+            let ts = self.rtp_ts.push(u64::from(r.timestamp), 32);
+            self.depack
+                .push(r.sequence, r.payload, r.hik_encrypted(), &mut |n, e| {
+                    raw.push((n, e, ts));
+                });
         }
-        if let Some(found) = nals
-            .into_iter()
-            .find(|(n, _)| hevc::nal_type(n) == Some(32))
-        {
-            return Ok(Some(found));
+        for (mut data, flagged, ts) in raw {
+            if self.encrypted.is_none() {
+                if hevc::nal_type(&data) != Some(32) {
+                    continue;
+                }
+                match classify_vps(&data, flagged, self.code.as_deref()) {
+                    Verdict::NeedCode => return Err(RelayError::NeedCode),
+                    Verdict::CodeWrong => return Err(RelayError::WrongCode),
+                    Verdict::CodeOk | Verdict::NotEncrypted => {}
+                }
+                self.encrypted = Some(flagged);
+            }
+            if flagged {
+                let Some(d) = &self.decryptor else {
+                    return Err(RelayError::NeedCode);
+                };
+                d.decrypt_nal(&mut data);
+                self.stats.decrypted += 1;
+            }
+            self.stats.nals += 1;
+            self.queue.push_back(Nal { data, ts });
+        }
+        Ok(())
+    }
+}
+
+// ---------- сеанс акаунта ----------
+
+/// Що запитати в ретранслятора.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Request {
+    /// Живий потік: [`STREAM_MAIN`] або [`STREAM_SUB`].
+    Live { stream: u32 },
+    /// Архів від `begin` до `end` — місцевий час пристрою `YYYY-MM-DDTHH:MM:SS`.
+    /// Ретранслятор віддає основний потік з реальною швидкістю.
+    Playback { begin: String, end: String },
+}
+
+struct State {
+    session: Session,
+    /// Сесію оновлено: її треба зберегти.
+    changed: bool,
+    resources: Option<(Instant, Value)>,
+    tokens: Vec<String>,
+}
+
+/// Сеанс ретранслятора для одного акаунта: сесія, кеш ресурсів VTM, запас токенів VTDU.
+/// Можна ділити між потоками (`Arc<Relay>`).
+pub struct Relay {
+    client: Client,
+    state: Mutex<State>,
+    /// Оновлення сесії — по одному: другий потік бере вже оновлену.
+    refreshing: Mutex<()>,
+}
+
+impl Relay {
+    pub fn new(client: Client, session: Session) -> Self {
+        Self {
+            client,
+            state: Mutex::new(State {
+                session,
+                changed: false,
+                resources: None,
+                tokens: Vec::new(),
+            }),
+            refreshing: Mutex::new(()),
         }
     }
-    Ok(None)
+
+    pub fn into_client(self) -> Client {
+        self.client
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Оновлену сесію — один раз, щоб зберегти її замість старої.
+    pub fn take_updated_session(&self) -> Option<Session> {
+        let mut st = self.state();
+        std::mem::take(&mut st.changed).then(|| st.session.clone())
+    }
+
+    /// Запит до API з сесією; прострочену сесію оновлює один раз. Сервер відмовив в
+    /// оновленні — [`HikConnectError::SessionExpired`] (потрібен новий вхід); мережеві
+    /// збої оновлення повертаються як є.
+    fn call<T>(
+        &self,
+        f: impl Fn(&Client, &Session) -> Result<T, HikConnectError>,
+    ) -> Result<T, HikConnectError> {
+        let used = self.state().session.clone();
+        match f(&self.client, &used) {
+            Err(HikConnectError::SessionExpired) => {
+                let _one = self.refreshing.lock().unwrap_or_else(|e| e.into_inner());
+                let current = self.state().session.clone();
+                if current.session_id != used.session_id {
+                    // Інший потік уже оновив сесію.
+                    return f(&self.client, &current);
+                }
+                let mut s = current;
+                self.client.refresh(&mut s)?;
+                {
+                    let mut st = self.state();
+                    st.session = s.clone();
+                    st.changed = true;
+                }
+                f(&self.client, &s)
+            }
+            r => r,
+        }
+    }
+
+    /// Канали пристрою в ресурсах ретранслятора (список кешується на [`RESOURCES_TTL`]).
+    pub fn channels(&self, serial: &str) -> Result<Vec<RelayChannel>, HikConnectError> {
+        let cached = self
+            .state()
+            .resources
+            .as_ref()
+            .filter(|(t, _)| t.elapsed() < RESOURCES_TTL)
+            .map(|(_, v)| v.clone());
+        let res = match cached {
+            Some(v) => v,
+            None => {
+                let v = self.call(|c, s| c.vtm_resources(s))?;
+                self.state().resources = Some((Instant::now(), v.clone()));
+                v
+            }
+        };
+        Ok(relay_channels(&res, serial))
+    }
+
+    /// Забути кеш ресурсів (наприклад, після «каналу немає»).
+    pub fn forget_resources(&self) {
+        self.state().resources = None;
+    }
+
+    fn token(&self) -> Result<String, HikConnectError> {
+        if let Some(t) = self.state().tokens.pop() {
+            return Ok(t);
+        }
+        let (mut fresh, _) = self.call(|c, s| c.vtdu_tokens(s))?;
+        let t = fresh
+            .pop()
+            .ok_or_else(|| HikConnectError::Json("токени VTDU: порожній список".into()))?;
+        self.state().tokens.extend(fresh);
+        Ok(t)
+    }
+
+    /// Адреса потоку каналу (з токеном — не друкувати).
+    pub fn url(&self, serial: &str, channel: u32, req: &Request) -> Result<String, RelayError> {
+        let ch = self
+            .channels(serial)?
+            .into_iter()
+            .find(|c| c.channel == channel)
+            .ok_or(RelayError::NoChannel(channel))?;
+        // Сервер каналу: спершу окремий запит (так робить застосунок Hik-Connect),
+        // інакше — зі списку ресурсів.
+        let server = match self.call(|c, s| c.stream_server_config(s, serial, channel)) {
+            Ok(Value::Object(m)) => server_of(&m).or(ch.server),
+            Err(HikConnectError::SessionExpired) => {
+                return Err(HikConnectError::SessionExpired.into());
+            }
+            _ => ch.server,
+        };
+        let (host, port) = server.ok_or(RelayError::NoServer)?;
+        let (begin, end) = match req {
+            Request::Live { .. } => (String::new(), String::new()),
+            Request::Playback { begin, end } => {
+                let bad = || {
+                    RelayError::Api(HikConnectError::Invalid(
+                        "час архіву: очікується YYYY-MM-DDTHH:MM:SS".into(),
+                    ))
+                };
+                (
+                    vtm::playback_time(begin).ok_or_else(bad)?,
+                    vtm::playback_time(end).ok_or_else(bad)?,
+                )
+            }
+        };
+        let token = self.token()?;
+        let lu = LiveUrl {
+            host: &host,
+            port,
+            serial,
+            stream_biz_url: &ch.stream_biz_url,
+            vtdu_token: &token,
+            channel,
+            stream: match req {
+                Request::Live { stream } => *stream,
+                Request::Playback { .. } => STREAM_MAIN,
+            },
+            client_type: CLIENT_TYPE,
+            timestamp_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64),
+        };
+        Ok(match req {
+            Request::Live { .. } => vtm::live_url(&lu),
+            Request::Playback { .. } => vtm::playback_url(&lu, &begin, &end),
+        })
+    }
+
+    /// Відкрити потік каналу. Недійсний токен (5406) — одна повторна спроба з новим.
+    pub fn open(
+        &self,
+        serial: &str,
+        channel: u32,
+        req: &Request,
+        code: Option<&str>,
+        timeout: Duration,
+    ) -> Result<RelayStream, RelayError> {
+        let playback = matches!(req, Request::Playback { .. });
+        let url = self.url(serial, channel, req)?;
+        match RelayStream::open(&url, timeout, playback, code) {
+            Err(RelayError::Refused(RESULT_BAD_TOKEN)) => {
+                self.state().tokens.clear();
+                let url = self.url(serial, channel, req)?;
+                RelayStream::open(&url, timeout, playback, code)
+            }
+            r => r,
+        }
+    }
 }
+
+// ---------- перевірка пристрою ----------
 
 /// Результат перевірки через ретранслятор.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,12 +688,10 @@ impl CheckResult {
                     format!("відео є (канал {channel}), не зашифроване; код не потрібен")
                 }
             },
-            CheckResult::Refused { channel, code } => {
-                format!(
-                    "ретранслятор відмовив (канал {channel}): код {code}{}",
-                    result_hint(code)
-                )
-            }
+            CheckResult::Refused { channel, code } => format!(
+                "ретранслятор відмовив (канал {channel}): код {code}{}",
+                result_hint(code)
+            ),
             CheckResult::NoVideo { channel } => {
                 format!("потік відкрито (канал {channel}), але відео не надійшло вчасно")
             }
@@ -237,24 +702,6 @@ impl CheckResult {
                 "канали є, але Hik-Connect не дав адреси сервера ретранслятора".into()
             }
         }
-    }
-}
-
-/// Значення кодів відмови з довідника кодів помилок EZVIZ (не перевірено для Hik-Connect).
-pub fn result_hint(code: u64) -> &'static str {
-    match code {
-        5402 => " (немає запису за цей час)",
-        5404 => " (пристрій не підключений до ретранслятора)",
-        5405 => " (ретранслятор не дочекався відповіді пристрою)",
-        5406 => " (токен VTDU недійсний)",
-        5409 => " (на пристрої ввімкнено захист приватності)",
-        5411 => " (немає прав для токена)",
-        5415 => " (неправильний канал)",
-        5451 => " (пристрій не підтримує цей потік)",
-        5452 | 5458 => " (пристрій не зміг з'єднатися з ретранслятором)",
-        5454 | 5455 | 5457 => " (час з'єднання пристрою з ретранслятором вичерпано)",
-        5456 => " (камера каналу недоступна; трапляється на порожніх каналах)",
-        _ => "",
     }
 }
 
@@ -279,70 +726,65 @@ impl Default for CheckOptions {
     }
 }
 
+/// Висновок за першим VPS потоку; `None` — VPS не прийшов до `until`.
+fn first_vps_verdict<S: Read + Write>(
+    stream: &mut RelayStream<S>,
+    until: Instant,
+) -> Result<Option<Verdict>, RelayError> {
+    match stream.next_nal(until) {
+        Ok(Some(_)) => Ok(Some(if stream.encrypted() == Some(true) {
+            Verdict::CodeOk
+        } else {
+            Verdict::NotEncrypted
+        })),
+        Ok(None) => Ok(None),
+        Err(RelayError::NeedCode) => Ok(Some(Verdict::NeedCode)),
+        Err(RelayError::WrongCode) => Ok(Some(Verdict::CodeWrong)),
+        Err(e) => Err(e),
+    }
+}
+
 /// Перевірити пристрій через ретранслятор: субпотік першого каналу з відео і перший VPS.
-/// `code` — код перевірки (ключ шифрування відео), якщо є.
+/// `code` — код перевірки (ключ шифрування відео), якщо є. Помилка
+/// `Api(SessionExpired)` означає, що сесію не вдалося оновити: потрібен новий вхід.
 pub fn check(
-    client: &Client,
-    session: &Session,
+    relay: &Relay,
     serial: &str,
     code: Option<&str>,
     opts: CheckOptions,
-) -> Result<CheckResult, HikConnectError> {
-    let res = client.vtm_resources(session)?;
-    let channels = relay_channels(&res, serial);
-    let mut tokens: Vec<String> = Vec::new();
+) -> Result<CheckResult, RelayError> {
     let mut last = CheckResult::NoChannels;
-    for ch in channels.iter().take(opts.max_channels.max(1)) {
-        let server = match client.stream_server_config(session, serial, ch.channel) {
-            Ok(Value::Object(m)) => server_of(&m).or_else(|| ch.server.clone()),
-            Err(HikConnectError::SessionExpired) => return Err(HikConnectError::SessionExpired),
-            _ => ch.server.clone(),
-        };
-        let Some((host, port)) = server else {
-            if last == CheckResult::NoChannels {
-                last = CheckResult::NoServer;
-            }
-            continue;
-        };
-        if tokens.is_empty() {
-            tokens = client.vtdu_tokens(session)?.0;
-        }
-        let Some(token) = tokens.pop() else {
-            return Err(HikConnectError::Json("токени VTDU: порожній список".into()));
-        };
-        let url = vtm::live_url(&LiveUrl {
-            host: &host,
-            port,
-            serial,
-            stream_biz_url: &ch.stream_biz_url,
-            vtdu_token: &token,
-            channel: ch.channel,
-            stream: STREAM_SUB,
-            client_type: CLIENT_TYPE,
-            timestamp_ms: SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as u64),
-        });
-        let (mut conn, info, _) = vtm::open(&url, opts.timeout)?;
-        if let Some(r) = info.result.filter(|&r| r != 0) {
-            last = CheckResult::Refused {
-                channel: ch.channel,
-                code: r,
-            };
-            if r == RESULT_EMPTY_CHANNEL {
+    let req = Request::Live { stream: STREAM_SUB };
+    for ch in relay
+        .channels(serial)?
+        .iter()
+        .take(opts.max_channels.max(1))
+    {
+        let mut stream = match relay.open(serial, ch.channel, &req, code, opts.timeout) {
+            Ok(s) => s,
+            Err(RelayError::NoServer) => {
+                if last == CheckResult::NoChannels {
+                    last = CheckResult::NoServer;
+                }
                 continue;
             }
-            return Ok(last);
-        }
-        conn.get_mut()
-            .set_read_timeout(Some(Duration::from_millis(500)))
-            .map_err(|e| HikConnectError::Network(e.to_string()))?;
-        let ssn = info.stream_ssn.clone().unwrap_or_default();
-        return Ok(
-            match first_vps(&mut conn, &ssn, Instant::now() + opts.wait)? {
-                Some((nal, flagged)) => CheckResult::Video {
+            Err(RelayError::Refused(r)) => {
+                last = CheckResult::Refused {
                     channel: ch.channel,
-                    verdict: classify_vps(&nal, flagged, code),
+                    code: r,
+                };
+                if r == RESULT_EMPTY_CHANNEL {
+                    continue;
+                }
+                return Ok(last);
+            }
+            Err(e) => return Err(e),
+        };
+        return Ok(
+            match first_vps_verdict(&mut stream, Instant::now() + opts.wait)? {
+                Some(verdict) => CheckResult::Video {
+                    channel: ch.channel,
+                    verdict,
                 },
                 None => CheckResult::NoVideo {
                     channel: ch.channel,
@@ -358,6 +800,7 @@ mod tests {
     use super::*;
     use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
     use serde_json::json;
+    use std::net::TcpListener;
 
     /// VPS з правильним зарезервованим полем `0xFFFF` і тілом понад 16 байт.
     fn vps() -> Vec<u8> {
@@ -366,12 +809,18 @@ mod tests {
         v
     }
 
+    fn idr() -> Vec<u8> {
+        let mut v = vec![0x26, 0x01, 0xAF];
+        v.extend((0..60).map(|i| (i * 7 + 1) as u8));
+        v
+    }
+
     /// Зашифрувати NAL так, як це робить реєстратор (AES-128-ECB тіла після заголовка).
     fn encrypt(nal: &[u8], code: &str) -> Vec<u8> {
         let mut out = nal.to_vec();
         let cipher = aes::Aes128::new(&Array::from(hevc::key_from_str(code)));
         let body = &mut out[2..];
-        let n = body.len().min(4096);
+        let n = body.len().min(hevc::ENCRYPTED_PREFIX);
         for chunk in body[..n].as_chunks_mut::<16>().0 {
             let mut block = Array::from(*chunk);
             cipher.encrypt_block(&mut block);
@@ -380,11 +829,22 @@ mod tests {
         out
     }
 
+    fn rtp(seq: u16, ts: u32, encrypted: bool, nal: &[u8]) -> Vec<u8> {
+        let mut p = vec![0x80 | if encrypted { 0x10 } else { 0 }, hevc::PT_VIDEO];
+        p.extend_from_slice(&seq.to_be_bytes());
+        p.extend_from_slice(&ts.to_be_bytes());
+        p.extend_from_slice(&[0x55, 0x66, 0x77, 0x88]);
+        if encrypted {
+            p.extend_from_slice(&[0x40, 0x00, 0x00, 0x01, 0x80, 0, 0, 0]);
+        }
+        p.extend_from_slice(nal);
+        p
+    }
+
     #[test]
     fn verdict_by_code() {
         let plain = vps();
         let enc = encrypt(&plain, "ABCDEF");
-        // Перевірка самого тесту: розшифровка правильним кодом відновлює VPS.
         let mut back = enc.clone();
         hevc::Decryptor::new(&hevc::key_from_str("ABCDEF")).decrypt_nal(&mut back);
         assert_eq!(back, plain);
@@ -431,7 +891,52 @@ mod tests {
         assert!(relay_channels(&json!({}), "SN1").is_empty());
     }
 
-    /// Потік у пам'яті: читання з готових байтів, запис — у вектор.
+    #[test]
+    fn retryable_errors() {
+        assert!(!RelayError::Refused(RESULT_NOT_CONNECTED).retryable());
+        assert!(!RelayError::Refused(RESULT_EMPTY_CHANNEL).retryable());
+        assert!(!RelayError::Refused(RESULT_NO_RECORD).retryable());
+        assert!(RelayError::Refused(5405).retryable());
+        assert!(!RelayError::WrongCode.retryable() && !RelayError::NeedCode.retryable());
+        assert!(RelayError::Api(HikConnectError::Network("x".into())).retryable());
+        assert!(RelayError::Api(HikConnectError::Http(503)).retryable());
+        assert!(!RelayError::Api(HikConnectError::Http(403)).retryable());
+        assert!(!RelayError::Api(HikConnectError::SessionExpired).retryable());
+        assert!(
+            RelayError::Refused(RESULT_NOT_CONNECTED)
+                .to_string()
+                .contains("не підключений")
+        );
+    }
+
+    #[test]
+    fn timestamps_unwrap() {
+        let mut u = Unwrap::default();
+        let near_end = u64::from(u32::MAX) - 10;
+        assert_eq!(u.push(near_end, 32), near_end);
+        assert_eq!(u.push(5, 32), (1u64 << 32) + 5);
+        // Невеликий крок назад (перестановка кадрів) — не перехід через нуль.
+        assert_eq!(u.push(2, 32), (1u64 << 32) + 2);
+        let mut p = Unwrap::default();
+        assert_eq!(p.push((1 << 33) - 1, 33), (1 << 33) - 1);
+        assert_eq!(p.push(0, 33), 1 << 33);
+        // B-кадри поряд із переходом через нуль (порядок декодування).
+        let n = 1u64 << 33;
+        let mut b = Unwrap::default();
+        let got: Vec<u64> = [n - 6000, 1500, n - 3000, 4500]
+            .iter()
+            .map(|&v| b.push(v, 33))
+            .collect();
+        assert_eq!(got, vec![n - 6000, n + 1500, n - 3000, n + 4500]);
+        // Кадр до першого на початку — нуль, без переповнення.
+        let mut s = Unwrap::default();
+        assert_eq!(
+            (s.push(10, 32), s.push(u64::from(u32::MAX) - 5, 32)),
+            (10, 0)
+        );
+    }
+
+    /// Потік у пам'яті: читання з готових байтів (далі — «немає даних»), запис — у вектор.
     struct Mem {
         input: std::io::Cursor<Vec<u8>>,
         output: Vec<u8>,
@@ -439,7 +944,13 @@ mod tests {
 
     impl Read for Mem {
         fn read(&mut self, b: &mut [u8]) -> std::io::Result<usize> {
-            self.input.read(b)
+            match self.input.read(b)? {
+                0 => {
+                    std::thread::sleep(Duration::from_millis(1));
+                    Err(std::io::ErrorKind::WouldBlock.into())
+                }
+                n => Ok(n),
+            }
         }
     }
 
@@ -453,73 +964,375 @@ mod tests {
         }
     }
 
-    fn conn(packets: &[(u8, Vec<u8>)]) -> Conn<Mem> {
+    fn mem_stream(list: &[(u8, Vec<u8>)], code: Option<&str>) -> RelayStream<Mem> {
         let mut input = Vec::new();
-        for (i, (ch, body)) in packets.iter().enumerate() {
+        for (i, (ch, body)) in list.iter().enumerate() {
             input.extend(vtm::encode_packet(body, *ch, 0, i as u16).unwrap());
         }
-        Conn::new(Mem {
+        let conn = Conn::new(Mem {
             input: std::io::Cursor::new(input),
             output: Vec::new(),
-        })
+        });
+        RelayStream::new(conn, String::new(), code)
     }
 
-    fn rtp(seq: u16, encrypted: bool, nal: &[u8]) -> Vec<u8> {
-        let mut p = vec![0x80 | if encrypted { 0x10 } else { 0 }, hevc::PT_VIDEO];
-        p.extend_from_slice(&seq.to_be_bytes());
-        p.extend_from_slice(&[0, 0, 0, 1, 0x55, 0x66, 0x77, 0x88]);
-        if encrypted {
-            p.extend_from_slice(&[0x40, 0x00, 0x00, 0x01, 0x80, 0, 0, 0]);
-        }
-        p.extend_from_slice(nal);
-        p
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_millis(100)
     }
 
     #[test]
-    fn first_vps_from_rtp_skips_other_packets() {
-        let enc = encrypt(&vps(), "ABCDEF");
-        let far = Instant::now() + Duration::from_secs(5);
-        let mut c = conn(&[
+    fn stream_decrypts_from_first_vps() {
+        let list = [
             (channel::MESSAGE, vec![1, 2, 3]),
-            (channel::STREAM, rtp(1, false, &[0x02, 0x01, 0xAA])),
-            (channel::STREAM, rtp(2, true, &enc)),
-        ]);
-        let (nal, flagged) = first_vps(&mut c, "", far).unwrap().unwrap();
-        assert!(flagged);
-        assert_eq!(classify_vps(&nal, flagged, Some("ABCDEF")), Verdict::CodeOk);
-        // Потік закрився без VPS — помилка мережі, не «немає відео».
-        let mut c = conn(&[(channel::STREAM, rtp(1, false, &[0x02, 0x01, 0xAA]))]);
-        assert!(matches!(
-            first_vps(&mut c, "", far),
-            Err(HikConnectError::Network(_))
-        ));
-        // Час вичерпано до першого пакета.
-        let mut c = conn(&[(channel::STREAM, rtp(1, false, &vps()))]);
-        assert_eq!(first_vps(&mut c, "", Instant::now()).unwrap(), None);
+            // До першого VPS — пропускається.
+            (channel::STREAM, rtp(1, 100, false, &[0x02, 0x01, 0xAA])),
+            (
+                channel::STREAM,
+                rtp(2, 3600, true, &encrypt(&vps(), "ABCDEF")),
+            ),
+            (
+                channel::STREAM,
+                rtp(3, 3600, true, &encrypt(&idr(), "ABCDEF")),
+            ),
+            (channel::STREAM, rtp(4, 7200, false, &[0x02, 0x01, 0xBB])),
+        ];
+        let mut s = mem_stream(&list, Some("ABCDEF"));
+        let a = s.next_nal(soon()).unwrap().unwrap();
+        assert_eq!((a.data, a.ts), (vps(), 3600));
+        assert_eq!(s.encrypted(), Some(true));
+        assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, idr());
+        let c = s.next_nal(soon()).unwrap().unwrap();
+        assert_eq!((c.data, c.ts), (vec![0x02, 0x01, 0xBB], 7200));
+        // Даних більше немає: до межі часу — `None`, потік не закрито.
+        assert_eq!(s.next_nal(soon()).unwrap(), None);
+        let st = s.stats();
+        assert_eq!((st.packets, st.nals, st.decrypted), (4, 3, 2));
+        assert_eq!(s.is_ps(), Some(false));
     }
 
     #[test]
-    fn first_vps_from_mpeg_ps() {
-        let plain = vps();
-        // Пакет PS (заголовок 14 байт) і PES відео з VPS, потім PES зі стартовим кодом
-        // наступного NAL: VPS виходить, коли видно наступний стартовий код.
+    fn stream_rejects_wrong_or_missing_code() {
+        let list = [(channel::STREAM, rtp(1, 0, true, &encrypt(&vps(), "ABCDEF")))];
+        let mut s = mem_stream(&list, Some("QWERTY"));
+        assert_eq!(s.next_nal(soon()), Err(RelayError::WrongCode));
+        let mut s = mem_stream(&list, None);
+        assert_eq!(s.next_nal(soon()), Err(RelayError::NeedCode));
+        // Без шифрування код не потрібен.
+        let list = [(channel::STREAM, rtp(1, 0, false, &vps()))];
+        let mut s = mem_stream(&list, None);
+        assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, vps());
+        assert_eq!(s.encrypted(), Some(false));
+    }
+
+    #[test]
+    fn stream_sends_keepalive() {
+        let mut s = mem_stream(&[], None);
+        s.ssn = "s1".into();
+        s.keepalive_every = Duration::from_millis(10);
+        s.next_keepalive = Instant::now();
+        let r = s.next_nal(Instant::now() + Duration::from_millis(50));
+        assert_eq!(r, Ok(None));
+        let out = &s.conn.get_ref().output;
+        let h: [u8; vtm::HEADER_SIZE] = out[..vtm::HEADER_SIZE].try_into().unwrap();
+        let (ch, _, _, c) = vtm::decode_header(&h).unwrap();
+        assert_eq!((ch, c), (channel::MESSAGE, code::KEEPALIVE_REQ));
+        let one = vtm::HEADER_SIZE + vtm::keepalive_request("s1").len();
+        assert!(out.len() >= 2 * one, "кілька keepalive за 50 мс");
+    }
+
+    /// PES відео з PTS і, за потреби, позначкою шифрування.
+    fn pes(payload: &[u8], pts: u64, scrambled: bool) -> Vec<u8> {
+        let mut v = vec![0, 0, 1, ps::VIDEO_ID];
+        let len = u16::try_from(payload.len() + 8).unwrap();
+        v.extend_from_slice(&len.to_be_bytes());
+        v.push(if scrambled { 0x90 } else { 0x80 });
+        v.extend_from_slice(&[0x80, 5]);
+        v.push(0x21 | ((((pts >> 30) & 0x07) as u8) << 1));
+        v.push((pts >> 22) as u8);
+        v.push(0x01 | (((pts >> 14) as u8) & 0xFE));
+        v.push((pts >> 7) as u8);
+        v.push(0x01 | (((pts << 1) as u8) & 0xFE));
+        v.extend_from_slice(payload);
+        v
+    }
+
+    #[test]
+    fn stream_from_mpeg_ps_with_pts() {
         let pack = [0, 0, 1, 0xBA, 0x44, 0, 4, 0, 4, 1, 0, 0, 3, 0xF8];
-        let pes = |payload: &[u8]| {
-            let mut v = vec![0, 0, 1, 0xE0];
-            let len = (payload.len() + 3) as u16;
-            v.extend_from_slice(&len.to_be_bytes());
-            v.extend_from_slice(&[0x80, 0x00, 0x00]);
-            v.extend_from_slice(payload);
-            v
+        let with = |p: Vec<u8>| [pack.to_vec(), p].concat();
+        let start = [0u8, 0, 0, 1];
+        let enc = encrypt(&vps(), "ABCDEF");
+        let list = [
+            (
+                channel::STREAM,
+                with(pes(&[&start[..], &enc].concat(), 9000, true)),
+            ),
+            (
+                channel::STREAM,
+                with(pes(
+                    &[&start[..], &[0x02, 0x01, 0xAA]].concat(),
+                    12600,
+                    false,
+                )),
+            ),
+            (
+                channel::STREAM,
+                with(pes(
+                    &[&start[..], &[0x02, 0x01, 0xBB]].concat(),
+                    16200,
+                    false,
+                )),
+            ),
+        ];
+        let mut s = mem_stream(&list, Some("ABCDEF"));
+        let a = s.next_nal(soon()).unwrap().unwrap();
+        assert_eq!((a.data, a.ts), (vps(), 9000));
+        let b = s.next_nal(soon()).unwrap().unwrap();
+        assert_eq!((b.data, b.ts), (vec![0x02, 0x01, 0xAA], 12600));
+        assert_eq!(s.is_ps(), Some(true));
+        assert_eq!(s.encrypted(), Some(true));
+    }
+
+    /// Тестовий сервер VTM: приймає `StreamInfoReq`, відповідає `rsp`, надсилає `media` і
+    /// ще трохи тримає з'єднання. Повертає тіло запиту.
+    fn server(
+        rsp: vtm::StreamInfo,
+        media: Vec<Vec<u8>>,
+    ) -> (u16, std::thread::JoinHandle<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            let (tcp, _) = l.accept().unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut c = Conn::new(tcp);
+            let req = c.read().unwrap();
+            assert_eq!(req.code, code::STREAMINFO_REQ);
+            c.send(
+                &vtm::encode_stream_info(&rsp),
+                channel::MESSAGE,
+                code::STREAMINFO_RSP,
+            )
+            .unwrap();
+            for m in &media {
+                c.send(m, channel::STREAM, 0).unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(300));
+            req.body
+        });
+        (port, h)
+    }
+
+    #[test]
+    fn open_follows_redirect_and_reads_video() {
+        let (vtdu, h2) = server(
+            vtm::StreamInfo {
+                result: Some(0),
+                stream_ssn: Some("ssn".into()),
+                ..Default::default()
+            },
+            vec![rtp(1, 90, false, &vps())],
+        );
+        let (vtm_port, h1) = server(
+            vtm::StreamInfo {
+                result: Some(1),
+                stream_url: Some(format!("ysproto://127.0.0.1:{vtdu}/live?dev=SN1")),
+                vtm_stream_key: Some("k".into()),
+                ..Default::default()
+            },
+            vec![],
+        );
+        let url = format!("ysproto://127.0.0.1:{vtm_port}/live?dev=SN1&chn=1");
+        let mut s = RelayStream::open(&url, Duration::from_secs(2), false, None).unwrap();
+        let n = s
+            .next_nal(Instant::now() + Duration::from_secs(2))
+            .unwrap()
+            .unwrap();
+        assert_eq!(n.data, vps());
+        // Другий запит несе ключ перенаправлення (поле 2).
+        let second = h2.join().unwrap();
+        let fields = vtm::read_fields(&second).unwrap();
+        assert!(fields.iter().any(|(f, _)| *f == 2));
+        h1.join().unwrap();
+    }
+
+    #[test]
+    fn open_reports_refusal() {
+        let (port, h) = server(
+            vtm::StreamInfo {
+                result: Some(RESULT_NOT_CONNECTED),
+                ..Default::default()
+            },
+            vec![],
+        );
+        let url = format!("ysproto://127.0.0.1:{port}/live?dev=SN1");
+        let r = RelayStream::open(&url, Duration::from_secs(2), false, None);
+        assert_eq!(r.err(), Some(RelayError::Refused(RESULT_NOT_CONNECTED)));
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn first_vps_verdicts() {
+        let list = [(channel::STREAM, rtp(1, 0, true, &encrypt(&vps(), "ABCDEF")))];
+        let mut s = mem_stream(&list, Some("ABCDEF"));
+        assert_eq!(first_vps_verdict(&mut s, soon()), Ok(Some(Verdict::CodeOk)));
+        let mut s = mem_stream(&list, Some("QWERTY"));
+        assert_eq!(
+            first_vps_verdict(&mut s, soon()),
+            Ok(Some(Verdict::CodeWrong))
+        );
+        let mut s = mem_stream(&list, None);
+        assert_eq!(
+            first_vps_verdict(&mut s, soon()),
+            Ok(Some(Verdict::NeedCode))
+        );
+        let mut s = mem_stream(&[], None);
+        assert_eq!(first_vps_verdict(&mut s, soon()), Ok(None));
+    }
+
+    /// Штучний API Hik-Connect: перший запит ресурсів — 401 (сесія прострочена), далі
+    /// відповіді з ресурсами, токенами і сервером VTM `vtm_port`. Повертає адресу і
+    /// журнал запитів (метод і шлях).
+    fn api(vtm_port: u16) -> (String, std::sync::Arc<Mutex<Vec<String>>>) {
+        use std::io::{BufRead, BufReader};
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        let log = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let log2 = log.clone();
+        std::thread::spawn(move || {
+            for tcp in l.incoming() {
+                let Ok(tcp) = tcp else { break };
+                let mut r = BufReader::new(tcp.try_clone().unwrap());
+                let mut line = String::new();
+                r.read_line(&mut line).unwrap();
+                let mut len = 0;
+                loop {
+                    let mut h = String::new();
+                    r.read_line(&mut h).unwrap();
+                    if h.trim().is_empty() {
+                        break;
+                    }
+                    if let Some(v) = h.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap();
+                    }
+                }
+                let mut body = vec![0; len];
+                r.read_exact(&mut body).unwrap();
+                let req: Vec<&str> = line.split_whitespace().take(2).collect();
+                let req = req.join(" ");
+                let first = !log2
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l: &String| l.contains("pagelist"));
+                log2.lock().unwrap().push(req.clone());
+                let (status, json) = if req.contains("pagelist") && first {
+                    (401, json!({}))
+                } else if req.contains("pagelist") {
+                    (
+                        200,
+                        json!({"meta": {"code": 200}, "page": {"hasNext": false},
+                            "resourceInfos": [{"deviceSerial": "SN1", "localIndex": "1",
+                                "resourceId": "r1", "streamBizUrl": "biz=1"}],
+                            "VTM": {}}),
+                    )
+                } else if req.starts_with("PUT /v3/apigateway/login") {
+                    (
+                        200,
+                        json!({"meta": {"code": 200},
+                            "sessionInfo": {"sessionId": "s2", "refreshSessionId": "r2"}}),
+                    )
+                } else if req.contains("/api/user/token/get") {
+                    (
+                        200,
+                        json!({"meta": {"code": 200}, "tokenArray": ["t1", "t2", "t3"]}),
+                    )
+                } else if req.contains("/v3/streaming/vtm/SN1/1") {
+                    (
+                        200,
+                        json!({"meta": {"code": 200},
+                            "streamServerConfig": {"externalIp": "127.0.0.1", "port": vtm_port}}),
+                    )
+                } else {
+                    (404, json!({}))
+                };
+                let body = json.to_string();
+                let mut w = tcp;
+                write!(
+                    w,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n\
+                     Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        (base, log)
+    }
+
+    #[test]
+    fn relay_refreshes_session_caches_and_checks() {
+        let (vtm_port, h) = server(
+            vtm::StreamInfo {
+                result: Some(0),
+                stream_ssn: Some("ssn".into()),
+                ..Default::default()
+            },
+            vec![rtp(1, 90, true, &encrypt(&vps(), "ABCDEF"))],
+        );
+        let (base, log) = api(vtm_port);
+        let mut cfg = crate::Config::new("0".repeat(32));
+        cfg.timeout = Duration::from_secs(5);
+        let session = Session {
+            base_url: base,
+            session_id: "s1".into(),
+            refresh_id: "r1".into(),
+            user_id: "u".into(),
+            expires_at: None,
         };
-        let mut first = pack.to_vec();
-        first.extend(pes(&[[0u8, 0, 0, 1].as_slice(), &plain].concat()));
-        let mut second = pack.to_vec();
-        second.extend(pes(&[0, 0, 0, 1, 0x42, 0x01, 0xAA]));
-        let mut c = conn(&[(channel::STREAM, first), (channel::STREAM, second)]);
-        let far = Instant::now() + Duration::from_secs(5);
-        let (nal, flagged) = first_vps(&mut c, "", far).unwrap().unwrap();
-        assert_eq!((nal, flagged), (plain, false));
+        let relay = Relay::new(Client::new(cfg).unwrap(), session);
+        let r = check(&relay, "SN1", Some("ABCDEF"), CheckOptions::default()).unwrap();
+        assert_eq!(
+            r,
+            CheckResult::Video {
+                channel: 1,
+                verdict: Verdict::CodeOk
+            }
+        );
+        h.join().unwrap();
+        // Сесію оновлено один раз; віддається для збереження один раз.
+        assert_eq!(relay.take_updated_session().unwrap().session_id, "s2");
+        assert!(relay.take_updated_session().is_none());
+        // Ще дві адреси: ресурси з кешу, токени з запасу.
+        let live = Request::Live {
+            stream: STREAM_MAIN,
+        };
+        let url = relay.url("SN1", 1, &live).unwrap();
+        assert!(url.starts_with(&format!("ysproto://127.0.0.1:{vtm_port}/live?")));
+        relay.url("SN1", 1, &live).unwrap();
+        assert_eq!(relay.url("SN1", 2, &live), Err(RelayError::NoChannel(2)));
+        let archive = Request::Playback {
+            begin: "2026-12-16 10:00:00".into(),
+            end: "2026-12-16T10:05:00".into(),
+        };
+        let url = relay.url("SN1", 1, &archive).unwrap();
+        assert!(url.contains("/playback?") && url.contains("20261216T100000Z"));
+        let bad = Request::Playback {
+            begin: "вчора".into(),
+            end: "2026-12-16T10:05:00".into(),
+        };
+        assert!(matches!(
+            relay.url("SN1", 1, &bad),
+            Err(RelayError::Api(HikConnectError::Invalid(_)))
+        ));
+        let log = log.lock().unwrap().clone();
+        let count = |p: &str| log.iter().filter(|l| l.contains(p)).count();
+        assert_eq!(count("pagelist"), 2, "{log:?}");
+        assert_eq!(count("apigateway/login"), 1, "{log:?}");
+        assert_eq!(
+            count("token/get"),
+            2,
+            "три токени на чотири адреси: {log:?}"
+        );
     }
 
     #[test]

@@ -250,6 +250,25 @@ impl std::fmt::Debug for StreamInfo {
     }
 }
 
+/// Тіло `StreamInfoRsp` для тестових серверів.
+#[cfg(test)]
+pub(crate) fn encode_stream_info(info: &StreamInfo) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Some(r) = info.result {
+        put_int(&mut out, 1, r);
+    }
+    for (field, v) in [
+        (4, &info.stream_ssn),
+        (5, &info.vtm_stream_key),
+        (7, &info.stream_url),
+    ] {
+        if let Some(v) = v {
+            put_bytes(&mut out, field, v.as_bytes());
+        }
+    }
+    out
+}
+
 pub fn parse_stream_info(body: &[u8]) -> Result<StreamInfo, HikConnectError> {
     let f = read_fields(body)?;
     Ok(StreamInfo {
@@ -570,6 +589,10 @@ impl<S: Read + Write> Conn<S> {
 
     pub fn get_mut(&mut self) -> &mut S {
         &mut self.io
+    }
+
+    pub fn get_ref(&self) -> &S {
+        &self.io
     }
 }
 
