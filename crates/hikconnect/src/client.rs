@@ -60,6 +60,15 @@ impl Config {
     }
 }
 
+impl Config {
+    /// Регіональна адреса API, збережена після попереднього входу. Приймається лише для
+    /// довірених доменів, як і перехід за `apiDomain`: туди піде пароль.
+    pub fn set_saved_api(&mut self, url: &str) -> Result<(), HikConnectError> {
+        self.base_url = trusted_base(self, url)?;
+        Ok(())
+    }
+}
+
 /// Новий ідентифікатор установки: 32 шістнадцяткові цифри.
 pub fn new_feature_code() -> String {
     let now = SystemTime::now()
@@ -346,46 +355,51 @@ impl Client {
 
     /// Базова адреса з `apiDomain`, якщо домен довірений.
     fn trusted_base(&self, domain: &str) -> Result<String, HikConnectError> {
-        let domain = domain.trim().trim_end_matches('/');
-        let (scheme, rest) = if let Some(r) = domain.strip_prefix("https://") {
-            ("https", r)
-        } else if let Some(r) = domain.strip_prefix("http://") {
-            if !self.cfg.allow_http {
-                return Err(HikConnectError::UntrustedDomain(
-                    domain.chars().take(100).collect(),
-                ));
-            }
-            ("http", r)
-        } else {
-            ("https", domain)
-        };
-        let untrusted = || HikConnectError::UntrustedDomain(domain.chars().take(100).collect());
-        // Лише `ім'я[:порт]` без шляху: будь-який інший символ (`#`, `?`, `\`, `@` тощо)
-        // змінив би хост, до якого насправді піде запит, після перевірки.
-        let (host, port) = match rest.split_once(':') {
-            Some((h, p)) => (h, Some(p)),
-            None => (rest, None),
-        };
-        let host_ok = !host.is_empty()
-            && host
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
-        let port_ok = port.is_none_or(|p| {
-            !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
-        });
-        if !host_ok || !port_ok {
-            return Err(untrusted());
-        }
-        let host = host.to_ascii_lowercase();
-        let trusted = self.cfg.trusted_domains.iter().any(|t| {
-            let t = t.to_ascii_lowercase();
-            host == t || host.ends_with(&format!(".{t}"))
-        });
-        if !trusted {
-            return Err(untrusted());
-        }
-        Ok(format!("{scheme}://{rest}"))
+        trusted_base(&self.cfg, domain)
     }
+}
+
+/// Базова адреса з домену, якщо він у `cfg.trusted_domains`: лише `ім'я[:порт]`.
+fn trusted_base(cfg: &Config, domain: &str) -> Result<String, HikConnectError> {
+    let domain = domain.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(r) = domain.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = domain.strip_prefix("http://") {
+        if !cfg.allow_http {
+            return Err(HikConnectError::UntrustedDomain(
+                domain.chars().take(100).collect(),
+            ));
+        }
+        ("http", r)
+    } else {
+        ("https", domain)
+    };
+    let untrusted = || HikConnectError::UntrustedDomain(domain.chars().take(100).collect());
+    // Лише `ім'я[:порт]` без шляху: будь-який інший символ (`#`, `?`, `\`, `@` тощо)
+    // змінив би хост, до якого насправді піде запит, після перевірки.
+    let (host, port) = match rest.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (rest, None),
+    };
+    let host_ok = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-');
+    let port_ok = port.is_none_or(|p| {
+        !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()
+    });
+    if !host_ok || !port_ok {
+        return Err(untrusted());
+    }
+    let host = host.to_ascii_lowercase();
+    let trusted = cfg.trusted_domains.iter().any(|t| {
+        let t = t.to_ascii_lowercase();
+        host == t || host.ends_with(&format!(".{t}"))
+    });
+    if !trusted {
+        return Err(untrusted());
+    }
+    Ok(format!("{scheme}://{rest}"))
 }
 
 /// Тіло форми для запиту.
@@ -559,6 +573,15 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn saved_api_must_be_trusted() {
+        let mut cfg = Config::new("0123456789abcdef0123456789abcdef");
+        cfg.set_saved_api("https://apiieu.hik-connect.com").unwrap();
+        assert_eq!(cfg.base_url, "https://apiieu.hik-connect.com");
+        assert!(cfg.set_saved_api("https://evil.example").is_err());
+        assert_eq!(cfg.base_url, "https://apiieu.hik-connect.com");
     }
 
     #[test]

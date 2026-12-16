@@ -8,6 +8,7 @@ mod client;
 mod device;
 mod error;
 mod shape;
+pub mod sync;
 
 pub use client::{
     Client, Config, DEFAULT_BASE_URL, MAX_PAGES, PAGE_LIMIT, Session, TRUSTED_DOMAINS,

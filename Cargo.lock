@@ -1458,6 +1458,7 @@ dependencies = [
 name = "hikview-hikconnect"
 version = "0.1.0"
 dependencies = [
+ "hikview-core",
  "md-5",
  "reqwest",
  "serde_json",

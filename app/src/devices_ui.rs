@@ -48,6 +48,9 @@ pub struct Status {
 struct Editor {
     /// Наявний пристрій; `None` — новий.
     id: Option<String>,
+    /// Збережений пристрій, який редагується: поля, яких немає у формі (джерело, серійний
+    /// номер, запасна адреса, канали), беруться з нього.
+    base: Option<Device>,
     name: String,
     host: String,
     http_port: String,
@@ -340,6 +343,7 @@ impl Screen {
         self.editor = Some(match d {
             Some(d) => Editor {
                 id: Some(d.id.clone()),
+                base: Some(d.clone()),
                 name: d.name,
                 host: d.host,
                 http_port: d.http_port.map(|p| p.to_string()).unwrap_or_default(),
@@ -353,6 +357,7 @@ impl Screen {
             },
             None => Editor {
                 id: None,
+                base: None,
                 name: String::new(),
                 host: String::new(),
                 http_port: String::new(),
@@ -593,12 +598,21 @@ impl Editor {
             port(&self.rtsp_port, "порт RTSP", &mut errors).unwrap_or(DEFAULT_RTSP_PORT);
         // Новий пристрій отримає ідентифікатор під час збереження; тут — лише для перевірки
         // полів (`is_new` в `Action::Save` вирішує, що це новий пристрій).
-        let mut d = Device::new(
-            self.id.clone().unwrap_or_else(|| "d1".into()),
-            self.name.trim(),
-            self.host.trim(),
-            self.user.trim(),
-        );
+        let mut d = match &self.base {
+            Some(base) => {
+                let mut d = base.clone();
+                d.name = self.name.trim().to_owned();
+                d.host = self.host.trim().to_owned();
+                d.user = self.user.trim().to_owned();
+                d
+            }
+            None => Device::new(
+                self.id.clone().unwrap_or_else(|| "d1".into()),
+                self.name.trim(),
+                self.host.trim(),
+                self.user.trim(),
+            ),
+        };
         d.http_port = http_port;
         d.rtsp_port = rtsp_port;
         d.https = self.https;
@@ -637,6 +651,7 @@ mod tests {
     fn editor() -> Editor {
         Editor {
             id: None,
+            base: None,
             name: " Офіс ".into(),
             host: "10.0.0.2".into(),
             http_port: String::new(),
@@ -648,6 +663,31 @@ mod tests {
             errors: Vec::new(),
             check: Check::Idle,
         }
+    }
+
+    #[test]
+    fn editing_keeps_fields_not_in_form() {
+        let mut base = Device::new("d4", "Склад", "10.0.0.9", "admin");
+        base.source = hikview_core::devices::Source::Hikconnect;
+        base.serial = Some("SN0001".into());
+        base.remote_host = Some("203.0.113.5".into());
+        base.remote_rtsp_port = Some(10554);
+        base.channels = vec![hikview_core::devices::ChannelPref {
+            number: 2,
+            name: Some("Двір".into()),
+            hidden: false,
+        }];
+        let mut e = editor();
+        e.id = Some("d4".into());
+        e.base = Some(base.clone());
+        let d = e.device().unwrap();
+        assert_eq!(d.name, "Офіс");
+        assert_eq!(d.host, "10.0.0.2");
+        assert_eq!(d.source, base.source);
+        assert_eq!(d.serial, base.serial);
+        assert_eq!(d.remote_host, base.remote_host);
+        assert_eq!(d.remote_rtsp_port, Some(10554));
+        assert_eq!(d.channels, base.channels);
     }
 
     #[test]

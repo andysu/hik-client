@@ -42,9 +42,20 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, id: &str) -> Result<(), SecretError>;
 }
 
-/// Ім'я запису в сховищі для пристрою.
+/// Запис пароля акаунта Hik-Connect (не пристрою; ідентифікатори пристроїв «/» не містять).
+#[cfg_attr(not(test), expect(dead_code, reason = "екран Hik-Connect — етап 11.6"))]
+pub const HIKCONNECT_PASSWORD: &str = "hikconnect/password";
+/// Запис сесії Hik-Connect (ідентифікатори сесії, щоб не входити на кожному запуску).
+#[cfg_attr(not(test), expect(dead_code, reason = "екран Hik-Connect — етап 11.6"))]
+pub const HIKCONNECT_SESSION: &str = "hikconnect/session";
+
+/// Ім'я запису в сховищі: для пристрою — `device/<id>`, записи з «/» — як є.
 fn account(id: &str) -> String {
-    format!("device/{}", id.to_ascii_lowercase())
+    if id.contains('/') {
+        id.to_owned()
+    } else {
+        format!("device/{}", id.to_ascii_lowercase())
+    }
 }
 
 /// Сховище секретів ОС.
@@ -295,6 +306,13 @@ pub fn self_check() -> Result<(), SecretError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_names() {
+        assert_eq!(account("D7"), "device/d7");
+        assert_eq!(account(HIKCONNECT_PASSWORD), "hikconnect/password");
+        assert_ne!(account(HIKCONNECT_SESSION), account(HIKCONNECT_PASSWORD));
+    }
 
     /// Сховище, що завжди недоступне.
     struct Broken;

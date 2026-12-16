@@ -8,6 +8,7 @@ publish.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hikview-core.workspace = true
 # Синхронний клієнт, як в ISAPI: виклики йдуть із фонових потоків. Хмарний API в
 # інтернеті, тож системний проксі не вимикаємо.
 reqwest = { workspace = true, features = ["blocking", "rustls"] }

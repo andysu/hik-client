@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 /// Поточна версія формату файлу.
-pub const FORMAT_VERSION: u32 = 1;
+/// Версії: 1 — Фаза 8; 2 — розділ `[hikconnect]` і запасна адреса `remote_*` (Фаза 11).
+/// Файл версії 1 читається без змін; старіша збірка на файлі версії 2 просить оновитись.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Ім'я файлу пристроїв у каталозі налаштувань.
 pub const FILE_NAME: &str = "devices.toml";
@@ -79,6 +81,15 @@ pub struct Device {
     /// Серійний номер (обов'язковий для пристроїв з Hik-Connect).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    /// Запасна адреса (зовнішня, з Hik-Connect): пробується, якщо `host` недоступний.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_host: Option<String>,
+    /// Порт ISAPI запасної адреси; без значення — як для `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_http_port: Option<u16>,
+    /// Порт RTSP запасної адреси; без значення — як для `host`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_rtsp_port: Option<u16>,
     /// Порядок, назви і приховані канали; порожньо — усі канали з реєстратора як є.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<ChannelPref>,
@@ -103,8 +114,29 @@ impl Device {
             insecure_tls: false,
             source: Source::Local,
             serial: None,
+            remote_host: None,
+            remote_http_port: None,
+            remote_rtsp_port: None,
             channels: Vec::new(),
         }
+    }
+
+    /// Ця сама адреса, але запасна: `host` і порти замінено на `remote_*`. `None`, якщо
+    /// запасної адреси немає.
+    pub fn remote(&self) -> Option<Device> {
+        let host = self.remote_host.clone()?;
+        let mut d = self.clone();
+        d.host = host;
+        if self.remote_http_port.is_some() {
+            d.http_port = self.remote_http_port;
+        }
+        if let Some(p) = self.remote_rtsp_port {
+            d.rtsp_port = p;
+        }
+        d.remote_host = None;
+        d.remote_http_port = None;
+        d.remote_rtsp_port = None;
+        Some(d)
     }
 
     /// Прибрати пробіли на краях назви, адреси, логіна, серійного номера і назв каналів.
@@ -115,6 +147,12 @@ impl Device {
         trim(&mut self.user);
         if let Some(s) = &mut self.serial {
             trim(s);
+        }
+        if let Some(h) = &mut self.remote_host {
+            trim(h);
+        }
+        if self.remote_host.as_deref() == Some("") {
+            self.remote_host = None;
         }
         for c in &mut self.channels {
             if let Some(n) = &mut c.name {
@@ -156,6 +194,17 @@ impl Device {
         match check_host(&self.host) {
             Ok(()) => {}
             Err(m) => bad(Field::Host, m),
+        }
+        if let Some(h) = &self.remote_host
+            && let Err(m) = check_host(h)
+        {
+            bad(Field::RemoteHost, &format!("запасна адреса: {m}"));
+        }
+        if self.remote_http_port == Some(0) || self.remote_rtsp_port == Some(0) {
+            bad(
+                Field::RemoteHost,
+                "порт запасної адреси має бути від 1 до 65535",
+            );
         }
         if self.http_port == Some(0) {
             bad(Field::HttpPort, "порт HTTP має бути від 1 до 65535");
@@ -235,7 +284,7 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Адреса: ім'я хоста, IPv4 або IPv6 (у квадратних дужках чи без), без схеми, порту і шляху.
-fn check_host(host: &str) -> Result<(), &'static str> {
+pub fn check_host(host: &str) -> Result<(), &'static str> {
     if host.is_empty() {
         return Err("адреса не може бути порожньою");
     }
@@ -297,6 +346,9 @@ pub enum Field {
     Https,
     Serial,
     Channels,
+    RemoteHost,
+    /// Розділ `[hikconnect]` файлу.
+    Account,
 }
 
 /// Помилка в полі пристрою.
@@ -323,9 +375,50 @@ pub struct DeviceList {
     /// повторюються, бо за ідентифікатором зберігається пароль.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub last_id: u64,
+    /// Акаунт Hik-Connect, з якого додано пристрої (Фаза 11).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hikconnect: Option<HikConnectAccount>,
     /// Пристрої в порядку показу.
     #[serde(default, rename = "device")]
     pub devices: Vec<Device>,
+}
+
+/// Акаунт Hik-Connect без секретів: пароль і сесія — у сховищі секретів ОС.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HikConnectAccount {
+    /// Логін акаунта (e-mail або телефон).
+    pub account: String,
+    /// Регіональна адреса API, на яку направив сервер при вході.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api: Option<String>,
+    /// Ідентифікатор цієї установки (32 шістнадцяткові цифри): сервер прив'язує до нього
+    /// вхід, тож він не змінюється між запусками.
+    pub feature_code: String,
+}
+
+impl HikConnectAccount {
+    /// Помилки полів (порожньо — усе гаразд).
+    pub fn check(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let account = self.account.as_str();
+        if account.trim().is_empty() {
+            out.push("логін акаунта Hik-Connect порожній".to_owned());
+        } else if account.chars().count() > 128 || account.chars().any(char::is_control) {
+            out.push("логін акаунта Hik-Connect задовгий або містить службові символи".to_owned());
+        }
+        if let Some(api) = &self.api
+            && !api.starts_with("https://")
+        {
+            out.push("адреса API Hik-Connect має починатися з https://".to_owned());
+        }
+        if self.feature_code.len() != 32
+            || !self.feature_code.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            out.push("ідентифікатор установки Hik-Connect: 32 шістнадцяткові цифри".to_owned());
+        }
+        out
+    }
 }
 
 impl Default for DeviceList {
@@ -333,6 +426,7 @@ impl Default for DeviceList {
         Self {
             version: FORMAT_VERSION,
             last_id: 0,
+            hikconnect: None,
             devices: Vec::new(),
         }
     }
@@ -408,6 +502,22 @@ impl DeviceList {
     /// Перевірка всього списку: поля кожного пристрою і унікальність ідентифікаторів.
     pub fn check(&self) -> Result<(), Error> {
         // Без урахування регістру: сховища секретів (Windows) можуть не розрізняти регістр.
+        if let Some(a) = &self.hikconnect {
+            let errors: Vec<FieldError> = a
+                .check()
+                .into_iter()
+                .map(|message| FieldError {
+                    field: Field::Account,
+                    message,
+                })
+                .collect();
+            if !errors.is_empty() {
+                return Err(Error::Invalid {
+                    device: "акаунт Hik-Connect".to_owned(),
+                    errors,
+                });
+            }
+        }
         let mut ids = HashSet::new();
         for d in &self.devices {
             let errors = d.check();
@@ -537,7 +647,7 @@ pub fn parse(path: &Path, text: &str) -> Result<DeviceList, Error> {
             version,
         });
     }
-    // Версія 1 — перша; міграції старіших форматів додаються тут.
+    // Версія 1 від 2 відрізняється лише відсутністю нових полів, міграція не потрібна.
     let mut list: DeviceList = toml::from_str(text).map_err(parse_err)?;
     list.version = FORMAT_VERSION;
     list.check().map_err(|e| Error::Parse {
@@ -662,6 +772,14 @@ mod tests {
         let mut b = Device::new("d2", "Дача \"2\"", "[fe80::1]", "viewer");
         b.source = Source::Hikconnect;
         b.serial = Some("SER123".into());
+        b.remote_host = Some("203.0.113.4".into());
+        b.remote_http_port = Some(3980);
+        b.remote_rtsp_port = Some(10554);
+        list.hikconnect = Some(HikConnectAccount {
+            account: "user@example.org".into(),
+            api: Some("https://apiieu.example.org".into()),
+            feature_code: "00112233445566778899aabbccddeeff".into(),
+        });
         list.upsert(a).unwrap();
         list.upsert(b).unwrap();
         save(&path, &list).unwrap();
@@ -676,6 +794,41 @@ mod tests {
             .collect();
         assert_eq!(names, vec![std::ffi::OsString::from("devices.toml")]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn remote_address_and_account_checks() {
+        let mut d = device("d1");
+        assert_eq!(d.remote(), None);
+        d.http_port = Some(81);
+        d.remote_host = Some("203.0.113.4".into());
+        d.remote_rtsp_port = Some(10554);
+        let r = d.remote().unwrap();
+        assert_eq!(
+            (r.host.as_str(), r.isapi_port(), r.rtsp_port),
+            ("203.0.113.4", 81, 10554)
+        );
+        assert_eq!(r.remote_host, None);
+        d.remote_host = Some("http://x".into());
+        assert!(d.check().iter().any(|e| e.field == Field::RemoteHost));
+        d.remote_host = Some(" ".into());
+        d.normalize();
+        assert_eq!(d.remote_host, None);
+
+        let mut list = DeviceList {
+            hikconnect: Some(HikConnectAccount {
+                account: "a".into(),
+                api: Some("http://plain".into()),
+                feature_code: "xyz".into(),
+            }),
+            ..DeviceList::default()
+        };
+        match list.check() {
+            Err(Error::Invalid { errors, .. }) => assert_eq!(errors.len(), 2),
+            other => panic!("{other:?}"),
+        }
+        list.hikconnect = None;
+        assert!(list.check().is_ok());
     }
 
     #[test]
@@ -708,8 +861,8 @@ mod tests {
     fn rejects_newer_version_and_broken_files() {
         let p = Path::new("x.toml");
         assert!(matches!(
-            parse(p, "version = 2\n"),
-            Err(Error::Newer { version: 2, .. })
+            parse(p, "version = 3\n"),
+            Err(Error::Newer { version: 3, .. })
         ));
         assert!(matches!(parse(p, "version = \n"), Err(Error::Parse { .. })));
         assert!(matches!(
@@ -733,7 +886,9 @@ mod tests {
         let spaced = "[[device]]\nid=\"d1\"\nname=\"a\"\nhost=\"h\"\nuser=\" u\"\n";
         let msg = parse(p, spaced).unwrap_err().to_string();
         assert!(msg.contains("x.toml") && msg.contains("пробілами"), "{msg}");
-        let msg = parse(p, "version = 2\n").unwrap_err().to_string();
+        let msg = parse(p, "version = 3\n").unwrap_err().to_string();
+        // Файл першої версії читається.
+        assert_eq!(parse(p, "version = 1\n").unwrap().version, FORMAT_VERSION);
         assert!(msg.contains("оновіть застосунок"), "{msg}");
     }
 
