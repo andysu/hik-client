@@ -8,6 +8,7 @@ mod client;
 mod device;
 mod error;
 pub mod hevc;
+pub mod ps;
 mod shape;
 pub mod sync;
 pub mod vtm;

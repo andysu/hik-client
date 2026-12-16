@@ -419,6 +419,34 @@ impl Client {
         Ok((tokens, "auth"))
     }
 
+    /// Пошук записів на накопичувачі пристрою (`/v3/streaming/v2/records`), відповідь як
+    /// є. Час — місцевий час пристрою `YYYY-MM-DDTHH:MM:SS`. Записи бувають у полях
+    /// `records`/`files`/… або рядком base64+zlib — розбирає викликач.
+    pub fn records(
+        &self,
+        session: &Session,
+        serial: &str,
+        channel: u32,
+        start: &str,
+        stop: &str,
+        size: u32,
+    ) -> Result<Value, HikConnectError> {
+        let url = format!(
+            "{}/v3/streaming/v2/records?deviceSerial={}&channelNo={channel}&startTime={}\
+             &stopTime={}&size={size}&sortBy=0",
+            session.base_url,
+            percent(serial),
+            percent(start),
+            percent(stop)
+        );
+        let root = match self.send(self.authed(Method::GET, &url, session)) {
+            Err(HikConnectError::Http(401)) => return Err(HikConnectError::SessionExpired),
+            other => other?,
+        };
+        check_authed(&root)?;
+        Ok(root)
+    }
+
     /// Ключ розшифровки відео пристрою за кодом перевірки (`checkcode`).
     pub fn encrypt_key(
         &self,

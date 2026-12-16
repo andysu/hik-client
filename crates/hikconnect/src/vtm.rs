@@ -191,6 +191,16 @@ fn last_str(f: &[(u32, Field)], n: u32) -> Option<String> {
 
 /// `StreamInfoReq`: адреса потоку, ключ перенаправлення (якщо був), версія клієнта.
 pub fn stream_info_request(url: &str, vtm_stream_key: Option<&str>) -> Vec<u8> {
+    stream_info_request_with(url, vtm_stream_key, None)
+}
+
+/// `StreamInfoReq` з таймаутом запиту на сервері (поле 8, секунди) — його надсилає
+/// застосунок для архіву.
+pub fn stream_info_request_with(
+    url: &str,
+    vtm_stream_key: Option<&str>,
+    server_timeout_s: Option<u32>,
+) -> Vec<u8> {
     let mut out = Vec::new();
     put_bytes(&mut out, 1, url.as_bytes());
     if let Some(k) = vtm_stream_key {
@@ -199,6 +209,9 @@ pub fn stream_info_request(url: &str, vtm_stream_key: Option<&str>) -> Vec<u8> {
     put_bytes(&mut out, 3, CLIENT_VERSION.as_bytes());
     put_int(&mut out, 4, 0);
     put_bytes(&mut out, 6, CLIENT_VERSION.as_bytes());
+    if let Some(t) = server_timeout_s {
+        put_int(&mut out, 8, u64::from(t));
+    }
     out
 }
 
@@ -323,7 +336,63 @@ pub struct LiveUrl<'a> {
 
 /// Адреса `ysproto://host:port/live?…` для `StreamInfoReq`. Містить токен — не друкувати.
 pub fn live_url(p: &LiveUrl<'_>) -> String {
+    build_url(p, "live", &[])
+}
+
+/// Адреса архіву `ysproto://host:port/playback?…`: як живий потік без `vip`, плюс
+/// `begin`/`end` — місцевий час пристрою у вигляді `20261216T201500Z` (літера `Z` тут
+/// не означає UTC), `serial`, `etp=1` і `rnd` (молодші 31 біт мітки часу). Містить токен — не друкувати.
+pub fn playback_url(p: &LiveUrl<'_>, begin: &str, end: &str) -> String {
+    let rnd = (p.timestamp_ms & 0x7FFF_FFFF).to_string();
+    build_url(
+        p,
+        "playback",
+        &[
+            ("begin", begin),
+            ("end", end),
+            ("serial", p.serial),
+            ("etp", "1"),
+            ("rnd", &rnd),
+        ],
+    )
+}
+
+/// Місцевий час `YYYY-MM-DDTHH:MM:SS` (або з пробілом) у вигляді `YYYYMMDDTHHMMSSZ`
+/// для `playback_url`. `None` — неправильний формат.
+pub fn playback_time(local: &str) -> Option<String> {
+    let b = local.trim().as_bytes();
+    let ok = b.len() == 19
+        && b.iter().enumerate().all(|(i, &c)| match i {
+            4 | 7 => c == b'-',
+            10 => c == b'T' || c == b' ',
+            13 | 16 => c == b':',
+            _ => c.is_ascii_digit(),
+        });
+    if !ok {
+        return None;
+    }
+    let s = std::str::from_utf8(b).ok()?;
+    let n = |r: std::ops::Range<usize>| s[r].parse::<u32>().ok();
+    let (mo, d, h, mi, se) = (n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 59 {
+        return None;
+    }
+    Some(format!(
+        "{}{}{}T{}{}{}Z",
+        &s[0..4],
+        &s[5..7],
+        &s[8..10],
+        &s[11..13],
+        &s[14..16],
+        &s[17..19]
+    ))
+}
+
+fn build_url(p: &LiveUrl<'_>, path: &str, extra: &[(&str, &str)]) -> String {
     let mut params = biz_params(p.stream_biz_url);
+    if path != "live" {
+        params.retain(|(k, _)| k != "vip");
+    }
     let mut set = |k: &str, v: String| match params.iter_mut().find(|(n, _)| n == k) {
         Some(e) => e.1 = v,
         None => params.push((k.to_owned(), v)),
@@ -335,8 +404,13 @@ pub fn live_url(p: &LiveUrl<'_>) -> String {
     set("isp", "0".into());
     set("auth", "1".into());
     set("ssn", p.vtdu_token.to_owned());
-    set("vip", "0".into());
+    if path == "live" {
+        set("vip", "0".into());
+    }
     set("timestamp", p.timestamp_ms.to_string());
+    for (k, v) in extra {
+        set(k, (*v).to_owned());
+    }
     let host = if p.host.contains(':') && !p.host.starts_with('[') {
         format!("[{}]", p.host)
     } else {
@@ -347,7 +421,7 @@ pub fn live_url(p: &LiveUrl<'_>) -> String {
         .map(|(k, v)| format!("{}={}", pct_encode(k), pct_encode(v)))
         .collect::<Vec<_>>()
         .join("&");
-    format!("ysproto://{host}:{}/live?{query}", p.port)
+    format!("ysproto://{host}:{}/{path}?{query}", p.port)
 }
 
 /// Хост і порт з адреси `ysproto://`.
@@ -511,6 +585,16 @@ pub fn open(
     url: &str,
     timeout: Duration,
 ) -> Result<(Conn<TcpStream>, StreamInfo, usize), HikConnectError> {
+    open_with(url, timeout, None)
+}
+
+/// Як `open`, але з таймаутом запиту на сервері (поле 8 `StreamInfoReq`); для архіву
+/// застосунок надсилає 10 с.
+pub fn open_with(
+    url: &str,
+    timeout: Duration,
+    server_timeout_s: Option<u32>,
+) -> Result<(Conn<TcpStream>, StreamInfo, usize), HikConnectError> {
     let mut url = url.to_owned();
     let mut key: Option<String> = None;
     let mut redirects = 0;
@@ -527,7 +611,7 @@ pub fn open(
         let _ = tcp.set_nodelay(true);
         let mut conn = Conn::new(tcp);
         conn.send(
-            &stream_info_request(&url, key.as_deref()),
+            &stream_info_request_with(&url, key.as_deref(), server_timeout_s),
             channel::MESSAGE,
             code::STREAMINFO_REQ,
         )?;
@@ -629,6 +713,49 @@ mod tests {
         );
         assert!(url_host_port("http://h:1/").is_err());
         assert!(url_host_port("ysproto://h/live").is_err());
+    }
+
+    #[test]
+    fn playback_url_and_time() {
+        let p = LiveUrl {
+            host: "203.0.113.9",
+            port: 8554,
+            serial: "SN1",
+            stream_biz_url: "biz=4&vip=1",
+            vtdu_token: "t",
+            channel: 3,
+            stream: 1,
+            client_type: 55,
+            timestamp_ms: 0x1_0000_0005,
+        };
+        assert_eq!(
+            playback_url(&p, "20261216T200000Z", "20261216T200100Z"),
+            "ysproto://203.0.113.9:8554/playback?biz=4&dev=SN1&chn=3&stream=1&cln=55&isp=0\
+             &auth=1&ssn=t&timestamp=4294967301&begin=20261216T200000Z&end=20261216T200100Z\
+             &serial=SN1&etp=1&rnd=5"
+        );
+        assert_eq!(
+            playback_time("2026-12-16T20:15:07").as_deref(),
+            Some("20261216T201507Z")
+        );
+        assert_eq!(
+            playback_time(" 2026-12-16 20:15:07 ").as_deref(),
+            Some("20261216T201507Z")
+        );
+        for bad in [
+            "2026-12-16",
+            "2026-13-16T20:15:07",
+            "2026-12-16T24:00:00",
+            "x",
+        ] {
+            assert_eq!(playback_time(bad), None, "{bad}");
+        }
+        let r = read_fields(&stream_info_request_with("u", None, Some(10))).unwrap();
+        assert_eq!(last_int(&r, 8), Some(10));
+        assert_eq!(
+            last_int(&read_fields(&stream_info_request("u", None)).unwrap(), 8),
+            None
+        );
     }
 
     #[test]

@@ -8,14 +8,15 @@
 //! Друкує кроки з часом, без токенів, сесій, ключів і повних серійних номерів. Кожен
 //! канал — окреме з'єднання в окремому потоці. З `--out-dir` пишуться `chN-sub.h265`
 //! (Annex B, розшифровані позначені NAL; ключ — за першим позначеним VPS, код перевірки
-//! — змінною HIKC_VERIFY) і `chN-sub.rtp` (пакети з 4-байтною довжиною перед кожним).
+//! — змінною HIKC_VERIFY) і `chN-sub.packets` (пакети потоку з 4-байтною довжиною перед кожним).
 
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hikview_hikconnect::hevc;
-use hikview_hikconnect::vtm::{self, LiveUrl, channel, code};
+use hikview_hikconnect::ps;
+use hikview_hikconnect::vtm::{self, LiveUrl, Transport, channel, code};
 use hikview_hikconnect::{Client, Config, HikConnectError, Value, mask_tail, new_feature_code};
 
 const USAGE: &str = "\
@@ -30,7 +31,12 @@ hikconnect_stream: відео каналів через ретранслятор
   --stream S        sub або main (за замовчуванням sub)
   --seconds N       тривалість (за замовчуванням 10)
   --interval N      проміжна статистика кожні N с (за замовчуванням 5; 0 — вимкнути)
-  --out-dir DIR     записати chN-<потік>.h265 і .rtp у цю теку
+  --out-dir DIR     записати chN-<потік>.h265 і .packets у цю теку
+  --playback FROM   архів замість живого потоку: з місцевого часу пристрою
+                    YYYY-MM-DDTHH:MM:SS (потрібен і --to)
+  --to TO           кінець відрізка архіву, той самий формат
+  --records         спершу знайти записи в цьому відрізку через API хмари і взяти
+                    для архіву час першого знайденого запису
   --list            лише показати ресурси ретранслятора для пристрою
   --code CODE       код підтвердження входу, якщо сервер його вимагає
   --timeout-ms N    таймаут запитів і з'єднань (за замовчуванням 15000)
@@ -46,8 +52,13 @@ struct Opts {
     stream: u32,
     seconds: u64,
     interval: u64,
+    /// Початок і кінець архіву у вигляді для адреси (`20261216T201500Z`).
+    playback: Option<(String, String)>,
     out_dir: Option<String>,
     list: bool,
+    records: bool,
+    /// Відрізок архіву як введено (`YYYY-MM-DDTHH:MM:SS`), для пошуку записів.
+    window: Option<(String, String)>,
     code: Option<String>,
     timeout: Duration,
 }
@@ -60,11 +71,15 @@ fn parse() -> Result<Opts, String> {
         stream: 2,
         seconds: 10,
         interval: 5,
+        playback: None,
         out_dir: None,
         list: false,
+        records: false,
+        window: None,
         code: None,
         timeout: Duration::from_secs(15),
     };
+    let (mut from, mut to) = (None, None);
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg}: немає значення"));
@@ -82,7 +97,10 @@ fn parse() -> Result<Opts, String> {
             "--seconds" => o.seconds = value()?.parse().map_err(|_| "--seconds: не число")?,
             "--interval" => o.interval = value()?.parse().map_err(|_| "--interval: не число")?,
             "--out-dir" => o.out_dir = Some(value()?),
+            "--playback" => from = Some(value()?),
+            "--to" => to = Some(value()?),
             "--list" => o.list = true,
+            "--records" => o.records = true,
             "--code" => o.code = Some(value()?),
             "--timeout-ms" => {
                 o.timeout =
@@ -95,6 +113,23 @@ fn parse() -> Result<Opts, String> {
             other => return Err(format!("невідома опція: {other}")),
         }
     }
+    o.playback = match (from, to) {
+        (None, None) => None,
+        (Some(f), Some(t)) => {
+            let bad = |x: &str| format!("неправильний час «{x}», потрібно YYYY-MM-DDTHH:MM:SS");
+            let (b, e) = (
+                vtm::playback_time(&f).ok_or_else(|| bad(&f))?,
+                vtm::playback_time(&t).ok_or_else(|| bad(&t))?,
+            );
+            // Однаковий формат фіксованої довжини: рядки порівнюються як час.
+            if e <= b {
+                return Err("--to має бути пізніше за --playback".into());
+            }
+            o.window = Some((f.trim().replace(' ', "T"), t.trim().replace(' ', "T")));
+            Some((b, e))
+        }
+        _ => return Err("--playback і --to задаються разом".into()),
+    };
     if o.account.is_empty() || o.device.is_empty() {
         return Err("потрібні --account і --device".into());
     }
@@ -286,6 +321,38 @@ fn run(o: &Opts) -> Result<(), String> {
     if o.list {
         return Ok(());
     }
+    let mut o_playback = o.playback.clone();
+    if o.records {
+        let (from, to) = o
+            .window
+            .as_ref()
+            .ok_or("--records потребує --playback і --to")?;
+        let ch = o.channels[0];
+        match client.records(&session, &dev.serial, ch, from, to, 100) {
+            Ok(root) => {
+                let found = report_records(&root);
+                println!(
+                    "[{:>5} мс] к{ch}: записів у відрізку: {}",
+                    ms(start),
+                    found.len()
+                );
+                if let Some((b, e)) = found.first() {
+                    // Відрізок архіву — перетин першого запису з введеним відрізком.
+                    let (wb, we) = o.playback.clone().unwrap_or_default();
+                    let b = if *b > wb { b.clone() } else { wb };
+                    let e = if *e < we { e.clone() } else { we };
+                    if b < e {
+                        println!(
+                            "[{:>5} мс] архів беру за першим записом: {b} … {e}",
+                            ms(start)
+                        );
+                        o_playback = Some((b, e));
+                    }
+                }
+            }
+            Err(e) => println!("[{:>5} мс] к{ch}: пошук записів: {e}", ms(start)),
+        }
+    }
 
     // Для кожного каналу: сервер, токен VTDU, адреса потоку.
     let mut tokens: Vec<String> = Vec::new();
@@ -334,7 +401,7 @@ fn run(o: &Opts) -> Result<(), String> {
         }
         let token = tokens.remove(0);
         println!("[{:>5} мс] к{ch}: сервер VTM {host}:{port}", ms(start));
-        let url = vtm::live_url(&LiveUrl {
+        let lu = LiveUrl {
             host: &host,
             port,
             serial: &dev.serial,
@@ -346,11 +413,21 @@ fn run(o: &Opts) -> Result<(), String> {
             timestamp_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_millis() as u64),
-        });
+        };
+        let url = match &o_playback {
+            Some((b, e)) => vtm::playback_url(&lu, b, e),
+            None => vtm::live_url(&lu),
+        };
         jobs.push((ch, url));
     }
 
-    let kind = if o.stream == 1 { "main" } else { "sub" };
+    let kind = match (o.stream, o.playback.is_some()) {
+        (1, false) => "main",
+        (_, false) => "sub",
+        (1, true) => "archive-main",
+        (_, true) => "archive-sub",
+    };
+    let playback = o.playback.is_some();
     let keys = std::sync::Arc::new(keys);
     let handles: Vec<_> = jobs
         .into_iter()
@@ -362,7 +439,9 @@ fn run(o: &Opts) -> Result<(), String> {
                 .map(|d| std::path::Path::new(d).join(format!("ch{ch}-{kind}")));
             let (seconds, timeout, interval) = (o.seconds, o.timeout, o.interval);
             std::thread::spawn(move || {
-                capture(ch, &url, &keys, out, seconds, timeout, interval, start)
+                capture(
+                    ch, &url, &keys, out, seconds, timeout, interval, playback, start,
+                )
             })
         })
         .collect();
@@ -409,6 +488,13 @@ struct Stats {
     lag: Vec<f64>,
     key: &'static str,
     ended: Option<String>,
+    /// Вміст першого пакета потоку (RTP, MPEG-PS…).
+    transport: Option<&'static str>,
+    /// Пакетів на каналі архіву (0x02).
+    playback_packets: u64,
+    /// Медіачас першого і останнього кадру за мітками RTP, мс.
+    media_first: Option<f64>,
+    media_last: Option<f64>,
 }
 
 impl Stats {
@@ -453,6 +539,18 @@ impl Stats {
             pct(&mut lag, 1.0),
             self.lag.last().map_or("—".into(), |v| format!("{v:.0}"))
         );
+        println!(
+            "      пакетів {} (з них на каналі архіву {}), вміст: {}; медіачас кадрів {:.1} с \
+             за {:.1} с",
+            self.packets,
+            self.playback_packets,
+            self.transport.unwrap_or("—"),
+            match (self.media_first, self.media_last) {
+                (Some(a), Some(b)) => (b - a) / 1000.0,
+                _ => 0.0,
+            },
+            self.secs
+        );
         if let Some(e) = &self.ended {
             println!("      потік перервано: {e}");
         }
@@ -466,6 +564,84 @@ fn pct(v: &mut [f64], q: f64) -> String {
     v.sort_by(f64::total_cmp);
     let i = ((v.len() - 1) as f64 * q).round() as usize;
     format!("{:.0}", v[i])
+}
+
+/// Розібрати відповідь пошуку записів: друкує структуру (назви полів і типи) і перші
+/// записи (лише час і назви полів); повертає відрізки у вигляді для `playback_url`.
+fn report_records(root: &Value) -> Vec<(String, String)> {
+    let kind = |v: &Value| match v {
+        Value::Null => "null".to_owned(),
+        Value::Bool(_) => "логічне".to_owned(),
+        Value::Number(_) => "число".to_owned(),
+        Value::String(s) => format!("рядок ({} симв.)", s.chars().count()),
+        Value::Array(a) => format!("масив ×{}", a.len()),
+        Value::Object(_) => "об'єкт".to_owned(),
+    };
+    if let Some(m) = root.as_object() {
+        let keys: Vec<String> = m.iter().map(|(k, v)| format!("{k}: {}", kind(v))).collect();
+        println!("  відповідь: {}", keys.join(", "));
+    }
+    let mut list: Option<&Vec<Value>> = None;
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        let Some(m) = v.as_object() else { continue };
+        for key in [
+            "records",
+            "record",
+            "files",
+            "fileList",
+            "videos",
+            "videoList",
+            "data",
+        ] {
+            match m.get(key) {
+                Some(Value::Array(a)) if list.is_none() => list = Some(a),
+                Some(Value::String(s)) if !s.is_empty() => {
+                    println!(
+                        "  поле {key}: рядок {} симв. (можливо, base64+zlib)",
+                        s.len()
+                    )
+                }
+                Some(x @ Value::Object(_)) => stack.push(x),
+                _ => {}
+            }
+        }
+    }
+    let Some(list) = list else {
+        return Vec::new();
+    };
+    let time = |r: &Value, keys: &[&str]| {
+        keys.iter().find_map(|k| match r.get(*k) {
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(Value::Number(n)) => Some(n.to_string()),
+            _ => None,
+        })
+    };
+    let native = |t: &str| {
+        vtm::playback_time(t).or_else(|| {
+            let ok = t.len() == 16 && t.ends_with('Z') && t.as_bytes()[8] == b'T';
+            ok.then(|| t.to_owned())
+        })
+    };
+    let mut out = Vec::new();
+    for (i, r) in list.iter().enumerate() {
+        let b = time(r, &["B", "begin", "startTime", "beginTime"]).unwrap_or_default();
+        let e = time(r, &["E", "end", "stopTime", "endTime"]).unwrap_or_default();
+        if i < 5 {
+            let fields: Vec<&str> = r
+                .as_object()
+                .map(|m| m.keys().map(String::as_str).collect())
+                .unwrap_or_default();
+            println!("  запис {}: {b} … {e}  поля: {}", i + 1, fields.join(", "));
+        }
+        if let (Some(b), Some(e)) = (native(&b), native(&e)) {
+            out.push((b, e));
+        }
+    }
+    if list.len() > 5 {
+        println!("  … ще {}", list.len() - 5);
+    }
+    out
 }
 
 /// Значення кодів відмови з довідника кодів помилок EZVIZ (не перевірено для Hik-Connect).
@@ -501,6 +677,7 @@ fn capture(
     seconds: u64,
     timeout: Duration,
     interval: u64,
+    playback: bool,
     start: Instant,
 ) -> Result<Stats, String> {
     let mut st = Stats {
@@ -508,7 +685,8 @@ fn capture(
         ..Default::default()
     };
     let t_open = Instant::now();
-    let (mut conn, info, redirects) = vtm::open(url, timeout).map_err(|e| format!("VTM: {e}"))?;
+    let (mut conn, info, redirects) =
+        vtm::open_with(url, timeout, playback.then_some(10)).map_err(|e| format!("VTM: {e}"))?;
     st.open_ms = t_open.elapsed().as_millis();
     st.redirects = redirects;
     if let Some(r) = info.result.filter(|&r| r != 0) {
@@ -531,13 +709,17 @@ fn capture(
     };
     let mut raw = match &out {
         Some(p) => {
-            Some(std::fs::File::create(p.with_extension("rtp")).map_err(|e| format!("{e}"))?)
+            Some(std::fs::File::create(p.with_extension("packets")).map_err(|e| format!("{e}"))?)
         }
         None => None,
     };
     let decryptors: Vec<hevc::Decryptor> =
         keys.iter().map(|(_, k)| hevc::Decryptor::new(k)).collect();
     let mut depack = hevc::Depacketizer::new();
+    // Архів реєстратора приходить як MPEG-PS.
+    let mut demux = ps::PsDemuxer::new();
+    let mut splitter: ps::NalSplitter<(bool, f64)> = ps::NalSplitter::new();
+    let mut ps_media = 0.0f64;
     let mut started = false;
     // Ключ визначається за першим позначеним VPS: None — ще невідомий.
     let mut key: Option<usize> = None;
@@ -593,27 +775,63 @@ fn capture(
         let now = Instant::now();
         st.packets += 1;
         st.bytes += p.body.len() as u64;
+        if p.channel == channel::PLAYBACK_STREAM {
+            st.playback_packets += 1;
+        }
+        // Вміст визначається за першим пакетом, який вдалося розпізнати; MPEG-PS — за
+        // будь-яким стартовим кодом PS (пакет, PSM, PES), не лише за заголовком пакета.
+        if st.transport.is_none() {
+            st.transport = if ps::looks_like_ps(&p.body) {
+                Some("MPEG-PS")
+            } else {
+                match vtm::detect_transport(&p.body) {
+                    Transport::Rtp => Some("RTP"),
+                    Transport::MpegPs => Some("MPEG-PS"),
+                    Transport::MpegTs => Some("MPEG-TS"),
+                    Transport::Unknown => None,
+                }
+            };
+        }
         if let Some(f) = raw.as_mut() {
             write_framed(f, &p.body).map_err(|e| e.to_string())?;
         }
-        let Some(r) = hevc::parse_rtp(&p.body) else {
-            continue;
-        };
-        if r.payload_type != hevc::PT_VIDEO {
-            continue;
+        // NAL, позначка шифрування і медіачас (мс).
+        let mut nals: Vec<(Vec<u8>, bool, f64)> = Vec::new();
+        if st.transport == Some("MPEG-PS") {
+            let mut video = Vec::new();
+            demux.push(&p.body, &mut |pes| {
+                if pes.stream_id == ps::VIDEO_ID {
+                    video.push(pes);
+                }
+            });
+            for pes in video {
+                if let Some(pts) = pes.pts {
+                    ps_media = pts as f64 / 90.0;
+                }
+                // Мітка — PES зі стартовим кодом NAL: позначка шифрування і його PTS.
+                splitter.push(&pes.payload, (pes.scrambled, ps_media), &mut |n, (e, m)| {
+                    nals.push((n, e, m))
+                });
+            }
+        } else {
+            let Some(r) = hevc::parse_rtp(&p.body) else {
+                continue;
+            };
+            if r.payload_type != hevc::PT_VIDEO {
+                continue;
+            }
+            // Мітка RTP (90 кГц) з урахуванням переповнення 32 біт.
+            let (last_ts, wraps) = &mut rtp_wrap;
+            if r.timestamp < *last_ts && *last_ts - r.timestamp > u32::MAX / 2 {
+                *wraps += 1;
+            }
+            *last_ts = r.timestamp;
+            let media_ms = ((*wraps << 32) + u64::from(r.timestamp)) as f64 / 90.0;
+            depack.push(r.sequence, r.payload, r.hik_encrypted(), &mut |n, e| {
+                nals.push((n, e, media_ms))
+            });
         }
-        // Мітка RTP (90 кГц) з урахуванням переповнення 32 біт.
-        let (last_ts, wraps) = &mut rtp_wrap;
-        if r.timestamp < *last_ts && *last_ts - r.timestamp > u32::MAX / 2 {
-            *wraps += 1;
-        }
-        *last_ts = r.timestamp;
-        let media_ms = ((*wraps << 32) + u64::from(r.timestamp)) as f64 / 90.0;
-        let mut nals = Vec::new();
-        depack.push(r.sequence, r.payload, r.hik_encrypted(), &mut |n, e| {
-            nals.push((n, e))
-        });
-        for (mut nal, flagged) in nals {
+        for (mut nal, flagged, media_ms) in nals {
             let t = hevc::nal_type(&nal).unwrap_or(0);
             if !started {
                 if t != 32 {
@@ -655,6 +873,8 @@ fn capture(
             }
             if t < 32 && nal.get(2).is_some_and(|b| b & 0x80 != 0) {
                 st.frames += 1;
+                st.media_first.get_or_insert(media_ms);
+                st.media_last = Some(media_ms);
                 if (16..=21).contains(&t) {
                     st.keyframes += 1;
                 }
@@ -678,6 +898,34 @@ fn capture(
                 f.write_all(&[0, 0, 0, 1]).map_err(|e| e.to_string())?;
                 f.write_all(&nal).map_err(|e| e.to_string())?;
             }
+        }
+    }
+    // Останній NAL архіву (MPEG-PS) виходить лише тут: дописати його і врахувати кадр
+    // (без інтервалів і відставання — його час приходу вже невідомий).
+    let mut last = Vec::new();
+    splitter.flush(&mut |n, (e, _)| last.push((n, e)));
+    for (mut nal, flagged) in last {
+        if !started {
+            break;
+        }
+        if flagged {
+            let Some(i) = key else {
+                st.undecryptable += 1;
+                break;
+            };
+            decryptors[i].decrypt_nal(&mut nal);
+            st.decrypted += 1;
+        }
+        let t = hevc::nal_type(&nal).unwrap_or(0);
+        if t < 32 && nal.get(2).is_some_and(|b| b & 0x80 != 0) {
+            st.frames += 1;
+            if (16..=21).contains(&t) {
+                st.keyframes += 1;
+            }
+        }
+        if let Some(f) = h265.as_mut() {
+            f.write_all(&[0, 0, 0, 1]).map_err(|e| e.to_string())?;
+            f.write_all(&nal).map_err(|e| e.to_string())?;
         }
     }
     st.secs = t0.elapsed().as_secs_f64();
@@ -708,5 +956,17 @@ mod tests {
         assert_eq!(mask_name("01"), "01");
         assert!(result_hint(5404).contains("не підключений"));
         assert_eq!(result_hint(1), "");
+        let root: Value = serde_json::json!({
+            "meta": {"code": 200},
+            "data": {"records": [
+                {"begin": "2026-12-16T20:00:00", "end": "2026-12-16T20:10:00"},
+                {"startTime": 1, "stopTime": 2}
+            ]}
+        });
+        assert_eq!(
+            report_records(&root),
+            vec![("20261216T200000Z".into(), "20261216T201000Z".into())]
+        );
+        assert!(report_records(&serde_json::json!({"records": "eJw="})).is_empty());
     }
 }
