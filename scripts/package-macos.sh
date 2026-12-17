@@ -3,11 +3,18 @@
 #
 # Збирає `hikview` у release, кладе в пакет разом з бібліотеками FFmpeg з
 # third_party/ffmpeg (посилання на них переписуються на шлях усередині пакета) і
-# підписує пакет локальним підписом (ad-hoc). Результат: dist/HikView.app і
-# dist/HikView-<версія>-<арх>.zip.
+# підписує пакет. Результат: dist/HikView.app і dist/HikView-<версія>-<арх>.zip.
 #
-# Використання (на Mac, після ./scripts/build-ffmpeg.sh):
+# Використання (на Mac, після ./scripts/build-ffmpeg.sh; або ./scripts/build.sh --package):
 #   ./scripts/package-macos.sh
+#
+# Підпис сталим сертифікатом «HikView Dev» з Keychain. Якщо його ще немає, скрипт
+# пропонує створити власний (самопідписаний) сертифікат для підпису коду й імпортує його
+# у Keychain входу — це робиться один раз. Зі сталим підписом Keychain пам'ятає дозвіл
+# «Always Allow» між збірками; з ad-hoc підписом (змінюється з кожною збіркою) він після
+# кожного перезбирання знову питає пароль входу, щоб дати доступ до збережених паролів.
+#   HIKVIEW_SIGN_IDENTITY="Інша назва" — інший сертифікат (назва або відбиток SHA-1);
+#   HIKVIEW_SIGN_IDENTITY=-            — ad-hoc, без сертифіката.
 #
 # Пакет запускає hikview без аргументів: відкривається екран пристроїв (Фаза 8).
 # Паролі — у Keychain, журнал — ~/Library/Logs/HikView/hikview.log.
@@ -26,6 +33,80 @@ DIST="$ROOT/dist"
 APP="$DIST/HikView.app"
 ARCH="$(uname -m)"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' "$ROOT/Cargo.toml" | head -1)"
+SIGN_ID="${HIKVIEW_SIGN_IDENTITY:-HikView Dev}"
+[ "$SIGN_ID" = "-" ] && SIGN_ID=""
+
+# Запитати так/ні; без термінала — «ні».
+ask() {
+  local ans=""
+  if [ ! -t 0 ]; then
+    echo "$1 [y/N] (немає термінала — ні)"
+    return 1
+  fi
+  printf '%s [y/N] ' "$1"
+  read -r ans || true
+  case "$ans" in y|Y|yes|так|Так|т) return 0 ;; *) return 1 ;; esac
+}
+
+# Чи є сертифікат для підпису коду з такою назвою або відбитком. Без -v: власний
+# сертифікат, якому система не довіряє (CSSMERR_TP_NOT_TRUSTED), для підпису придатний,
+# але -v його не показує.
+identity_found() {
+  local ids
+  ids="$(security find-identity -p codesigning 2>/dev/null || true)"
+  printf '%s\n' "$ids" | grep -qF -e "\"$1\"" -e " $1 "
+}
+
+# Створити самопідписаний сертифікат для підпису коду і імпортувати його в Keychain за
+# замовчуванням (Keychain входу). Ключ і тимчасовий пароль p12 живуть лише в тимчасовому
+# каталозі, який видаляється. Доступ до ключа без запиту — лише для codesign (-T).
+# Тіло — у підоболонці: тимчасовий каталог видаляється на виході з неї.
+create_identity() (
+  name="$1"
+  legacy=""
+  tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
+  # LibreSSL з macOS: його p12 Keychain імпортує без додаткових опцій; OpenSSL 3 (наприклад,
+  # з Homebrew) потребує -legacy, інакше імпорт відмовляє.
+  openssl=/usr/bin/openssl
+  [ -x "$openssl" ] || openssl=openssl
+  "$openssl" version | grep -q LibreSSL || legacy="-legacy"
+  cat > "$tmp/cert.cnf" <<CNF
+[req]
+distinguished_name = dn
+x509_extensions = ext
+prompt = no
+[dn]
+CN = $name
+[ext]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature
+extendedKeyUsage = critical,codeSigning
+CNF
+  (umask 077
+   "$openssl" req -x509 -newkey rsa:2048 -nodes -days 3650 -config "$tmp/cert.cnf" \
+     -keyout "$tmp/key.pem" -out "$tmp/cert.pem" 2>/dev/null)
+  pass="$(LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | head -c 24 || true)"
+  # shellcheck disable=SC2086
+  "$openssl" pkcs12 -export $legacy -name "$name" -inkey "$tmp/key.pem" -in "$tmp/cert.pem" \
+    -out "$tmp/id.p12" -passout "pass:$pass"
+  security import "$tmp/id.p12" -P "$pass" -T /usr/bin/codesign >/dev/null
+  identity_found "$name"
+)
+
+# Сертифікат — до збірки, щоб не чекати її марно.
+if [ -n "$SIGN_ID" ] && ! identity_found "$SIGN_ID"; then
+  echo "Сертифіката для підпису коду «$SIGN_ID» у Keychain немає."
+  echo "Без нього пакет підписується ad-hoc, і Keychain питатиме пароль входу після кожного"
+  echo "перезбирання. Власний сертифікат (самопідписаний, на 10 років, лише для цього Mac)"
+  echo "створюється один раз і імпортується у Keychain входу."
+  if ask "Створити сертифікат «$SIGN_ID»?" && create_identity "$SIGN_ID"; then
+    echo "Сертифікат «$SIGN_ID» створено."
+  else
+    echo "Сертифікат не створено: підпис ad-hoc."
+    SIGN_ID=""
+  fi
+fi
 
 if [ ! -f "$FFMPEG/env.sh" ]; then
   echo "Немає локальної збірки FFmpeg: спершу ./scripts/build-ffmpeg.sh" >&2
@@ -111,13 +192,23 @@ if ! file "$APP/Contents/MacOS/hikview" | grep -q 'Mach-O'; then
   exit 1
 fi
 
-echo "== підпис (ad-hoc)"
+if [ -n "$SIGN_ID" ]; then
+  echo "== підпис сертифікатом «$SIGN_ID»"
+  # Без мітки часу: її сервер — лише для сертифікатів Apple, і вона потребує мережі.
+  # Перший підпис macOS може спитати дозвіл codesign на ключ — «Always Allow».
+  SIGN=(--force --timestamp=none --sign "$SIGN_ID")
+else
+  echo "== підпис ad-hoc (Keychain питатиме пароль після кожного перезбирання; див. docs/macos-dev.md)"
+  SIGN=(--force --sign -)
+fi
 for f in "$FW"/*.dylib; do
-  codesign --force --sign - "$f"
+  codesign "${SIGN[@]}" "$f"
 done
-codesign --force --sign - "$APP/Contents/MacOS/hikview"
-codesign --force --sign - "$APP"
+codesign "${SIGN[@]}" "$APP/Contents/MacOS/hikview"
+codesign "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
+# Чим підписано: Identifier, Authority (сертифікат) або Signature=adhoc.
+codesign -dv "$APP" 2>&1 | grep -E '^(Identifier|Authority|Signature)=' | sed 's/^/  /' || true
 
 echo "== перевірка запуску"
 "$APP/Contents/MacOS/hikview" --help >/dev/null

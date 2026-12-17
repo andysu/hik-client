@@ -297,7 +297,7 @@ Linux і macOS:
 ```bash
 ./scripts/build.sh
 ```
-Опції: `--pull` (спершу `git pull --ff-only`; зупиняється, якщо є незакомічені зміни), `--package` (macOS: ще й `dist/HikView.app` і zip), `--check` (лише показати, що встановлено). Перевіряються Git, Rust, компілятор C і make (на macOS — Xcode Command Line Tools), curl, tar, xz, pkg-config, libclang, на Linux також libva для VA-API (необов'язково). Пакети ставляться через dnf, apt, pacman або zypper, Rust — через rustup. Запуск після збірки: `source third_party/ffmpeg/env.sh && target/release/hikview`.
+Опції: `--pull` (спершу `git pull --ff-only`; зупиняється, якщо є незакомічені зміни), `--package` (macOS: ще й `dist/HikView.app` і zip, підписані сталим сертифікатом «HikView Dev» — якщо його немає, скрипт пропонує створити власний один раз; тоді Keychain не питає пароль входу після кожного перезбирання, див. `docs/macos-dev.md`), `--check` (лише показати, що встановлено). Перевіряються Git, Rust, компілятор C і make (на macOS — Xcode Command Line Tools), curl, tar, xz, pkg-config, libclang, на Linux також libva для VA-API (необов'язково). Пакети ставляться через dnf, apt, pacman або zypper, Rust — через rustup. Запуск після збірки: `source third_party/ffmpeg/env.sh && target/release/hikview`.
 
 Windows x64 (PowerShell):
 ```powershell

@@ -12,6 +12,10 @@
 #   ./scripts/build.sh --package   # macOS: ще й dist/HikView.app і zip
 #   ./scripts/build.sh --check     # лише показати, що встановлено, нічого не змінюючи
 #
+# Пакет macOS підписується сталим сертифікатом «HikView Dev»; якщо його немає, скрипт
+# пропонує створити власний (один раз). Тоді Keychain не питає пароль входу після кожного
+# перезбирання. HIKVIEW_SIGN_IDENTITY — інший сертифікат, «-» — підпис ad-hoc.
+#
 # Нічого не встановлює без запиту «Встановити? [y/N]»; sudo пароль питає сам.
 # Сумісно з bash 3.2 (стандартний на macOS).
 set -euo pipefail
@@ -29,7 +33,7 @@ for a in "$@"; do
     --pull) PULL=1 ;;
     --package) PACKAGE=1 ;;
     --check) CHECK=1 ;;
-    -h|--help) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Невідомий аргумент: $a (див. --help)" >&2; exit 2 ;;
   esac
 done
