@@ -236,3 +236,29 @@ fn cancel_and_empty_range_are_errors() {
     );
     std::fs::remove_dir_all(&d).unwrap();
 }
+
+#[test]
+fn keeps_reordered_frames_at_end_of_range() {
+    let (hevc, aus) = access_units("smpte-64x48-10s-h264.mp4");
+    assert!(!hevc && aus.len() >= 5);
+    // Перевпорядкування PTS (як при B-кадрах): 0, 300, 100, 200, 400 мс.
+    let reordered = vec![
+        (0, true, aus[0].2.clone()),
+        (27_000, false, aus[1].2.clone()),
+        (9_000, false, aus[2].2.clone()),
+        (18_000, false, aus[3].2.clone()),
+        (36_000, false, aus[4].2.clone()),
+    ];
+    let d = dir("bframes");
+    let ps = d.join("rec.ps");
+    let mp4 = d.join("out.mp4");
+    write_ps(&ps, false, &reordered, 0);
+    let _info = clip::remux(&ps, &mp4, 0, 200, &AtomicBool::new(false)).unwrap();
+    let (_, _, frames) = mp4_frames(&mp4);
+    let mut pts: Vec<i64> = frames.iter().map(|(t, _)| *t).collect();
+    pts.sort_unstable();
+    assert!(pts.contains(&0), "ключовий кадр 0 мс: {pts:?}");
+    assert!(pts.contains(&100), "перевпорядкований кадр 100 мс: {pts:?}");
+    assert!(pts.contains(&200), "перевпорядкований кадр 200 мс: {pts:?}");
+    std::fs::remove_dir_all(&d).unwrap();
+}

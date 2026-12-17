@@ -415,9 +415,9 @@
 - [x] 8.7.6 Виправити попередження `dead_code` для `parse_color_scheme` у `app/src/menu.rs` на macOS і Windows, щоб проходив `scripts/check.sh`
 
 ### 8.8 Виправлення за аудитом гілки `rust` (погоджено 2026-12-18, рівень середній)
-- [ ] 8.8.1 Експорт кліпів `clip::remux` (`crates/stream/src/clip.rs`): перевірка `in_tb.denominator() == 0` і `octx.stream(0)` без паніки, коректна обробка B-кадрів без раннього `break` на `pts > to_ms`, тест у `crates/stream/tests/clip.rs`
-- [ ] 8.8.2 Hik-Connect без прямої IP-адреси (`app/src/hikconnect_ui.rs`, `crates/hikconnect/src/sync.rs`, `crates/core/src/devices.rs`): оновити текст `login_view`, дозволити додавання і відкриття через relay пристроїв `Source::Hikconnect` за серійним номером без `local`/`net`/`ddns`, тести
-- [ ] 8.8.3 Оновлення `USAGE` (`--help`) і коментаря `MAX_SOURCES` (`app/src/args.rs`): виправити `(4×4)` біля `MAX_SOURCES`, додати `S`, `C`, `,`/`.`, `Shift+,`/`Shift+.` і уточнити `A`
+- [x] 8.8.1 Експорт кліпів `clip::remux` (`crates/stream/src/clip.rs`): перевірка `in_tb.denominator() == 0` і `octx.stream(0)` без паніки, коректна обробка B-кадрів без раннього `break` на `pts > to_ms`, тест у `crates/stream/tests/clip.rs`
+- [x] 8.8.2 Hik-Connect без прямої IP-адреси (`app/src/hikconnect_ui.rs`, `crates/hikconnect/src/sync.rs`, `crates/core/src/devices.rs`): оновити текст `login_view`, дозволити додавання і відкриття через relay пристроїв `Source::Hikconnect` за серійним номером без `local`/`net`/`ddns`, тести
+- [x] 8.8.3 Оновлення `USAGE` (`--help`) і коментаря `MAX_SOURCES` (`app/src/args.rs`): виправити `(4×4)` біля `MAX_SOURCES`, додати `S`, `C`, `,`/`.`, `Shift+,`/`Shift+.` і уточнити `A`
 - [ ] 8.8.4 Відкладені пункти аудиту (інші ОС, обладнання, рефакторинг):
   - [ ] Windows: виправити `utc_offset` у `local_now()` (`app/src/archive.rs`), щоб не повертався UTC
   - [ ] Windows: вбудовування іконки `.ico` з `packaging/icon/ico/` у `.exe` (Фаза 13.2)

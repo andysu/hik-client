@@ -218,9 +218,9 @@ impl HcWindow {
 
     fn login_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<HcAction>) {
         ui.label(
-            "Вхід в акаунт Hik-Connect, щоб додати його пристрої. Відео йде напряму з \
-             пристрою, тож він має бути доступний з цього комп'ютера: у тій самій мережі \
-             або через прокинутий порт.",
+            "Вхід в акаунт Hik-Connect, щоб додати його пристрої. За доступності прямої \
+             адреси відео йде напряму, інакше — через ретранслятор Hik-Connect (потрібен \
+             код перевірки пристрою).",
         );
         ui.add_space(6.0);
         let mut submit = false;
@@ -323,7 +323,7 @@ impl HcWindow {
                                 ui.label("додано");
                             } else {
                                 let mut on = self.selected.contains(&d.serial);
-                                let enabled = writable && !self.busy && has_address(d);
+                                let enabled = writable && !self.busy;
                                 if ui
                                     .add_enabled(enabled, egui::Checkbox::new(&mut on, ""))
                                     .changed()
@@ -429,10 +429,6 @@ impl HcWindow {
         self.next_token = next_token;
         self.note = Some("Акаунт забуто. Додані пристрої лишились у списку.".into());
     }
-}
-
-fn has_address(d: &CloudDevice) -> bool {
-    !d.local.is_empty() || !d.net.is_empty() || !d.ddns.is_empty()
 }
 
 fn or_dash(s: &str) -> &str {

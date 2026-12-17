@@ -78,20 +78,20 @@ pub fn apply(list: &mut DeviceList, cloud: &[Device], add: &[&str]) -> Report {
                 }
             }
         } else if wanted {
-            // Основна — локальна, без неї — зовнішня (запасної тоді немає).
+            // Основна — локальна, без неї — зовнішня (запасної тоді немає); без адрес —
+            // пристрій додається лише для ретранслятора Hik-Connect.
             let (primary, remote) = match (local, remote) {
-                (Some(l), r) => (l, r),
-                (None, Some(r)) => (r, None),
-                (None, None) => {
-                    report.skipped.push(c.masked_serial());
-                    continue;
-                }
+                (Some(l), r) => (Some(l), r),
+                (None, Some(r)) => (Some(r), None),
+                (None, None) => (None, None),
             };
             let id = list.new_id();
             let mut d = core::Device::new(id.clone(), display_name(c), "", DEFAULT_USER);
             d.source = Source::Hikconnect;
             d.serial = Some(c.serial.clone());
-            set_primary(&mut d, primary);
+            if let Some(p) = primary {
+                set_primary(&mut d, p);
+            }
             set_remote(&mut d, remote);
             if list.upsert(d).is_ok() {
                 report.added.push(id);
@@ -255,9 +255,16 @@ mod tests {
     fn missing_skipped_and_bad_addresses() {
         let mut list = DeviceList::default();
         apply(&mut list, &[cloud("SN-A", "A", "10.0.0.5", "")], &["SN-A"]);
+        // Пристрій без прямої адреси додається (працює через ретранслятор за серійним номером).
         let r = apply(&mut list, &[cloud("SN-Z", "Z", "", "")], &["SN-Z"]);
         assert_eq!(r.missing, ["d1"]);
-        assert_eq!(r.skipped, ["SN-Z"]);
+        assert_eq!(r.added, ["d2"]);
+        let d2 = list.get("d2").unwrap();
+        assert_eq!(d2.host, "");
+        assert_eq!(d2.serial.as_deref(), Some("SN-Z"));
+        // Без серійного номера пристрій пропускається.
+        let r = apply(&mut list, &[cloud("", "NoSerial", "", "")], &[""]);
+        assert_eq!(r.skipped, [""]);
         // Неправильна адреса з хмари не замінює правильну.
         let r = apply(&mut list, &[cloud("SN-A", "A", "bad host!", "")], &[]);
         assert!(r.updated.is_empty());

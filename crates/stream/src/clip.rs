@@ -47,6 +47,9 @@ pub fn remux(
         .ok_or("у записі немає відео")?;
     let index = video.index();
     let in_tb = video.time_base();
+    if in_tb.numerator() <= 0 || in_tb.denominator() <= 0 {
+        return Err("неправильний масштаб часу потоку".into());
+    }
     let codec = video.parameters().id();
 
     let mut octx =
@@ -66,7 +69,10 @@ pub fn remux(
         }
     }
     octx.write_header().map_err(|e| format!("MP4: {e}"))?;
-    let out_tb = octx.stream(0).expect("потік додано вище").time_base();
+    let out_tb = octx
+        .stream(0)
+        .ok_or("MP4: вихідний потік відсутній")?
+        .time_base();
 
     let ms = |ts: i64| ts * i64::from(in_tb.numerator()) * 1000 / i64::from(in_tb.denominator());
     let mut zero = None;
@@ -104,7 +110,9 @@ pub fn remux(
         let Some(ts) = packet.pts().or(packet.dts()) else {
             continue;
         };
-        let t = ms(ts - *zero.get_or_insert(ts));
+        let zero_ts = *zero.get_or_insert(ts);
+        let t = ms(ts - zero_ts);
+        let dts_t = packet.dts().map(|d| ms(d - zero_ts));
         if base.is_none() {
             // До початку фрагмента — лише поточний GOP від ключового кадру.
             if packet.is_key() {
@@ -122,8 +130,13 @@ pub fn remux(
             }
             continue;
         }
-        if t > to_ms {
+        // Справжній DTS (відмінний від PTS) дає точну межу зупинки; без окремого DTS
+        // тримаємо запас 2 с, щоб не обрізати перевпорядковані B-кадри з `pts <= to_ms`.
+        if dts_t.is_some_and(|dt| dt > to_ms && dt != t) || t > to_ms + 2_000 {
             break;
+        }
+        if t > to_ms && !dts_t.is_some_and(|dt| dt < t && dt <= to_ms) {
+            continue;
         }
         last_ms = last_ms.max(t);
         write(packet, &mut base, &mut info, &mut octx)?;
