@@ -1774,6 +1774,15 @@ impl App {
         match (&a.feed.state, a.feed.source()) {
             (State::Running, Some(s)) if a.seek.is_none() => {
                 a.paused = !a.paused;
+                let at = a.position().map(clock).unwrap_or_else(|| "—".into());
+                eprintln!(
+                    "архів: {} на {at}",
+                    if a.paused {
+                        "пауза"
+                    } else {
+                        "продовження"
+                    }
+                );
                 s.send(if a.paused {
                     Control::Pause
                 } else {
