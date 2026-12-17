@@ -13,6 +13,7 @@ mod gpu;
 mod grid;
 mod hc_check;
 mod hikconnect_ui;
+mod menu;
 mod recorder;
 mod relay_source;
 mod secrets;
@@ -158,6 +159,10 @@ enum UiAction {
     SaveClip,
     /// Скасувати збереження відео.
     CancelClip,
+    /// «Меню».
+    Menu(menu::MenuAction),
+    /// Закрито вікно «Про HikView».
+    CloseAbout,
 }
 
 /// Скільки повідомлення («Стоп-кадр збережено…») лишається поверх вікна.
@@ -188,6 +193,8 @@ enum UserEvent {
     ClipProgress,
     /// Збереження відео закінчилося: повідомлення.
     ClipDone(String),
+    /// Системна тема Linux (з GNOME): `true` — темна.
+    SystemTheme(bool),
 }
 
 /// Фонове збереження фрагмента архіву.
@@ -472,6 +479,14 @@ struct App {
     notice: Option<(String, Instant)>,
     /// Збереження фрагмента архіву, що йде у фоні.
     clip: Option<ClipJob>,
+    /// Вікно «Про HikView» відкрите.
+    about_open: bool,
+    /// Іконка для «Про HikView» (за темою; створюється, коли вікно відкривають).
+    about_icon: Option<egui::TextureHandle>,
+    /// Тема, за якою вже поставлено іконку вікна і Dock (`true` — темна).
+    icon_dark: Option<bool>,
+    /// Системна тема Linux з GNOME (`true` — темна); на інших ОС її дає winit.
+    linux_dark: Option<bool>,
     /// Пристрій, що відкривається автоматично після створення вікна.
     auto_open: Option<String>,
 }
@@ -1164,7 +1179,15 @@ impl App {
             .and_then(|_| grid::hit(cells, self.tiles.len(), self.cursor.0, self.cursor.1))
             .filter(|&t| Some(t) != self.drag);
         let mut actions = Vec::new();
+        // Над відео — завжди темна тема: панелі лежать на темній підкладці.
+        self.egui.set_theme(egui::Theme::Dark);
         let mut output = self.egui.run_ui(input, |ui| {
+            if self.about_open
+                && let Some(icon) = &self.about_icon
+                && !menu::about_window(ui.ctx(), icon)
+            {
+                actions.push(UiAction::CloseAbout);
+            }
             let painter = ui.painter();
             for (i, (tile, cell)) in self.tiles.iter().zip(cells).enumerate() {
                 if cell.w == 0 || cell.h == 0 {
@@ -1469,8 +1492,10 @@ impl App {
             self.surface_wait.add(waited);
             self.redraw_time.add(started.elapsed());
         }
+        let mut platform = output.platform_output;
+        menu::take_os_commands(&mut platform.commands);
         if let Some(input) = self.egui_input.as_mut() {
-            input.handle_platform_output(&window, output.platform_output);
+            input.handle_platform_output(&window, platform);
         }
         // Наступний кадр, якого просить `egui`: одразу (зміна стану) чи згодом (підказка).
         self.egui_wake = output
@@ -2557,6 +2582,9 @@ impl App {
                             {
                                 actions.push(UiAction::Snapshot);
                             }
+                            if let Some(a) = menu::menu_button(ui, self.ui_state.theme) {
+                                actions.push(UiAction::Menu(a));
+                            }
                             if ui
                                 .selectable_label(self.info_overlay, "Інфо")
                                 .on_hover_text("Технічна інформація на плитках (I)")
@@ -2773,6 +2801,8 @@ impl App {
             UiAction::ArchivePause => self.archive_toggle_pause(),
             UiAction::ArchiveStep(s) => self.archive_step(s),
             UiAction::SaveClip => self.save_clip(),
+            UiAction::Menu(a) => self.menu_action(a),
+            UiAction::CloseAbout => self.about_open = false,
             UiAction::CancelClip => {
                 if let Some(c) = &self.clip {
                     c.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3289,9 +3319,22 @@ impl App {
         input: egui::RawInput,
     ) -> (Overlay, egui::FullOutput, Vec<devices_ui::Action>) {
         let mut screen = self.devices.take().expect("перевірено викликачем");
+        screen.theme = self.ui_state.theme;
+        self.egui.set_theme(menu::preference(self.ui_state.theme));
         let mut actions = Vec::new();
-        let mut output = self.egui.run_ui(input, |ui| actions = screen.draw(ui));
+        let mut closed = false;
+        let mut output = self.egui.run_ui(input, |ui| {
+            actions = screen.draw(ui);
+            if self.about_open
+                && let Some(icon) = &self.about_icon
+            {
+                closed = !menu::about_window(ui.ctx(), icon);
+            }
+        });
         self.devices = Some(screen);
+        if closed {
+            self.about_open = false;
+        }
         let overlay = Overlay {
             primitives: self
                 .egui
@@ -3321,6 +3364,7 @@ impl App {
         };
         match action {
             devices_ui::Action::Open(id) => self.open_device(id, None, Remember::Stored),
+            devices_ui::Action::Menu(a) => self.menu_action(a),
             devices_ui::Action::Password {
                 id,
                 password,
@@ -4306,6 +4350,49 @@ impl App {
         self.ui_state.window = Some(state.clamped());
     }
 
+    /// Вибір у «Меню».
+    fn menu_action(&mut self, action: menu::MenuAction) {
+        match action {
+            menu::MenuAction::SetTheme(theme) => {
+                self.ui_state.theme = theme;
+                self.save_ui_state();
+                self.apply_theme_icons();
+            }
+            menu::MenuAction::About => {
+                self.about_open = true;
+                if self.about_icon.is_none() {
+                    let dark = self.icon_dark.unwrap_or(true);
+                    self.about_icon = Some(menu::icon_texture(&self.egui, dark));
+                }
+            }
+        }
+        self.redraw_window();
+    }
+
+    /// Іконка вікна, панелі задач і Dock за вибраною темою (з системною — за системою).
+    fn apply_theme_icons(&mut self) {
+        let Some(gpu) = self.gpu.as_ref() else {
+            return;
+        };
+        let system = gpu.window.theme().or(self.linux_dark.map(|d| {
+            if d {
+                winit::window::Theme::Dark
+            } else {
+                winit::window::Theme::Light
+            }
+        }));
+        let dark = menu::is_dark(self.ui_state.theme, system);
+        if self.icon_dark == Some(dark) {
+            return;
+        }
+        self.icon_dark = Some(dark);
+        gpu.window.set_window_icon(menu::window_icon(dark));
+        menu::set_dock_icon(dark);
+        if self.about_icon.is_some() {
+            self.about_icon = Some(menu::icon_texture(&self.egui, dark));
+        }
+    }
+
     fn save_ui_state(&self) {
         let Some(path) = self.ui_state_path.as_deref().filter(|_| self.devices_mode) else {
             return;
@@ -4369,6 +4456,15 @@ impl ApplicationHandler<UserEvent> for App {
         let mut attrs = Window::default_attributes()
             .with_title("HikView")
             .with_inner_size(LogicalSize::new(1280.0, 720.0));
+        // Linux: app_id (Wayland) і WM_CLASS (X11) — як `StartupWMClass` у hikview.desktop,
+        // щоб панель знайшла іконку з файла .desktop.
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            use winit::platform::x11::WindowAttributesExtX11;
+            attrs = WindowAttributesExtWayland::with_name(attrs, "hikview", "hikview");
+            attrs = WindowAttributesExtX11::with_name(attrs, "hikview", "hikview");
+        }
         if let Some(w) = self.ui_state.window.filter(|_| self.devices_mode) {
             attrs = attrs
                 .with_inner_size(LogicalSize::new(w.width as f64, w.height as f64))
@@ -4404,10 +4500,25 @@ impl ApplicationHandler<UserEvent> for App {
                     egui::ViewportId::ROOT,
                     &*gpu.window,
                     Some(gpu.window.scale_factor() as f32),
-                    None,
+                    // Системна тема на старті: інакше egui до першої зміни теми в системі
+                    // вважав би її темною.
+                    gpu.window.theme(),
                     None,
                 ));
                 self.gpu = Some(gpu);
+                menu::install_visuals(&self.egui);
+                self.apply_theme_icons();
+                // Linux: winit системної теми не знає — береться з GNOME.
+                if self
+                    .gpu
+                    .as_ref()
+                    .is_some_and(|g| g.window.theme().is_none())
+                {
+                    let proxy = self.proxy.clone();
+                    menu::watch_linux_theme(move |dark| {
+                        let _ = proxy.send_event(UserEvent::SystemTheme(dark));
+                    });
+                }
                 self.queue_all();
                 self.start_due();
                 if let Some(i) = self.args.maximized.filter(|&i| i < self.tiles.len()) {
@@ -4472,6 +4583,18 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Notice(text) => self.notify(text),
             UserEvent::ClipProgress => self.redraw_window(),
+            UserEvent::SystemTheme(dark) => {
+                self.linux_dark = Some(dark);
+                if let Some(input) = self.egui_input.as_mut() {
+                    input.egui_input_mut().system_theme = Some(if dark {
+                        egui::Theme::Dark
+                    } else {
+                        egui::Theme::Light
+                    });
+                }
+                self.apply_theme_icons();
+                self.redraw_window();
+            }
             UserEvent::ClipDone(text) => {
                 self.clip = None;
                 self.notify(text);
@@ -4557,6 +4680,11 @@ impl ApplicationHandler<UserEvent> for App {
         };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // egui-winit бере нову системну тему з цієї ж події; тут — іконка.
+            WindowEvent::ThemeChanged(_) => {
+                self.apply_theme_icons();
+                self.redraw_window();
+            }
             WindowEvent::Resized(size) => {
                 // Розмір 0×0 — згорнуте вікно (Windows).
                 self.set_hidden(size.width == 0 || size.height == 0);
@@ -4865,6 +4993,10 @@ fn run(
         current_name: None,
         notice: None,
         clip: None,
+        about_open: false,
+        about_icon: None,
+        icon_dark: None,
+        linux_dark: None,
         auto_open: None,
     };
     // Останній пристрій відкривається одразу; якщо його видалено — показується список.

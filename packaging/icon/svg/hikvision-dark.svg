@@ -1,0 +1,154 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <!-- Background Squircle Gradient -->
+    <linearGradient id="bgGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#2D3237"/>
+      <stop offset="45%" stop-color="#202428"/>
+      <stop offset="100%" stop-color="#13161A"/>
+    </linearGradient>
+
+    <!-- Red Camera Hood Gradient -->
+    <linearGradient id="redGrad" x1="0.2" y1="0" x2="0.85" y2="1">
+      <stop offset="0%" stop-color="#F0333A"/>
+      <stop offset="45%" stop-color="#E21C23"/>
+      <stop offset="100%" stop-color="#C6141A"/>
+    </linearGradient>
+
+    <!-- Camera Body Gradient -->
+    <linearGradient id="bodyGrad" x1="0.2" y1="0" x2="0.7" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#DCE3EA"/>
+    </linearGradient>
+
+    <!-- Pivot Joint Gradient -->
+    <linearGradient id="pivotGrad" x1="0.5" y1="0" x2="0.5" y2="1">
+      <stop offset="0%" stop-color="#DFE5EC"/>
+      <stop offset="100%" stop-color="#C4CDD8"/>
+    </linearGradient>
+
+    <!-- Wall Mount & Arm Gradient -->
+    <linearGradient id="mountGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#F5F7FA"/>
+      <stop offset="100%" stop-color="#D4DCE4"/>
+    </linearGradient>
+
+    <!-- Unified User Badge Cyan-Blue Gradient across Ring + Head + Shoulders -->
+    <linearGradient id="userGrad" gradientUnits="userSpaceOnUse" x1="729" y1="543" x2="729" y2="842">
+      <stop offset="0%" stop-color="#4CD8DD"/>
+      <stop offset="48%" stop-color="#2A9AE6"/>
+      <stop offset="100%" stop-color="#2A6AD4"/>
+    </linearGradient>
+
+    <!-- Drop shadow for foreground elements -->
+    <filter id="dropShadow" x="-15%" y="-15%" width="135%" height="135%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.42"/>
+    </filter>
+
+    <!-- Subtle shadow under camera onto pivot -->
+    <filter id="camShadow" x="-15%" y="-15%" width="130%" height="140%">
+      <feDropShadow dx="0" dy="7" stdDeviation="7" flood-color="#000000" flood-opacity="0.38"/>
+    </filter>
+
+    <!-- Cutout mask around user badge so lens/body never touches the ring -->
+    <mask id="badgeCutout">
+      <rect x="0" y="0" width="1024" height="1024" fill="#FFFFFF"/>
+      <circle cx="729" cy="692" r="168" fill="#000000"/>
+    </mask>
+
+    <!-- Clip to squircle -->
+    <clipPath id="squircleClip">
+      <path d="M 512,0 C 786,0 858,0 926,28 C 964,44 980,60 996,98 C 1024,166 1024,238 1024,512 C 1024,786 1024,858 996,926 C 980,964 964,980 926,996 C 858,1024 786,1024 512,1024 C 238,1024 166,1024 98,996 C 60,980 44,964 28,926 C 0,858 0,786 0,512 C 0,238 0,166 28,98 C 44,60 60,44 98,28 C 166,0 238,0 512,0 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Squircle Background -->
+  <g clip-path="url(#squircleClip)">
+    <path d="M 512,0 C 786,0 858,0 926,28 C 964,44 980,60 996,98 C 1024,166 1024,238 1024,512 C 1024,786 1024,858 996,926 C 980,964 964,980 926,996 C 858,1024 786,1024 512,1024 C 238,1024 166,1024 98,996 C 60,980 44,964 28,926 C 0,858 0,786 0,512 C 0,238 0,166 28,98 C 44,60 60,44 98,28 C 166,0 238,0 512,0 Z" fill="url(#bgGrad)"/>
+    <path d="M 512,0 C 786,0 858,0 926,28 C 964,44 980,60 996,98 C 1024,166 1024,238 1024,512 C 1024,786 1024,858 996,926 C 980,964 964,980 926,996 C 858,1024 786,1024 512,1024 C 238,1024 166,1024 98,996 C 60,980 44,964 28,926 C 0,858 0,786 0,512 C 0,238 0,166 28,98 C 44,60 60,44 98,28 C 166,0 238,0 512,0 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.08" stroke-width="3"/>
+  </g>
+
+  <!-- Camera & Mount Assembly -->
+  <g filter="url(#dropShadow)">
+    <!-- Wall Mount & Arm -->
+    <path d="
+      M 180,554
+      C 180,550 183,548 187,548
+      L 202,548
+      C 218,548 228,558 228,576
+      L 228,625
+      L 334,625
+      C 356,625 370,614 377,592
+      L 387,558
+      L 434,574
+      L 414,638
+      C 400,670 374,679 342,679
+      L 228,679
+      L 228,722
+      C 228,746 212,762 190,762
+      L 187,762
+      C 183,762 180,759 180,755
+      Z" fill="url(#mountGrad)"/>
+
+    <!-- Pivot Joint Dome under camera -->
+    <path d="
+      M 358,484
+      C 348,518 368,554 402,566
+      C 438,578 480,564 498,530
+      L 504,518
+      Z" fill="url(#pivotGrad)"/>
+
+    <!-- Camera Body + Front Lens (masked around user badge) -->
+    <g mask="url(#badgeCutout)" filter="url(#camShadow)">
+      <!-- Main Lower Body -->
+      <path d="
+        M 262,356
+        C 262,356 244,386 245,408
+        C 246,428 260,442 280,449
+        L 586,554
+        C 604,560 620,556 632,546
+        L 668,518
+        L 692,452
+        L 648,475
+        C 634,482 618,480 604,475
+        L 262,356
+        Z" fill="url(#bodyGrad)"/>
+
+      <!-- Front Right Lens / Visor Accent -->
+      <path d="
+        M 718,446
+        L 760,418
+        C 776,408 796,418 791,438
+        L 762,522
+        L 694,522
+        Z" fill="url(#bodyGrad)"/>
+    </g>
+
+    <!-- Red Top Hood -->
+    <path d="
+      M 290,200
+      C 298,178 320,174 344,182
+      L 794,335
+      C 816,343 822,362 802,374
+      L 668,450
+      C 648,461 626,460 604,452
+      L 276,340
+      C 254,332 248,312 256,288
+      Z" fill="url(#redGrad)"/>
+  </g>
+
+  <!-- User Profile Badge (Bottom Right) -->
+  <g filter="url(#dropShadow)">
+    <!-- Outer Ring -->
+    <circle cx="729" cy="692" r="135" fill="none" stroke="url(#userGrad)" stroke-width="28"/>
+    <!-- Head -->
+    <circle cx="729" cy="649" r="47" fill="url(#userGrad)"/>
+    <!-- Shoulders -->
+    <path d="
+      M 651,763
+      C 651,737 686,718 729,718
+      C 772,718 807,737 807,763
+      C 807,782 778,795 729,795
+      C 680,795 651,782 651,763
+      Z" fill="url(#userGrad)"/>
+  </g>
+</svg>

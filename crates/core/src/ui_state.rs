@@ -82,6 +82,33 @@ impl DeviceView {
     }
 }
 
+/// Тема інтерфейсу (Фаза 8.7.2).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// Як у системі; змінюється разом із нею.
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::System, Theme::Light, Theme::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Theme::System => "Як у системі",
+            Theme::Light => "Світла",
+            Theme::Dark => "Темна",
+        }
+    }
+
+    fn is_system(&self) -> bool {
+        *self == Theme::System
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
@@ -98,6 +125,23 @@ pub struct UiState {
     /// Вигляд пристрою (ключ — ідентифікатор у нижньому регістрі).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub view: BTreeMap<String, DeviceView>,
+    /// Тема; невідоме значення з новішої версії — як у системі.
+    #[serde(
+        default,
+        skip_serializing_if = "Theme::is_system",
+        deserialize_with = "theme_or_system"
+    )]
+    pub theme: Theme,
+}
+
+fn theme_or_system<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Theme, D::Error> {
+    // Будь-яке значення: не рядок (`theme = 1`) не скидає решту файла.
+    let value = toml::Value::deserialize(d)?;
+    Ok(match value.as_str().unwrap_or_default() {
+        "light" => Theme::Light,
+        "dark" => Theme::Dark,
+        _ => Theme::System,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -241,6 +285,7 @@ mod tests {
                 y: None,
                 maximized: true,
             }),
+            theme: Theme::Light,
             ..Default::default()
         };
         let view = DeviceView {
@@ -256,6 +301,7 @@ mod tests {
         assert_eq!(back.version, FORMAT_VERSION);
         assert_eq!(back.last_device.as_deref(), Some("d2"));
         assert_eq!(back.window, s.window);
+        assert_eq!(back.theme, Theme::Light);
         assert_eq!(back.view_of("d2"), view);
         assert_eq!(
             back.view_of("d2").layout(),
@@ -264,6 +310,22 @@ mod tests {
         assert_eq!(back.view_of("D1"), DeviceView::default());
         assert_eq!(back.view_of("d3"), DeviceView::default());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn theme_default_and_unknown_value_are_system() {
+        let s: UiState = toml::from_str("").unwrap();
+        assert_eq!(s.theme, Theme::System);
+        assert!(!toml::to_string(&s).unwrap().contains("theme"));
+        let s: UiState = toml::from_str("theme = \"dark\"").unwrap();
+        assert_eq!(s.theme, Theme::Dark);
+        let s: UiState = toml::from_str("theme = \"sepia\"").unwrap();
+        assert_eq!(s.theme, Theme::System);
+        let s: UiState = toml::from_str("last_device = \"d1\"\ntheme = 1").unwrap();
+        assert_eq!(
+            (s.theme, s.last_device.as_deref()),
+            (Theme::System, Some("d1"))
+        );
     }
 
     #[test]

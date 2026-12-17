@@ -14,6 +14,8 @@ use crate::hikconnect_ui::{HcAction, HcWindow};
 pub enum Action {
     /// Відкрити перегляд пристрою.
     Open(String),
+    /// Вибір у «Меню» (тема, «Про HikView»).
+    Menu(crate::menu::MenuAction),
     /// Зберегти пристрій; `password` — новий пароль, якщо його введено.
     Save {
         device: Device,
@@ -201,6 +203,8 @@ pub struct Screen {
     /// Модель і канали з останньої перевірки, за ідентифікатором.
     info: HashMap<String, String>,
     next_token: u64,
+    /// Вибрана тема — для позначки в меню.
+    pub theme: hikview_core::ui_state::Theme,
 }
 
 impl Screen {
@@ -229,6 +233,7 @@ impl Screen {
             opening: None,
             info: HashMap::new(),
             next_token: 0,
+            theme: Default::default(),
         }
     }
 
@@ -379,6 +384,9 @@ impl Screen {
                 ui.horizontal(|ui| {
                     ui.heading("Пристрої");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(a) = crate::menu::menu_button(ui, self.theme) {
+                            actions.push(Action::Menu(a));
+                        }
                         ui.weak(format!(
                             "HikView {} ({}, {})",
                             hikview_core::version::VERSION,

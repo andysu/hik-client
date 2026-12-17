@@ -42,6 +42,10 @@ egui = { version = "0.38", features = ["default_fonts"] }
 # Без буфера обміну, відкриття посилань і WebGL: поки не потрібні, а тягнуть багато крейтів.
 egui-wgpu = { version = "0.38", default-features = false, features = ["macos-window-resize-jitter-fix"] }
 egui-winit = { version = "0.38", default-features = false, features = ["wayland", "x11"] }
+# macOS: іконка в Dock за темою (Фаза 8.7.3); ті самі версії, що вже бере winit.
+objc2 = "0.6"
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
 
 # ISAPI, Hik-Connect, конфіг.
 reqwest = { version = "0.13", default-features = false }

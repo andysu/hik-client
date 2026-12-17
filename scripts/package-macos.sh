@@ -162,6 +162,10 @@ for f in "$APP/Contents/MacOS/hikview" "$FW"/*.dylib; do
   fi
 done
 
+# Іконка пакета — темна (на світлому Dock теж читається); під час роботи застосунок
+# ставить у Dock іконку за темою (Фаза 8.7).
+cp "$ROOT/packaging/icon/icns/hikvision-dark.icns" "$APP/Contents/Resources/HikView.icns"
+
 # Ліцензія FFmpeg (LGPL): бібліотеки постачаються окремими файлами.
 for lic in "$ROOT"/third_party/build/ffmpeg-*/COPYING.LGPLv2.1 "$ROOT"/third_party/build/ffmpeg-*/LICENSE.md; do
   if [ -f "$lic" ]; then cp "$lic" "$APP/Contents/Resources/FFmpeg-$(basename "$lic")"; fi
@@ -181,6 +185,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$VERSION</string>
   <key>LSMinimumSystemVersion</key><string>11.0</string>
   <key>NSHighResolutionCapable</key><true/>
+  <key>CFBundleIconFile</key><string>HikView</string>
 </dict>
 </plist>
 PLIST

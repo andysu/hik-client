@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=HikView
+Comment=Перегляд камер реєстраторів Hikvision
+Exec=hikview
+Icon=hikview
+Terminal=false
+Categories=AudioVideo;Video;Player;
+StartupWMClass=hikview
