@@ -45,12 +45,28 @@ use tile::{Feed, Kind, MainAction, State, Tile};
 
 /// Відступ підпису і стану від країв плитки, логічні пікселі.
 const LABEL_MARGIN: f32 = 4.0;
-/// Підкладка під текстом: білий текст на ній має контраст не нижче 6,4:1 на будь-якому кадрі.
-const PLATE: egui::Color32 = egui::Color32::from_black_alpha(160);
+/// Підкладка під текстом (≈69 %). Навіть на білому кадрі білий текст на ній має контраст
+/// 8,2:1, текст кнопок egui (сірий 215) — 5,7:1, [`STATE_TEXT`] — 4,9:1.
+const PLATE: egui::Color32 = egui::Color32::from_black_alpha(176);
+/// Стан камери в списку і лічильник показаних камер: не нижче 4,9:1 на [`PLATE`].
+const STATE_TEXT: egui::Color32 = egui::Color32::from_gray(200);
+/// Стан, що потребує уваги («помилка», «немає сигналу»): не нижче 4,98:1 на [`PLATE`].
+const STATE_WARN: egui::Color32 = egui::Color32::from_rgb(255, 190, 90);
+/// Розмір тексту стану в списку камер (точки): не менше мінімуму macOS у 10 pt.
+const STATE_SIZE: f32 = 11.0;
 /// Затемнення застиглого кадру (≈55 %), поки плитка не показує живе відео.
 const STALE_DIM: egui::Color32 = egui::Color32::from_black_alpha(140);
 /// Колір рамки вибраної плитки.
 const SELECTED: egui::Color32 = egui::Color32::from_rgb(90, 160, 255);
+
+/// Лише основний модифікатор: Command на macOS, Control на інших ОС.
+fn primary_chord(m: ModifiersState) -> bool {
+    if cfg!(target_os = "macos") {
+        m == ModifiersState::SUPER
+    } else {
+        m == ModifiersState::CONTROL
+    }
+}
 
 /// F без модифікаторів або Control-Command-F (стандарт macOS) — повний екран.
 /// Інші поєднання з F (наприклад, Command-F — пошук) не перехоплюються.
@@ -68,7 +84,7 @@ const HIDE_PAUSE: Duration = Duration::from_secs(5);
 const GAP: f64 = 2.0;
 /// Зсув курсора з натиснутою кнопкою, після якого починається перетягування плитки,
 /// логічні пікселі: менший зсув — звичайний клік.
-const DRAG_START: f64 = 8.0;
+const DRAG_START: f64 = 4.0;
 /// Як часто перевіряти, чи завершилися потоки зупинених воркерів.
 const REAP: Duration = Duration::from_millis(100);
 /// Як часто оновлювати накладку без нових кадрів (зворотний відлік, «немає сигналу»).
@@ -327,6 +343,8 @@ struct App {
     press: Option<(f64, f64, usize)>,
     /// Плитка, яку перетягують на іншу.
     drag: Option<usize>,
+    /// Обміни плиток для скасування (Cmd/Ctrl+Z); очищається зі зміною пристрою.
+    swaps: grid::SwapHistory,
     /// Вигляд пристрою, з яким його відкрито: канали, яких зараз немає (ISAPI тимчасово
     /// недоступний), при записі не губляться.
     saved_view: DeviceView,
@@ -634,9 +652,39 @@ impl App {
             return;
         }
         self.view.swap(from, to);
+        self.swaps.push(from, to);
         self.selected = from;
         self.update_hidden();
         self.view_changed();
+    }
+
+    /// Скасувати останній обмін плиток; вибір — на плитці, яку тоді переносили,
+    /// і показується її сторінка, щоб скасування було видно.
+    fn undo_swap(&mut self) {
+        let Some((from, to)) = self.swaps.pop() else {
+            return;
+        };
+        self.view.swap(from, to);
+        self.selected = from;
+        if self.view.is_on(from) {
+            self.page = self.page_of_tile(from);
+        }
+        self.fix_selection();
+        self.update_hidden();
+        self.update_title();
+        self.view_changed();
+    }
+
+    /// Поміняти вибрану плитку з сусідньою в напрямку `dir` на поточній сторінці.
+    fn move_selected(&mut self, dir: Dir) {
+        let tiles = self.page_tiles();
+        let Some(local) = tiles.iter().position(|&t| t == self.selected) else {
+            return;
+        };
+        let next = grid::step(local, tiles.len(), self.cols(), dir);
+        if next != local {
+            self.swap_tiles(self.selected, tiles[next]);
+        }
     }
 
     /// Поставити в чергу запуску плитки, які можна запускати.
@@ -1182,6 +1230,30 @@ impl App {
                     );
                 }
             }
+            // Під курсором — назва перетягуваної камери, поверх панелей.
+            if let Some(t) = self.drag.and_then(|i| self.tiles.get(i)) {
+                let painter = ui.ctx().layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::unique("drag"),
+                ));
+                let galley = painter.layout_no_wrap(
+                    t.spec.label.clone(),
+                    egui::FontId::proportional(13.0),
+                    egui::Color32::WHITE,
+                );
+                let at = egui::pos2(self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp)
+                    + egui::vec2(12.0, 12.0);
+                let pad = egui::vec2(6.0, 3.0);
+                let plate = egui::Rect::from_min_size(at, galley.size() + 2.0 * pad);
+                painter.rect_filled(plate, 3.0, PLATE);
+                painter.rect_stroke(
+                    plate,
+                    3.0,
+                    egui::Stroke::new(1.0, SELECTED),
+                    egui::StrokeKind::Inside,
+                );
+                painter.galley(plate.min + pad, galley, egui::Color32::WHITE);
+            }
             // Верхня панель і список камер — у живому перегляді; в архіві своя панель.
             if self.archive.is_none() {
                 let screen = ui.ctx().viewport_rect();
@@ -1464,6 +1536,13 @@ impl App {
             self.enter_archive(i, None, None);
             return;
         }
+        // Cmd+Z (macOS) / Ctrl+Z — скасувати останній обмін плиток.
+        if physical == PhysicalKey::Code(KeyCode::KeyZ) && primary_chord(self.modifiers) {
+            if self.maximized.is_none() && self.archive.is_none() {
+                self.undo_swap();
+            }
+            return;
+        }
         if physical == PhysicalKey::Code(KeyCode::KeyC) && self.modifiers.is_empty() {
             self.list_open = !self.list_open;
             self.redraw_window();
@@ -1510,6 +1589,13 @@ impl App {
                     NamedKey::ArrowDown => Dir::Down,
                     _ => return,
                 };
+                // Cmd/Ctrl+стрілка — перенести вибрану плитку на місце сусідньої.
+                if primary_chord(self.modifiers) {
+                    if self.maximized.is_none() && self.archive.is_none() {
+                        self.move_selected(dir);
+                    }
+                    return;
+                }
                 // У розгорнутому режимі стрілки перемикають камеру по черзі.
                 if self.maximized.is_some() {
                     let d = match dir {
@@ -2311,11 +2397,14 @@ impl App {
                             {
                                 actions.push(UiAction::SetLayout(Layout::Auto));
                             }
-                            ui.weak(format!(
-                                "показано {} з {}",
-                                self.view.shown().len(),
-                                self.tiles.len()
-                            ));
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "показано {} з {}",
+                                    self.view.shown().len(),
+                                    self.tiles.len()
+                                ))
+                                .color(STATE_TEXT),
+                            );
                         });
                         ui.add_space(2.0);
                         egui::ScrollArea::vertical()
@@ -2347,12 +2436,16 @@ impl App {
                                         } else if name.clicked() {
                                             actions.push(UiAction::Select(i));
                                         }
+                                        let (state, warn) =
+                                            t.short_state(now, self.visible(i));
                                         ui.label(
-                                            egui::RichText::new(
-                                                t.short_state(now, self.visible(i)),
-                                            )
-                                            .small()
-                                            .weak(),
+                                            egui::RichText::new(state)
+                                                .size(STATE_SIZE)
+                                                .color(if warn {
+                                                    STATE_WARN
+                                                } else {
+                                                    STATE_TEXT
+                                                }),
                                         );
                                         if can_archive
                                             && t.spec.channel.is_some()
@@ -3743,6 +3836,7 @@ impl App {
         self.saved_view = DeviceView::default();
         self.press = None;
         self.drag = None;
+        self.swaps.clear();
         self.page = 0;
         self.list_open = false;
     }
@@ -4330,6 +4424,7 @@ fn run(
         maximized: None,
         layout: Layout::Auto,
         view: grid::View::new(n_tiles),
+        swaps: grid::SwapHistory::default(),
         press: None,
         drag: None,
         saved_view: DeviceView::default(),

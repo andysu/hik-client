@@ -170,6 +170,33 @@ impl View {
     }
 }
 
+/// Скільки останніх обмінів плиток можна скасувати.
+pub const UNDO_LIMIT: usize = 20;
+
+/// Історія обмінів плиток для скасування (Cmd/Ctrl+Z): пари індексів плиток.
+/// Обмін — сам собі обернений, тож скасування — той самий обмін ще раз.
+#[derive(Debug, Default)]
+pub struct SwapHistory(Vec<(usize, usize)>);
+
+impl SwapHistory {
+    /// Запам'ятати обмін; найстаріший відкидається понад [`UNDO_LIMIT`].
+    pub fn push(&mut self, a: usize, b: usize) {
+        if self.0.len() == UNDO_LIMIT {
+            self.0.remove(0);
+        }
+        self.0.push((a, b));
+    }
+
+    /// Останній обмін, який ще не скасовано.
+    pub fn pop(&mut self) -> Option<(usize, usize)> {
+        self.0.pop()
+    }
+
+    pub fn clear(&mut self) {
+        self.0.clear();
+    }
+}
+
 /// Кількість сторінок для `n` плиток по `per_page` на сторінці (принаймні одна).
 pub fn pages(n: usize, per_page: usize) -> usize {
     n.div_ceil(per_page.max(1)).max(1)
@@ -216,6 +243,41 @@ pub fn hit(cells: &[Rect], n: usize, x: f64, y: f64) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn swap_history_undo_and_limit() {
+        let mut v = View::new(4);
+        let mut h = SwapHistory::default();
+        v.swap(0, 3);
+        h.push(0, 3);
+        v.swap(1, 2);
+        h.push(1, 2);
+        assert_eq!(v.order(), &[3, 2, 1, 0]);
+        // Скасування — у зворотному порядку, до початкового стану.
+        let (a, b) = h.pop().unwrap();
+        v.swap(a, b);
+        assert_eq!(v.order(), &[3, 1, 2, 0]);
+        let (a, b) = h.pop().unwrap();
+        v.swap(a, b);
+        assert_eq!(v.order(), &[0, 1, 2, 3]);
+        assert_eq!(h.pop(), None);
+        // Понад межу найстаріші відкидаються.
+        for k in 0..UNDO_LIMIT + 5 {
+            h.push(k, k + 1);
+        }
+        let mut n = 0;
+        let mut last = None;
+        while let Some(p) = h.pop() {
+            last = Some(p);
+            n += 1;
+        }
+        assert_eq!(n, UNDO_LIMIT);
+        assert_eq!(last, Some((5, 6)));
+        h.push(1, 2);
+        h.clear();
+        assert_eq!(h.pop(), None);
+    }
+
     use super::*;
     use hikview_render::grid;
 

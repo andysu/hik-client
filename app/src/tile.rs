@@ -425,10 +425,11 @@ impl Tile {
         }
     }
 
-    /// Короткий стан для списку камер. «Немає сигналу» — лише для видимої плитки (`visible`):
-    /// час останнього кадру оновлюється, коли кадр показано.
-    pub fn short_state(&self, now: Instant, visible: bool) -> &'static str {
-        match &self.shown_feed().state {
+    /// Короткий стан для списку камер і чи потребує він уваги (помилка, немає сигналу).
+    /// «Немає сигналу» — лише для видимої плитки (`visible`): час останнього кадру
+    /// оновлюється, коли кадр показано.
+    pub fn short_state(&self, now: Instant, visible: bool) -> (&'static str, bool) {
+        let state = match &self.shown_feed().state {
             State::Running
                 if visible
                     && self
@@ -444,7 +445,8 @@ impl Tile {
             State::Ended => "кінець",
             State::Paused => "пауза",
             State::Idle => "—",
-        }
+        };
+        (state, matches!(state, "немає сигналу" | "помилка"))
     }
 
     /// Напис у куті розгорнутої плитки про основний потік, поки показується субпотік.
