@@ -1,5 +1,5 @@
-//! Стан вікна між запусками (Фаза 8.4): останній пристрій, сітка кожного пристрою,
-//! розмір і положення вікна. Файл `ui.toml` лежить поруч із файлом пристроїв.
+//! Стан вікна між запусками (Фаза 8.4): останній пристрій, вигляд кожного пристрою
+//! (розкладка, порядок камер, камери без галки — 8.4.1), розмір і положення вікна. Файл `ui.toml` лежить поруч із файлом пристроїв.
 //!
 //! Це лише зручність: пошкоджений чи новіший файл не заважає запуску, застосунок
 //! починає з типового стану і під час виходу перезаписує файл.
@@ -15,8 +15,72 @@ pub const FILE_NAME: &str = "ui.toml";
 /// Найменший і найбільший збережений розмір вікна, логічні пікселі.
 pub const MIN_SIZE: u32 = 320;
 pub const MAX_SIZE: u32 = 16384;
-/// Найбільша сторона сітки (4×4 = 16 плиток).
+/// Найбільша сторона квадратної сітки старого формату (`grid`, 4×4 = 16 плиток).
 pub const MAX_GRID: u32 = 4;
+/// Найбільше стовпців чи рядків у розкладці.
+pub const MAX_SIDE: u32 = 8;
+
+/// Розкладка сітки: «Авто» (усі відмічені камери на одній сторінці з найбільшою площею
+/// відео) або сітка стовпці×рядки зі сторінками.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Layout {
+    #[default]
+    Auto,
+    Grid {
+        cols: u32,
+        rows: u32,
+    },
+}
+
+impl Layout {
+    /// `auto` або `<стовпці>x<рядки>`, наприклад `4x3`; сторона — від 1 до [`MAX_SIDE`].
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        if s.eq_ignore_ascii_case("auto") {
+            return Some(Self::Auto);
+        }
+        let (c, r) = s.split_once(['x', 'X', '×'])?;
+        let side = |v: &str| {
+            v.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=MAX_SIDE).contains(n))
+        };
+        Some(Self::Grid {
+            cols: side(c)?,
+            rows: side(r)?,
+        })
+    }
+
+    pub fn text(self) -> String {
+        match self {
+            Self::Auto => "auto".into(),
+            Self::Grid { cols, rows } => format!("{cols}x{rows}"),
+        }
+    }
+}
+
+/// Вигляд пристрою: розкладка, порядок камер і камери без галки. Камери — за номером
+/// каналу: нові канали стають у кінець з галкою, канали, яких уже немає, пропускаються.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceView {
+    /// [`Layout::text`]: `auto` або, наприклад, `4x3`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layout: Option<String>,
+    /// Канали в порядку показу.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<u32>,
+    /// Канали без галки: не показуються, потік не запускається.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub off: Vec<u32>,
+}
+
+impl DeviceView {
+    /// Розкладка; невідома чи пошкоджена (ручне редагування) — `None`.
+    pub fn layout(&self) -> Option<Layout> {
+        self.layout.as_deref().and_then(Layout::parse)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
@@ -27,9 +91,13 @@ pub struct UiState {
     pub last_device: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window: Option<WindowState>,
-    /// Сітка пристрою (ключ — ідентифікатор у нижньому регістрі): сторона N, 0 — усі камери.
+    /// Старий формат (до 8.4.1): сторона сітки пристрою N, 0 — усі камери. Лише читається;
+    /// запис вигляду пристрою прибирає його звідси.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grid: BTreeMap<String, u32>,
+    /// Вигляд пристрою (ключ — ідентифікатор у нижньому регістрі).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub view: BTreeMap<String, DeviceView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,14 +133,32 @@ impl UiState {
             .map(|&n| (n > 0).then_some(n))
     }
 
-    pub fn set_grid(&mut self, device: &str, layout: Option<u32>) {
-        self.grid
-            .insert(device.to_ascii_lowercase(), layout.unwrap_or(0));
+    /// Вигляд пристрою. Без запису нового формату — зі старої сторони сітки: 0 — «Авто»
+    /// (раніше «усі камери на одній сторінці»), N — N×N.
+    pub fn view_of(&self, device: &str) -> DeviceView {
+        if let Some(v) = self.view.get(&device.to_ascii_lowercase()) {
+            return v.clone();
+        }
+        let layout = self.grid_of(device).map(|side| match side {
+            None => Layout::Auto,
+            Some(n) => Layout::Grid { cols: n, rows: n },
+        });
+        DeviceView {
+            layout: layout.map(Layout::text),
+            ..Default::default()
+        }
+    }
+
+    pub fn set_view(&mut self, device: &str, view: DeviceView) {
+        let id = device.to_ascii_lowercase();
+        self.grid.remove(&id);
+        self.view.insert(id, view);
     }
 
     /// Прибрати згадки про пристрої, яких уже немає (`exists` — чи є пристрій у списку).
     pub fn retain_devices(&mut self, exists: impl Fn(&str) -> bool) {
         self.grid.retain(|id, _| exists(id));
+        self.view.retain(|id, _| exists(id));
         if self.last_device.as_deref().is_some_and(|id| !exists(id)) {
             self.last_device = None;
         }
@@ -157,17 +243,26 @@ mod tests {
             }),
             ..Default::default()
         };
-        s.set_grid("D2", Some(3));
-        s.set_grid("d1", None);
+        let view = DeviceView {
+            layout: Some(Layout::Grid { cols: 4, rows: 3 }.text()),
+            order: vec![3, 1, 2],
+            off: vec![2],
+        };
+        s.set_view("D2", view.clone());
+        s.set_view("d1", DeviceView::default());
         save(&p, &s).unwrap();
         let (back, err) = load(&p);
         assert_eq!(err, None);
         assert_eq!(back.version, FORMAT_VERSION);
         assert_eq!(back.last_device.as_deref(), Some("d2"));
         assert_eq!(back.window, s.window);
-        assert_eq!(back.grid_of("d2"), Some(Some(3)));
-        assert_eq!(back.grid_of("D1"), Some(None));
-        assert_eq!(back.grid_of("d3"), None);
+        assert_eq!(back.view_of("d2"), view);
+        assert_eq!(
+            back.view_of("d2").layout(),
+            Some(Layout::Grid { cols: 4, rows: 3 })
+        );
+        assert_eq!(back.view_of("D1"), DeviceView::default());
+        assert_eq!(back.view_of("d3"), DeviceView::default());
         std::fs::remove_dir_all(&d).unwrap();
     }
 
@@ -202,11 +297,14 @@ mod tests {
             last_device: Some("d1".into()),
             ..Default::default()
         };
-        s.set_grid("d1", Some(2));
-        s.set_grid("d2", Some(4));
-        s.retain_devices(|id| id == "d2");
+        s.grid.insert("d1".into(), 2);
+        s.grid.insert("d2".into(), 4);
+        s.set_view("d3", DeviceView::default());
+        s.set_view("d4", DeviceView::default());
+        s.retain_devices(|id| id == "d2" || id == "d4");
         assert_eq!(s.last_device, None);
         assert_eq!(s.grid.len(), 1);
+        assert_eq!(s.view.keys().collect::<Vec<_>>(), ["d4"]);
         assert_eq!(
             path_near(Path::new("/x/devices.toml")),
             Path::new("/x/ui.toml")
@@ -219,6 +317,47 @@ mod tests {
         s.grid.insert("d9".into(), 100_000);
         assert_eq!(s.grid_of("d9"), None);
         assert_eq!(s.grid_of("d2"), Some(Some(4)));
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn layout_text_and_old_grid_format() {
+        assert_eq!(Layout::parse("auto"), Some(Layout::Auto));
+        assert_eq!(
+            Layout::parse(" 5x4 "),
+            Some(Layout::Grid { cols: 5, rows: 4 })
+        );
+        assert_eq!(
+            Layout::parse("3×2"),
+            Some(Layout::Grid { cols: 3, rows: 2 })
+        );
+        for bad in ["", "0x2", "9x1", "x", "4", "ax3"] {
+            assert_eq!(Layout::parse(bad), None, "{bad}");
+        }
+        for l in [Layout::Auto, Layout::Grid { cols: 5, rows: 5 }] {
+            assert_eq!(Layout::parse(&l.text()), Some(l));
+        }
+        // Старий ключ `grid`: 0 — «Авто», N — N×N; новий запис його прибирає.
+        let d = dir("old");
+        std::fs::create_dir_all(&d).unwrap();
+        let p = d.join(FILE_NAME);
+        std::fs::write(&p, "version = 1\n[grid]\nd1 = 0\nd2 = 3\n").unwrap();
+        let mut s = load(&p).0;
+        assert_eq!(s.view_of("d1").layout(), Some(Layout::Auto));
+        assert_eq!(
+            s.view_of("D2").layout(),
+            Some(Layout::Grid { cols: 3, rows: 3 })
+        );
+        assert_eq!(s.view_of("d2").order, Vec::<u32>::new());
+        s.set_view("d2", DeviceView::default());
+        assert!(!s.grid.contains_key("d2"));
+        // Пошкоджена розкладка не застосовується, решта вигляду лишається.
+        let v = DeviceView {
+            layout: Some("99x99".into()),
+            order: vec![1],
+            off: vec![],
+        };
+        assert_eq!(v.layout(), None);
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

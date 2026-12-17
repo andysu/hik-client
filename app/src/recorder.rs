@@ -201,7 +201,7 @@ mod tests {
     fn auto_channels_capped_and_fallback() {
         let mut a = args(&["--host", "h"]);
         let rec = a.recorder.clone().unwrap();
-        let many: Vec<_> = (1..=20).map(|i| ch(i, None, true)).collect();
+        let many: Vec<_> = (1..=40).map(|i| ch(i, None, true)).collect();
         let log = apply_channels(&mut a, &rec, &many);
         assert_eq!(a.sources.len(), MAX_SOURCES);
         assert_eq!(log.len(), 1);

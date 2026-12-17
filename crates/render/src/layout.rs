@@ -43,8 +43,8 @@ pub fn fit(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Rect {
     }
 }
 
-/// Найбільша сітка: 4×4.
-pub const MAX_TILES: usize = 16;
+/// Найбільше плиток у сітці (реєстратори до 32 каналів).
+pub const MAX_TILES: usize = 32;
 
 /// Стовпців і рядків сітки для `n` плиток: 1, 2×2, 3×3 або 4×4 (більше 16 — 4×4).
 pub fn grid_dims(n: usize) -> (u32, u32) {

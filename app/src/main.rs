@@ -1,6 +1,6 @@
 //! HikView: нативний клієнт для реєстраторів Hikvision.
 //!
-//! Фаза 4: сітка до 16 камер. Фаза 5: розгорнута плитка камери реєстратора
+//! Фаза 4: сітка камер (з 8.4.1 — до 32, розкладки, порядок і галки). Фаза 5: розгорнута плитка камери реєстратора
 //! перемикається на основний потік. Фаза 7.2: архів розгорнутої камери з шкалою часу.
 //!   HIK_PASS=... hikview --host IP --user USER --channels 1-16 --stream sub
 //!   hikview a.mp4 b.mp4 c.mp4 --loop
@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use hikview_core::rtsp;
 use hikview_core::time::RecTime;
-use hikview_render::{Rect, grid as grid_cells, grid_dims};
+use hikview_render::{Rect, grid as grid_cells};
 use hikview_stream::{
     Archive, Control, FrameSlot, NalInput, SourceConfig, SourceEvent, Speed, StreamError,
 };
@@ -40,7 +40,7 @@ use archive::{ArchiveView, Search, SearchResult, Start};
 use args::{Args, Parsed};
 use gpu::{Gpu, Overlay};
 use grid::Dir;
-use hikview_core::ui_state::{self, UiState};
+use hikview_core::ui_state::{self, DeviceView, Layout, UiState};
 use tile::{Feed, Kind, MainAction, State, Tile};
 
 /// Відступ підпису і стану від країв плитки, логічні пікселі.
@@ -66,6 +66,9 @@ const START_STAGGER: Duration = Duration::from_millis(200);
 const HIDE_PAUSE: Duration = Duration::from_secs(5);
 /// Проміжок між плитками, логічні пікселі.
 const GAP: f64 = 2.0;
+/// Зсув курсора з натиснутою кнопкою, після якого починається перетягування плитки,
+/// логічні пікселі: менший зсув — звичайний клік.
+const DRAG_START: f64 = 8.0;
 /// Як часто перевіряти, чи завершилися потоки зупинених воркерів.
 const REAP: Duration = Duration::from_millis(100);
 /// Як часто оновлювати накладку без нових кадрів (зворотний відлік, «немає сигналу»).
@@ -84,8 +87,10 @@ enum UiAction {
     Seek(i64),
     /// Показати чи сховати список камер.
     ToggleList,
-    /// Сітка зі стороною N (1, 2, 3, 4); `None` — усі камери на одній сторінці.
-    Layout(Option<u32>),
+    /// Розкладка сітки («Розмістити» — `Layout::Auto`).
+    SetLayout(Layout),
+    /// Галка камери в списку: показувати (і запускати потік) чи ні.
+    SetOn(usize, bool),
     /// Сторінка сітки назад (-1) чи вперед (+1).
     Page(i64),
     Select(usize),
@@ -314,8 +319,17 @@ struct App {
     selected: usize,
     /// Плитка, розгорнута на все вікно.
     maximized: Option<usize>,
-    /// Сітка зі стороною N; `None` — усі камери на одній сторінці.
-    layout: Option<u32>,
+    /// Розкладка сітки.
+    layout: Layout,
+    /// Порядок показу плиток і камери без галки.
+    view: grid::View,
+    /// Натиснута ліва кнопка над плиткою: де і над якою (початок можливого перетягування).
+    press: Option<(f64, f64, usize)>,
+    /// Плитка, яку перетягують на іншу.
+    drag: Option<usize>,
+    /// Вигляд пристрою, з яким його відкрито: канали, яких зараз немає (ISAPI тимчасово
+    /// недоступний), при записі не губляться.
+    saved_view: DeviceView,
     /// Поточна сторінка сітки.
     page: usize,
     /// Відкритий список камер.
@@ -441,10 +455,8 @@ impl App {
 
     /// Стовпці і рядки сітки.
     fn dims(&self) -> (u32, u32) {
-        match self.layout {
-            Some(side) => (side, side),
-            None => grid_dims(self.tiles.len()),
-        }
+        let (w, h) = self.gpu.as_ref().map_or((0, 0), Gpu::size);
+        grid::dims(self.layout, self.view.shown().len(), w as f64, h as f64)
     }
 
     /// Стовпців сітки.
@@ -455,19 +467,28 @@ impl App {
     /// Плиток на сторінці сітки.
     fn per_page(&self) -> usize {
         match self.layout {
-            Some(side) => (side * side) as usize,
-            None => self.tiles.len(),
+            Layout::Grid { cols, rows } => (cols * rows) as usize,
+            Layout::Auto => self.view.shown().len(),
         }
         .max(1)
     }
 
     fn pages(&self) -> usize {
-        grid::pages(self.tiles.len(), self.per_page())
+        grid::pages(self.view.shown().len(), self.per_page())
     }
 
-    /// Плитки поточної сторінки.
-    fn page_range(&self) -> std::ops::Range<usize> {
-        grid::page_range(self.page, self.tiles.len(), self.per_page())
+    /// Плитки поточної сторінки в порядку показу.
+    fn page_tiles(&self) -> Vec<usize> {
+        let shown = self.view.shown();
+        let r = grid::page_range(self.page, shown.len(), self.per_page());
+        shown[r].to_vec()
+    }
+
+    /// Сторінка, на якій показана плитка `i` (не показана — перша).
+    fn page_of_tile(&self, i: usize) -> usize {
+        self.view
+            .position(i)
+            .map_or(0, |p| grid::page_of(p, self.per_page()))
     }
 
     /// Комірки плиток у пікселях вікна; при розгорнутій плитці решта — нульові.
@@ -501,7 +522,7 @@ impl App {
             };
             self.tiles.len()
         ];
-        for (i, cell) in self.page_range().zip(grid) {
+        for (i, cell) in self.page_tiles().into_iter().zip(grid) {
             cells[i] = cell;
         }
         cells
@@ -510,7 +531,7 @@ impl App {
     fn visible(&self, i: usize) -> bool {
         match self.maximized {
             Some(m) => m == i,
-            None => self.page_range().contains(&i),
+            None => self.page_tiles().contains(&i),
         }
     }
 
@@ -528,9 +549,11 @@ impl App {
         let page = page.min(self.pages() - 1);
         if page != self.page {
             self.page = page;
-            let r = self.page_range();
-            if !r.contains(&self.selected) {
-                self.selected = r.start;
+            let tiles = self.page_tiles();
+            if !tiles.contains(&self.selected)
+                && let Some(&first) = tiles.first()
+            {
+                self.selected = first;
             }
             self.update_hidden();
             self.update_title();
@@ -538,23 +561,95 @@ impl App {
         }
     }
 
-    /// Сітка зі стороною `side` (`None` — усі камери на одній сторінці).
-    fn set_layout(&mut self, side: Option<u32>) {
+    /// Розкладка сітки.
+    fn set_layout(&mut self, layout: Layout) {
         if self.maximized.is_some() {
             self.set_maximized(None);
         }
-        self.layout = side;
-        self.page = grid::page_of(self.selected, self.per_page());
+        self.layout = layout;
+        self.page = self.page_of_tile(self.selected);
         self.update_hidden();
         self.update_title();
+        self.view_changed();
+    }
+
+    /// Порядок, галки чи розкладка змінилися: перемалювати і зберегти вигляд пристрою.
+    fn view_changed(&mut self) {
+        self.remember_view();
+        self.save_ui_state();
         self.redraw_window();
+    }
+
+    /// Галка камери: без неї камера зникає з сітки і її потік зупиняється.
+    fn set_on(&mut self, i: usize, on: bool) {
+        if i >= self.tiles.len() || self.view.is_on(i) == on {
+            return;
+        }
+        if !on && self.maximized == Some(i) {
+            self.set_maximized(None);
+        }
+        self.view.set_on(i, on);
+        let t = &mut self.tiles[i];
+        if on {
+            // Знову з галкою — новий запуск, і після помилки без повторів теж.
+            t.sub.state = if self.paused {
+                State::Paused
+            } else {
+                State::Queued
+            };
+            if !self.paused {
+                self.start_queue.push_back(i);
+            }
+        } else {
+            self.start_queue.retain(|&q| q != i);
+            t.sub.stop_detached();
+            t.sub.state = State::Idle;
+            let _ = t.sub.slot.take();
+            t.last_frame = None;
+            if let Some(gpu) = self.gpu.as_mut() {
+                gpu.clear(i);
+            }
+        }
+        self.fix_selection();
+        self.update_hidden();
+        self.update_title();
+        self.view_changed();
+    }
+
+    /// Вибрана плитка має бути показаною і на поточній сторінці: інакше — перша плитка
+    /// сторінки (сторінку спершу обмежено кількістю сторінок).
+    fn fix_selection(&mut self) {
+        self.page = self.page.min(self.pages() - 1);
+        let tiles = self.page_tiles();
+        if !tiles.contains(&self.selected)
+            && let Some(&first) = tiles.first()
+        {
+            self.selected = first;
+        }
+    }
+
+    /// Плитку `from` перетягнули на `to`: поміняти їх місцями.
+    fn swap_tiles(&mut self, from: usize, to: usize) {
+        if from == to {
+            return;
+        }
+        self.view.swap(from, to);
+        self.selected = from;
+        self.update_hidden();
+        self.view_changed();
     }
 
     /// Поставити в чергу запуску плитки, які можна запускати.
     fn queue_all(&mut self) {
         let archive_tile = self.archive.as_ref().map(|a| a.tile);
-        self.start_queue = (0..self.tiles.len())
-            .filter(|&i| self.tiles[i].sub.restartable() && archive_tile != Some(i))
+        self.start_queue = self
+            .view
+            .order()
+            .iter()
+            .copied()
+            .filter(|&i| {
+                self.view.is_on(i) && self.tiles[i].sub.restartable() && archive_tile != Some(i)
+            })
             .collect();
         for &i in &self.start_queue {
             self.tiles[i].sub.state = State::Queued;
@@ -782,7 +877,8 @@ impl App {
         self.stop_all();
         for (i, t) in self.tiles.iter_mut().enumerate() {
             // Помилку без повторів і кінець файлу лишаємо як є: після паузи їх не запускаємо.
-            if t.sub.restartable() {
+            // Камера без галки не запускалась і після паузи теж не запускається.
+            if t.sub.restartable() && self.view.is_on(i) {
                 t.sub.state = State::Paused;
             }
             if let Some(main) = t.main.as_mut() {
@@ -839,8 +935,8 @@ impl App {
     fn select(&mut self, i: usize) {
         if i < self.tiles.len() && i != self.selected {
             self.selected = i;
-            if self.maximized.is_none() && !self.page_range().contains(&i) {
-                self.page = grid::page_of(i, self.per_page());
+            if self.maximized.is_none() && self.view.is_on(i) && !self.page_tiles().contains(&i) {
+                self.page = self.page_of_tile(i);
                 self.update_hidden();
             }
             self.update_title();
@@ -848,10 +944,26 @@ impl App {
         }
     }
 
+    /// Розгорнута камера: попередня (-1) чи наступна (+1) у порядку показу.
+    fn step_maximized(&mut self, d: i64) {
+        let Some(m) = self.maximized else { return };
+        let shown = self.view.shown();
+        if let Some(next) = shown
+            .iter()
+            .position(|&t| t == m)
+            .and_then(|p| p.checked_add_signed(d as isize))
+            .and_then(|p| shown.get(p).copied())
+        {
+            self.select(next);
+            self.set_maximized(Some(next));
+        }
+    }
+
     fn toggle_maximized(&mut self) {
         let next = match self.maximized {
             Some(_) => None,
-            None => Some(self.selected),
+            None if self.view.is_on(self.selected) => Some(self.selected),
+            None => return,
         };
         self.set_maximized(next);
     }
@@ -867,7 +979,7 @@ impl App {
         self.maximized = maximized;
         // Після згортання — сторінка вибраної (щойно розгорнутої) камери.
         if maximized.is_none() && previous.is_some() {
-            self.page = grid::page_of(self.selected, self.per_page());
+            self.page = self.page_of_tile(self.selected);
         }
         self.update_hidden();
         if let Some(i) = maximized
@@ -933,6 +1045,12 @@ impl App {
         let ppp = gpu.window.scale_factor() as f32;
         let now = Instant::now();
         let many = self.tiles.len() > 1;
+        // Перетягування: плитка під курсором стане на місце перетягнутої.
+        let drop_on = self
+            .drag
+            .filter(|_| !self.egui.is_pointer_over_egui())
+            .and_then(|_| grid::hit(cells, self.tiles.len(), self.cursor.0, self.cursor.1))
+            .filter(|&t| Some(t) != self.drag);
         let mut actions = Vec::new();
         let mut output = self.egui.run_ui(input, |ui| {
             let painter = ui.painter();
@@ -1032,7 +1150,23 @@ impl App {
                     painter.rect_filled(plate, 3.0, PLATE);
                     painter.galley(pos, galley, egui::Color32::WHITE);
                 }
-                if many && i == self.selected && self.maximized.is_none() {
+                if self.drag == Some(i) {
+                    painter.rect_filled(r, 0.0, egui::Color32::from_black_alpha(140));
+                }
+                if drop_on == Some(i) {
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        egui::Stroke::new(6.0, egui::Color32::from_black_alpha(200)),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.rect_stroke(
+                        r,
+                        0.0,
+                        egui::Stroke::new(4.0, SELECTED),
+                        egui::StrokeKind::Inside,
+                    );
+                } else if many && i == self.selected && self.maximized.is_none() {
                     // Темна смуга під синьою рамкою: рамку видно і на світлому кадрі.
                     painter.rect_stroke(
                         r,
@@ -1377,25 +1511,27 @@ impl App {
                     _ => return,
                 };
                 // У розгорнутому режимі стрілки перемикають камеру по черзі.
-                if let Some(m) = self.maximized {
-                    let next = match dir {
-                        Dir::Left | Dir::Up => m.checked_sub(1),
-                        Dir::Right | Dir::Down => Some(m + 1).filter(|&n| n < self.tiles.len()),
+                if self.maximized.is_some() {
+                    let d = match dir {
+                        Dir::Left | Dir::Up => -1,
+                        Dir::Right | Dir::Down => 1,
                     };
-                    if let Some(next) = next {
-                        self.select(next);
-                        self.set_maximized(Some(next));
-                    }
+                    self.step_maximized(d);
                     return;
                 }
-                let r = self.page_range();
-                let local = self.selected.saturating_sub(r.start);
-                let next = r.start + grid::step(local, r.len(), self.cols(), dir);
-                self.select(next);
+                let tiles = self.page_tiles();
+                let Some(local) = tiles.iter().position(|&t| t == self.selected) else {
+                    if let Some(&first) = tiles.first() {
+                        self.select(first);
+                    }
+                    return;
+                };
+                let next = grid::step(local, tiles.len(), self.cols(), dir);
+                self.select(tiles[next]);
             }
             _ => {
                 // У розгорнутому режимі цифра перемикає розгорнуту плитку.
-                if let Some(d) = digit.filter(|&d| d < self.tiles.len()) {
+                if let Some(d) = digit.filter(|&d| d < self.tiles.len() && self.view.is_on(d)) {
                     self.select(d);
                     if self.maximized.is_some() {
                         self.set_maximized(Some(d));
@@ -1432,7 +1568,48 @@ impl App {
             self.last_click = Some((now, hit));
             if let Some(i) = hit {
                 self.select(i);
+                // Можливий початок перетягування: у сітці з кількох плиток.
+                if self.maximized.is_none() && self.view.shown().len() > 1 {
+                    self.press = Some((self.cursor.0, self.cursor.1, i));
+                }
             }
+        }
+    }
+
+    /// Рух миші з натиснутою кнопкою: після зсуву на [`DRAG_START`] — перетягування плитки.
+    fn drag_motion(&mut self) {
+        if self.drag.is_some() {
+            self.redraw_window();
+            return;
+        }
+        let Some((x, y, i)) = self.press else { return };
+        // Плитку розгорнули (Enter) до початку перетягування.
+        if self.maximized.is_some() {
+            self.press = None;
+            return;
+        }
+        let scale = self.gpu.as_ref().map_or(1.0, |g| g.window.scale_factor());
+        if (self.cursor.0 - x).hypot(self.cursor.1 - y) >= DRAG_START * scale {
+            self.drag = Some(i);
+            // Відпускання після перетягування — не другий клік.
+            self.last_click = None;
+            self.redraw_window();
+        }
+    }
+
+    /// Кнопку відпущено: перетягнуту плитку поставити на місце плитки під курсором.
+    /// `over_ui` — кнопку відпущено над панеллю чи списком камер: обміну немає.
+    fn release(&mut self, over_ui: bool) {
+        self.press = None;
+        let Some(from) = self.drag.take() else { return };
+        let cells = self.cells();
+        match grid::hit(&cells, self.tiles.len(), self.cursor.0, self.cursor.1) {
+            Some(to)
+                if to != from && !over_ui && self.archive.is_none() && self.maximized.is_none() =>
+            {
+                self.swap_tiles(from, to)
+            }
+            _ => self.redraw_window(),
         }
     }
 
@@ -1502,7 +1679,9 @@ impl App {
     /// Відкрити архів камери плитки `i`: доба `date` (без неї — сьогодні), час `at`
     /// (секунд від початку доби; без нього — 2 хв тому для сьогодні, інакше перший запис).
     fn enter_archive(&mut self, i: usize, date: Option<RecTime>, at: Option<i64>) {
-        if self.archive.is_some() {
+        // Камера без галки не запускається: і в архіві теж (після виходу з архіву
+        // її потік запустився б невидимо).
+        if self.archive.is_some() || !self.view.is_on(i) {
             return;
         }
         let Some(channel) = self.tiles[i].spec.channel else {
@@ -1879,6 +2058,43 @@ impl App {
             || over(self.buttons_rect.get())
     }
 
+    /// Вибір розкладки і кнопка «Розмістити» (верхня панель).
+    fn layout_menu(&self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
+        let (cols, rows) = self.dims();
+        let current = match self.layout {
+            Layout::Auto => format!("Авто {cols}×{rows}"),
+            Layout::Grid { cols, rows } => format!("{} ({cols}×{rows})", cols * rows),
+        };
+        egui::ComboBox::from_id_salt("layout")
+            .selected_text(current)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(self.layout == Layout::Auto, "Авто: усі відмічені")
+                    .clicked()
+                {
+                    actions.push(UiAction::SetLayout(Layout::Auto));
+                }
+                for (n, cols, rows) in grid::PRESETS {
+                    let l = Layout::Grid { cols, rows };
+                    if ui
+                        .selectable_label(self.layout == l, format!("{n} ({cols}×{rows})"))
+                        .clicked()
+                    {
+                        actions.push(UiAction::SetLayout(l));
+                    }
+                }
+            })
+            .response
+            .on_hover_text("Розкладка сітки; камер більше, ніж клітинок, — сторінки");
+        if ui
+            .button("Розмістити")
+            .on_hover_text("Усі відмічені камери на одному екрані з найбільшою площею відео")
+            .clicked()
+        {
+            actions.push(UiAction::SetLayout(Layout::Auto));
+        }
+    }
+
     /// Верхня панель: список камер, сітка, сторінки, розгортання, архів, інформація,
     /// повний екран.
     fn toolbar(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) -> egui::Rect {
@@ -1919,21 +2135,7 @@ impl App {
                                 actions.push(UiAction::ToggleList);
                             }
                             ui.separator();
-                            for (label, side, hint) in [
-                                ("Усі", None, "Усі камери на одній сторінці"),
-                                ("1", Some(1), "По одній камері"),
-                                ("4", Some(2), "Сітка 2×2"),
-                                ("9", Some(3), "Сітка 3×3"),
-                                ("16", Some(4), "Сітка 4×4"),
-                            ] {
-                                if ui
-                                    .selectable_label(self.layout == side, label)
-                                    .on_hover_text(hint)
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::Layout(side));
-                                }
-                            }
+                            self.layout_menu(ui, actions);
                             if pages > 1 && self.maximized.is_none() {
                                 if ui
                                     .add_enabled(self.page > 0, egui::Button::new("‹"))
@@ -2020,15 +2222,19 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if maximized && many {
+                                let shown = self.view.shown();
+                                let pos = shown.iter().position(|&t| t == i);
+                                let has_prev = pos.is_some_and(|p| p > 0);
+                                let has_next = pos.is_some_and(|p| p + 1 < shown.len());
                                 if ui
-                                    .add_enabled(i > 0, egui::Button::new("‹"))
+                                    .add_enabled(has_prev, egui::Button::new("‹"))
                                     .on_hover_text("Попередня камера (←)")
                                     .clicked()
                                 {
                                     actions.push(UiAction::Step(-1));
                                 }
                                 if ui
-                                    .add_enabled(i + 1 < self.tiles.len(), egui::Button::new("›"))
+                                    .add_enabled(has_next, egui::Button::new("›"))
                                     .on_hover_text("Наступна камера (→)")
                                     .clicked()
                                 {
@@ -2094,12 +2300,40 @@ impl App {
                     .corner_radius(4.0)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
-                        ui.set_width(260.0);
+                        ui.set_width(280.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .button("Розмістити")
+                                .on_hover_text(
+                                    "Усі відмічені камери на одному екрані з найбільшою площею відео",
+                                )
+                                .clicked()
+                            {
+                                actions.push(UiAction::SetLayout(Layout::Auto));
+                            }
+                            ui.weak(format!(
+                                "показано {} з {}",
+                                self.view.shown().len(),
+                                self.tiles.len()
+                            ));
+                        });
+                        ui.add_space(2.0);
                         egui::ScrollArea::vertical()
-                            .max_height((screen.height() - TOOLBAR_ZONE - 24.0).max(60.0))
+                            .max_height((screen.height() - TOOLBAR_ZONE - 56.0).max(60.0))
                             .show(ui, |ui| {
-                                for (i, t) in self.tiles.iter().enumerate() {
+                                for &i in self.view.order() {
+                                    let t = &self.tiles[i];
                                     ui.horizontal(|ui| {
+                                        let mut on = self.view.is_on(i);
+                                        if ui
+                                            .checkbox(&mut on, "")
+                                            .on_hover_text(
+                                                "Показувати камеру; без галки потік не запускається",
+                                            )
+                                            .changed()
+                                        {
+                                            actions.push(UiAction::SetOn(i, on));
+                                        }
                                         let name = ui
                                             .selectable_label(
                                                 i == self.selected,
@@ -2122,6 +2356,7 @@ impl App {
                                         );
                                         if can_archive
                                             && t.spec.channel.is_some()
+                                            && self.view.is_on(i)
                                             && ui
                                                 .small_button("Архів")
                                                 .on_hover_text("Запис цієї камери")
@@ -2146,32 +2381,26 @@ impl App {
             UiAction::Zoom => self.archive_zoom(),
             UiAction::Seek(t) => self.archive_seek(t, true),
             UiAction::ToggleList => self.list_open = !self.list_open,
-            UiAction::Layout(side) => self.set_layout(side),
+            UiAction::SetLayout(layout) => self.set_layout(layout),
+            UiAction::SetOn(i, on) => self.set_on(i, on),
             UiAction::Page(d) => self.set_page(self.page.saturating_add_signed(d as isize)),
             // У розгорнутому режимі вибір камери в списку розгортає її.
-            UiAction::Select(i) if self.maximized.is_some() => {
+            UiAction::Select(i) if self.maximized.is_some() && self.view.is_on(i) => {
                 self.select(i);
                 self.set_maximized(Some(i));
             }
             UiAction::Select(i) => self.select(i),
-            UiAction::Maximize(i) => {
+            UiAction::Maximize(i) if self.view.is_on(i) => {
                 self.select(i);
                 self.set_maximized(Some(i));
             }
+            UiAction::Maximize(_) => {}
             UiAction::ToggleMaximize => self.toggle_maximized(),
             UiAction::Archive(i) => self.enter_archive(i, None, None),
             UiAction::ToggleInfo => self.info_overlay = !self.info_overlay,
             UiAction::Fullscreen => self.toggle_fullscreen(),
             UiAction::Devices => self.show_devices(),
-            UiAction::Step(d) => {
-                if let Some(m) = self.maximized
-                    && let Some(next) = m.checked_add_signed(d as isize)
-                    && next < self.tiles.len()
-                {
-                    self.select(next);
-                    self.set_maximized(Some(next));
-                }
-            }
+            UiAction::Step(d) => self.step_maximized(d),
         }
         self.redraw_window();
     }
@@ -3265,8 +3494,8 @@ impl App {
                 }
                 eprintln!("{name}: відкрито");
                 self.devices_hidden = self.devices.take();
-                let grid = self.ui_state.grid_of(&id);
-                self.start_view(*args, Some(password), grid, None);
+                let saved = self.ui_state.view_of(&id);
+                self.start_view(*args, Some(password), saved, None);
                 self.ui_state.last_device = Some(id.clone());
                 self.current_device = Some(id);
                 self.save_ui_state();
@@ -3341,8 +3570,16 @@ impl App {
                     return;
                 }
                 let mut args = args::empty();
+                if channels.len() > args::MAX_SOURCES {
+                    eprintln!(
+                        "{name}: каналів {}, у сітці показано перші {}",
+                        channels.len(),
+                        args::MAX_SOURCES
+                    );
+                }
                 args.sources = channels
                     .iter()
+                    .take(args::MAX_SOURCES)
                     .map(|c| args::Spec {
                         source: format!("hikconnect:{}/sub", c.channel),
                         label: relay_source::label(c),
@@ -3356,8 +3593,8 @@ impl App {
                     channels.len()
                 );
                 self.devices_hidden = self.devices.take();
-                let grid = self.ui_state.grid_of(&id);
-                self.start_view(args, None, grid, Some(*view));
+                let saved = self.ui_state.view_of(&id);
+                self.start_view(args, None, saved, Some(*view));
                 self.ui_state.last_device = Some(id.clone());
                 self.current_device = Some(id);
                 self.save_ui_state();
@@ -3431,12 +3668,12 @@ impl App {
     }
 
     /// Показати плитки пристрою з параметрами `args`.
-    /// `layout` — збережена сітка пристрою (`None` — типова, усі камери).
+    /// `saved` — збережений вигляд пристрою: розкладка, порядок камер, камери без галки.
     fn start_view(
         &mut self,
         args: Args,
         password: Option<String>,
-        layout: Option<Option<u32>>,
+        saved: DeviceView,
         relay: Option<relay_source::RelayView>,
     ) {
         self.stop_view();
@@ -3444,8 +3681,12 @@ impl App {
         self.tiles = build_tiles(&args, &password, &self.proxy);
         self.args = args;
         self.password = password;
-        // Сітка до запуску потоків: облік прихованих плиток правильний з першого кадру.
-        self.layout = layout.flatten();
+        // Сітка до запуску потоків: облік прихованих плиток правильний з першого кадру,
+        // камери без галки не стають у чергу.
+        self.layout = saved.layout().unwrap_or_default();
+        self.view = grid::View::from_saved(&self.channels(), &saved.order, &saved.off);
+        self.saved_view = saved;
+        self.fix_selection();
         self.update_hidden();
         self.queue_all();
         // Вікно приховане: потоки запустить `resume`.
@@ -3497,7 +3738,11 @@ impl App {
         self.start_queue.clear();
         self.selected = 0;
         self.maximized = None;
-        self.layout = None;
+        self.layout = Layout::Auto;
+        self.view = grid::View::default();
+        self.saved_view = DeviceView::default();
+        self.press = None;
+        self.drag = None;
         self.page = 0;
         self.list_open = false;
     }
@@ -3528,10 +3773,25 @@ impl App {
 
 /// Стан вікна між запусками (Фаза 8.4).
 impl App {
-    /// Запам'ятати сітку показаного пристрою.
+    /// Канал кожної плитки (джерела без каналу — `None`).
+    fn channels(&self) -> Vec<Option<u32>> {
+        self.tiles.iter().map(|t| t.spec.channel).collect()
+    }
+
+    /// Запам'ятати вигляд показаного пристрою: розкладку, порядок камер, камери без галки.
     fn remember_view(&mut self) {
-        if let Some(id) = &self.current_device {
-            self.ui_state.set_grid(id, self.layout);
+        if let Some(id) = self.current_device.clone() {
+            let (order, off) = self.view.saved(
+                &self.channels(),
+                &self.saved_view.order,
+                &self.saved_view.off,
+            );
+            let view = DeviceView {
+                layout: Some(self.layout.text()),
+                order,
+                off,
+            };
+            self.ui_state.set_view(&id, view);
         }
     }
 
@@ -3839,6 +4099,7 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::CursorMoved { position, .. } => {
                 self.cursor = (position.x, position.y);
                 self.last_motion = Instant::now();
+                self.drag_motion();
             }
             // Курсор поза вікном: не над жодною плиткою і не над панеллю.
             WindowEvent::CursorLeft { .. } => self.cursor = (f64::NAN, f64::NAN),
@@ -3847,6 +4108,12 @@ impl ApplicationHandler<UserEvent> for App {
                 button: MouseButton::Left,
                 ..
             } if !consumed && self.devices.is_none() => self.click(),
+            // Відпускання — завжди: перетягування могло закінчитися над панеллю.
+            WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => self.release(consumed),
             _ => {}
         }
     }
@@ -4050,6 +4317,7 @@ fn run(
         None => UiState::default(),
     };
     let now = Instant::now();
+    let n_tiles = tiles.len();
     let mut app = App {
         args,
         proxy,
@@ -4060,7 +4328,11 @@ fn run(
         egui_wake: None,
         selected: 0,
         maximized: None,
-        layout: None,
+        layout: Layout::Auto,
+        view: grid::View::new(n_tiles),
+        press: None,
+        drag: None,
+        saved_view: DeviceView::default(),
         page: 0,
         list_open: false,
         last_motion: now,

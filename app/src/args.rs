@@ -6,10 +6,10 @@ use hikview_core::rtsp::{self, StreamKind};
 use hikview_core::time::RecTime;
 
 /// Найбільше плиток у сітці (4×4).
-pub const MAX_SOURCES: usize = 16;
+pub const MAX_SOURCES: usize = 32;
 
 pub const USAGE: &str = "\
-hikview: перегляд камер у сітці до 16 плиток
+hikview: перегляд камер у сітці до 32 плиток
 
 Використання:
   hikview --version   (версія, коміт, платформа і FFmpeg)
@@ -21,11 +21,11 @@ hikview: перегляд камер у сітці до 16 плиток
 Пароль передається змінною середовища HIK_PASS (у URL вказуйте лише користувача).
 
 З --host назви камер і список каналів береться з реєстратора через ISAPI (HTTP).
-Без --channels і --channel показуються всі увімкнені канали (до 16); якщо ISAPI
+Без --channels і --channel показуються всі увімкнені канали (до 32); якщо ISAPI
 недоступний — канал 1.
 
 Опції:
-  --channels LIST     канали через кому і діапазони: 1-8 або 1,3,5-7 (до 16)
+  --channels LIST     канали через кому і діапазони: 1-8 або 1,3,5-7 (до 32)
   --channel N         один канал
   --isapi-port N      порт ISAPI (за замовчуванням 80, з --https — 443)
   --https             ISAPI через HTTPS
@@ -57,6 +57,7 @@ hikview: перегляд камер у сітці до 16 плиток
   подвійний клік, Enter     розгорнути вибрану плитку на все вікно і назад; камера
                             реєстратора перемикається на основний потік
                             (з однією плиткою подвійний клік — повний екран)
+  перетягнути плитку        поміняти її місцями з плиткою, на яку її відпущено
   стрілки, 1–9 (розгорнуто) перемкнути камеру
   I                         технічна інформація: кодек, роздільність, к/с, бітрейт
   F, F11                    повний екран
@@ -674,9 +675,9 @@ mod tests {
         assert!(run(&["--host", "h", "--channel", "0"]).is_err());
         assert!(run(&["--host", "h", "--channels", "0-3"]).is_err());
         assert!(run(&["--host", "h", "--channels", "4-1"]).is_err());
-        assert!(run(&["--host", "h", "--channels", "1-17"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "1-33"]).is_err());
         assert!(run(&["--host", "h", "--channels", "1,1"]).is_err());
-        assert!(run(&["--host", "h", "--channels", "1-9,10-17"]).is_err());
+        assert!(run(&["--host", "h", "--channels", "1-9,10-33"]).is_err());
         assert!(run(&["--host", "h", "--channels", "x"]).is_err());
         assert!(run(&["--host", "h", "--channel", "2", "--channels", "1-4"]).is_err());
         assert!(run(&["--host", "h", "--stream", "hd"]).is_err());
@@ -684,7 +685,7 @@ mod tests {
         assert!(run(&["a.mp4", "--threads", "0"]).is_err());
         assert!(run(&["a.mp4", "--timeout-ms", "0"]).is_err());
         assert!(run(&["a.mp4", "--bogus"]).is_err());
-        let many: Vec<String> = (0..17).map(|i| format!("{i}.mp4")).collect();
+        let many: Vec<String> = (0..33).map(|i| format!("{i}.mp4")).collect();
         let many: Vec<&str> = many.iter().map(String::as_str).collect();
         assert!(run(&many).is_err());
         assert!(run(&["-h"]).is_err());
