@@ -21,3 +21,6 @@
 
 # Локальна збірка FFmpeg і nasm (scripts/build-ffmpeg.sh)
 /third_party/
+
+# Збірки, покладені в корінь вручну
+/hik-client
