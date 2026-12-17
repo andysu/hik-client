@@ -2256,6 +2256,21 @@ impl App {
                     self.archive_play(t);
                     return;
                 }
+                // Сьогодні список записів відстає від ретранслятора (хмара оновлює його із
+                // запізненням): повторити пошук і продовжити, якщо запис подовжився.
+                if a.relay
+                    && a.today
+                    && a.waiting.is_none()
+                    && let Some(p) = a.position()
+                {
+                    eprintln!("архів: оновлення списку записів після {}", clock(p));
+                    a.waiting = Some(Start::Continue(p));
+                    a.feed.apply(event);
+                    self.start_search();
+                    self.update_title();
+                    self.redraw_window();
+                    return;
+                }
             }
             SourceEvent::Connecting { .. } => {}
         }
@@ -2304,8 +2319,15 @@ impl App {
         let Some(a) = self.archive.as_ref() else {
             return;
         };
+        // Продовження лише з кінця запису: перемотка чи пауза за час пошуку важливіші.
+        if matches!(start, Start::Continue(_)) && !matches!(a.feed.state, State::Ended) {
+            return;
+        }
         // `None` — записів за добу немає: нічого не відкривати.
         let Some(t) = a.start_time(start) else {
+            if let Start::Continue(p) = start {
+                eprintln!("архів: нових записів після {} немає", clock(p));
+            }
             return;
         };
         let day = a.day;

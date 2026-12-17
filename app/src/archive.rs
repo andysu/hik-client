@@ -42,6 +42,9 @@ pub enum Start {
     Recent(i64),
     /// Перший запис доби.
     First,
+    /// Через Hik-Connect, після кінця останнього відомого запису сьогоднішньої доби (новий
+    /// пошук): з `t`, якщо запис подовжився чи з'явився наступний; інакше — нічого.
+    Continue(i64),
 }
 
 /// Стан пошуку відрізків для шкали.
@@ -152,6 +155,11 @@ impl ArchiveView {
                 })
                 .or_else(|| self.records.first().map(|s| s.start)),
             Start::Recent(t) => self.snap(t, false).or(Some(t)),
+            Start::Continue(t) => self
+                .records
+                .iter()
+                .find(|s| s.end > t + 1_000)
+                .map(|s| s.start.max(t)),
             Start::First if found => self.records.first().map(|s| s.start),
             // Без списку — з початку доби: реєстратор сам почне з першого запису.
             Start::First => Some(self.day),
@@ -391,6 +399,10 @@ mod relay_tests {
             took: Duration::ZERO,
             incomplete: None,
         });
+        // Продовження: запис подовжився — з `t`; з'явився наступний — з його початку.
+        assert_eq!(a.start_time(Start::Continue(2_000_000)), Some(2_000_000));
+        assert_eq!(a.start_time(Start::Continue(50_000)), Some(100_000));
+        assert_eq!(a.start_time(Start::Continue(3_999_500)), None);
         // Довгий запис закінчився раніше `t` — остання хвилина, а не початок.
         assert_eq!(a.start_time(Start::Recent(5_000_000)), Some(3_940_000));
         // Запис ще триває — з `t`.
