@@ -71,6 +71,7 @@ pub fn install_visuals(ctx: &egui::Context) {
 /// Wayland — лише власна тема рамок), тож береться з GNOME:
 /// `gsettings get|monitor org.gnome.desktop.interface color-scheme`. Значення:
 /// `'prefer-dark'` — темна, `'default'` і `'prefer-light'` — світла.
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
 pub fn parse_color_scheme(line: &str) -> Option<bool> {
     let value = line.rsplit(':').next()?.trim().trim_matches('\'');
     match value {
