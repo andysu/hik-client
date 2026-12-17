@@ -414,6 +414,19 @@
 - [ ] 8.7.5 `check.sh`, `code-reviewer`, README; перевірка на Linux і Mac
 - [x] 8.7.6 Виправити попередження `dead_code` для `parse_color_scheme` у `app/src/menu.rs` на macOS і Windows, щоб проходив `scripts/check.sh`
 
+### 8.8 Виправлення за аудитом гілки `rust` (погоджено 2026-12-18, рівень середній)
+- [ ] 8.8.1 Експорт кліпів `clip::remux` (`crates/stream/src/clip.rs`): перевірка `in_tb.denominator() == 0` і `octx.stream(0)` без паніки, коректна обробка B-кадрів без раннього `break` на `pts > to_ms`, тест у `crates/stream/tests/clip.rs`
+- [ ] 8.8.2 Hik-Connect без прямої IP-адреси (`app/src/hikconnect_ui.rs`, `crates/hikconnect/src/sync.rs`, `crates/core/src/devices.rs`): оновити текст `login_view`, дозволити додавання і відкриття через relay пристроїв `Source::Hikconnect` за серійним номером без `local`/`net`/`ddns`, тести
+- [ ] 8.8.3 Оновлення `USAGE` (`--help`) і коментаря `MAX_SOURCES` (`app/src/args.rs`): виправити `(4×4)` біля `MAX_SOURCES`, додати `S`, `C`, `,`/`.`, `Shift+,`/`Shift+.` і уточнити `A`
+- [ ] 8.8.4 Відкладені пункти аудиту (інші ОС, обладнання, рефакторинг):
+  - [ ] Windows: виправити `utc_offset` у `local_now()` (`app/src/archive.rs`), щоб не повертався UTC
+  - [ ] Windows: вбудовування іконки `.ico` з `packaging/icon/ico/` у `.exe` (Фаза 13.2)
+  - [ ] ISAPI: перевірити й за потреби розвести колізії `<id>` аналогових і IP-каналів у `crates/isapi/src/client.rs` на `DS-7216HUHI-K2`
+  - [ ] Декомпозиція `app/src/main.rs` (5 118 рядків) на окремі модулі UI та координації потоків
+  - [ ] Дедуплікація Base64-кодера/декодера (`crates/isapi/src/auth.rs`, `app/src/menu.rs`, `crates/hikconnect/src/records.rs`) у `hikview-core`
+  - [ ] Безпека: прибрати `.lock().unwrap()` у `MemoryStore` (`app/src/secrets.rs`) та решту нетестових `unwrap`/`expect` (Фаза 12)
+  - [ ] Синхронізація відміток `[x]` у `TODO.md` для вже закомічених пунктів `7.6`, `8.4.2`, `8.7` (залишити відкритими лише живі перевірки)
+
 **Критерій готовності:** новий користувач додає реєстратор, вводить пароль і бачить його камери без правки файлів і без аргументів запуску; після перезапуску пристрій лишається в списку, пароль — у сховищі ОС, у файлі й журналах паролів немає.
 
 ---
