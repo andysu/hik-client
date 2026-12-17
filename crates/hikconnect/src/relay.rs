@@ -13,8 +13,10 @@ use std::net::TcpStream;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hikview_core::time::RecTime;
 use serde_json::{Map, Value};
 
+use crate::records::{self, Record};
 use crate::vtm::{self, Conn, LiveUrl, channel, code};
 use crate::{Client, HikConnectError, Session, hevc, ps};
 
@@ -37,6 +39,12 @@ pub const RESOURCES_TTL: Duration = Duration::from_secs(600);
 pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(5);
 /// Тайм-аут читання сокета потоку: межу [`RelayStream::next_nal`] перевіряємо не рідше.
 const READ_SLICE: Duration = Duration::from_millis(200);
+/// Записів в одній відповіді пошуку; стільки ж — відповідь неповна, відрізок ділиться.
+pub const RECORDS_PAGE: u32 = 100;
+/// Код відповіді пошуку записів на відрізок без записів.
+pub const RECORDS_NONE: i64 = 2004;
+/// Найбільше запитів пошуку на один відрізок.
+pub const RECORDS_MAX_QUERIES: usize = 64;
 /// Таймаут запиту архіву на сервері (поле 8 `StreamInfoReq`), як у застосунку Hik-Connect.
 const PLAYBACK_SERVER_TIMEOUT_S: u32 = 10;
 
@@ -468,6 +476,14 @@ struct State {
     tokens: Vec<String>,
 }
 
+/// Результат [`Relay::records`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordsFound {
+    pub records: Vec<Record>,
+    /// Список неповний: чому.
+    pub incomplete: Option<String>,
+}
+
 /// Сеанс ретранслятора для одного акаунта: сесія, кеш ресурсів VTM, запас токенів VTDU.
 /// Можна ділити між потоками (`Arc<Relay>`).
 pub struct Relay {
@@ -556,6 +572,79 @@ impl Relay {
     /// Забути кеш ресурсів (наприклад, після «каналу немає»).
     pub fn forget_resources(&self) {
         self.state().resources = None;
+    }
+
+    /// Записи архіву каналу за відрізок (місцевий час пристрою). Запит — не більше доби;
+    /// неповна відповідь (`isFinished = 0` чи `RECORDS_PAGE` записів) ділиться навпіл, до
+    /// `RECORDS_MAX_QUERIES` запитів. Записи обрізаються межами відрізка, сортуються.
+    /// Ліміт запитів чи помилка після отриманих записів — частковий список з поясненням
+    /// у [`RecordsFound::incomplete`]; помилка до перших записів — помилка.
+    pub fn records(
+        &self,
+        serial: &str,
+        channel: u32,
+        from: RecTime,
+        to: RecTime,
+    ) -> Result<RecordsFound, HikConnectError> {
+        let mut pending = vec![(from.seconds(), to.seconds())];
+        let mut out: Vec<Record> = Vec::new();
+        let mut incomplete = None;
+        let mut queries = 0;
+        while let Some((a, b)) = pending.pop() {
+            if b <= a {
+                continue;
+            }
+            if b - a > 86_400 {
+                pending.extend([(a + 86_400, b), (a, a + 86_400)]);
+                continue;
+            }
+            if queries >= RECORDS_MAX_QUERIES {
+                incomplete = Some(format!(
+                    "записів забагато: після {RECORDS_MAX_QUERIES} запитів пошук зупинено"
+                ));
+                break;
+            }
+            queries += 1;
+            let (fa, fb) = (
+                RecTime::from_seconds(a).to_string(),
+                RecTime::from_seconds(b).to_string(),
+            );
+            let page = self
+                .call(|c, s| c.records(s, serial, channel, &fa, &fb, RECORDS_PAGE))
+                .and_then(|root| records::parse(&root).map_err(HikConnectError::Json));
+            let page = match page {
+                Ok(p) => p,
+                // 2004 («设备异常») хмара дає на відрізок без записів (2026-12-17, NVR за
+                // NAT: порожні відрізки — 2004, відрізок із записами — список).
+                Err(HikConnectError::Api {
+                    code: RECORDS_NONE, ..
+                }) => continue,
+                Err(e) if out.is_empty() => return Err(e),
+                Err(e) => {
+                    incomplete = Some(e.to_string());
+                    break;
+                }
+            };
+            let full = page.unfinished || page.records.len() >= RECORDS_PAGE as usize;
+            if full && b - a > 1 {
+                let m = a + (b - a) / 2;
+                pending.extend([(m, b), (a, m)]);
+                continue;
+            }
+            for mut r in page.records {
+                r.begin = RecTime::from_seconds(r.begin.seconds().max(a));
+                r.end = RecTime::from_seconds(r.end.seconds().min(b));
+                if r.end.seconds() > r.begin.seconds() {
+                    out.push(r);
+                }
+            }
+        }
+        out.sort_by_key(|r| (r.begin.seconds(), r.end.seconds()));
+        out.dedup();
+        Ok(RecordsFound {
+            records: out,
+            incomplete,
+        })
     }
 
     fn token(&self) -> Result<String, HikConnectError> {
@@ -1257,6 +1346,32 @@ mod tests {
                         json!({"meta": {"code": 200},
                             "streamServerConfig": {"externalIp": "127.0.0.1", "port": vtm_port}}),
                     )
+                } else if req.contains("/v3/streaming/v2/records") {
+                    // Відрізок довший за годину — «неповна відповідь»; коротший — один
+                    // запис 10 хв від початку відрізка.
+                    let q = req.replace("%3A", ":");
+                    let arg = |k: &str| {
+                        let v = q.split(&format!("{k}=")).nth(1).unwrap_or("");
+                        RecTime::parse(v.split('&').next().unwrap_or("")).unwrap()
+                    };
+                    let (a, b) = (arg("startTime"), arg("stopTime"));
+                    let day = RecTime::parse("2026-12-16").unwrap();
+                    if a.seconds() - day.seconds() >= 7200 {
+                        // Порожній відрізок: хмара відповідає 2004.
+                        (200, json!({"meta": {"code": 2004, "message": "设备异常"}}))
+                    } else if b.seconds() - a.seconds() > 3600 {
+                        (
+                            200,
+                            json!({"meta": {"code": 200}, "isFinished": 0, "records": ""}),
+                        )
+                    } else {
+                        let e = a.add_seconds(600).to_string();
+                        (
+                            200,
+                            json!({"meta": {"code": 200}, "isFinished": 1,
+                                "records": [{"B": a.to_string(), "E": e, "Type": 1}]}),
+                        )
+                    }
                 } else {
                     (404, json!({}))
                 };
@@ -1272,6 +1387,46 @@ mod tests {
             }
         });
         (base, log)
+    }
+
+    #[test]
+    fn records_split_unfinished_windows() {
+        let (base, log) = api(1);
+        let session = Session {
+            base_url: base,
+            session_id: "s1".into(),
+            refresh_id: "r1".into(),
+            user_id: "u".into(),
+            expires_at: None,
+        };
+        let relay = Relay::new(
+            Client::new(crate::Config::new("0".repeat(32))).unwrap(),
+            session,
+        );
+        let day = RecTime::parse("2026-12-16").unwrap();
+        let got = relay
+            .records("SN1", 1, day, day.add_seconds(3 * 3600))
+            .unwrap();
+        assert_eq!(got.incomplete, None);
+        let got = got.records;
+        // 3 год → 1,5 год → чотири по 45 хв: по запису 10 хв на кожен, крім останнього
+        // (2004 — записів немає).
+        let begins: Vec<i64> = got
+            .iter()
+            .map(|r| r.begin.seconds() - day.seconds())
+            .collect();
+        assert_eq!(begins, vec![0, 2700, 5400]);
+        assert!(
+            got.iter()
+                .all(|r| r.end.seconds() - r.begin.seconds() == 600)
+        );
+        let n = log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("records"))
+            .count();
+        assert_eq!(n, 7);
     }
 
     #[test]

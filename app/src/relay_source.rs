@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use hikview_hikconnect::HikConnectError as E;
 use hikview_hikconnect::relay::{self, Relay, RelayError, RelayStream, Request};
-use hikview_stream::{NalOpener, NalStream, NalUnit, StreamError};
+use hikview_stream::{NalOpener, NalRange, NalStream, NalUnit, StreamError};
 
 /// Пристрій, відкритий через ретранслятор: спільний сеанс і код перевірки.
 pub struct RelayView {
@@ -42,6 +42,8 @@ pub fn stream_error(e: RelayError) -> StreamError {
             "код перевірки не підійшов: виправте його («Змінити» на екрані пристроїв)".into(),
         ),
         RelayError::NoChannel(_) => StreamError::NotFound,
+        // Архів: запису з цього часу немає (джерело вирішує, кінець це чи прогалина).
+        RelayError::Refused(relay::RESULT_NO_RECORD) => StreamError::NoRecord,
         RelayError::Api(E::SessionExpired) => StreamError::Refused(
             "сесія Hik-Connect закінчилася: увійдіть у вікні «Додати з Hik-Connect»".into(),
         ),
@@ -80,9 +82,16 @@ impl NalStream for Stream {
 }
 
 impl NalOpener for RelayOpener {
-    fn open(&self) -> Result<Box<dyn NalStream>, StreamError> {
-        let req = Request::Live {
-            stream: self.stream,
+    fn open(&self, range: Option<NalRange>) -> Result<Box<dyn NalStream>, StreamError> {
+        // Архів ретранслятор віддає лише основним потоком, у реальному часі.
+        let req = match range {
+            Some(r) => Request::Playback {
+                begin: r.from.to_string(),
+                end: r.to.to_string(),
+            },
+            None => Request::Live {
+                stream: self.stream,
+            },
         };
         self.relay
             .open(

@@ -17,6 +17,8 @@ serde_json.workspace = true
 md-5.workspace = true
 # Розшифровка відео з ретранслятора (етап 11.8).
 aes.workspace = true
+# Список записів архіву приходить стиснутим zlib (етап 11.9.5); у збірці вже є через flate2.
+miniz_oxide.workspace = true
 thiserror.workspace = true
 
 [lints]

@@ -8,9 +8,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use ffmpeg_next as ffmpeg;
+use hikview_core::time::RecTime;
 use hikview_stream::{
-    Frame, FrameSlot, NalInput, NalOpener, NalStream, NalUnit, Source, SourceConfig, SourceEvent,
-    StreamError,
+    Archive, Control, Frame, FrameSlot, NalInput, NalOpener, NalRange, NalStream, NalUnit, Source,
+    SourceConfig, SourceEvent, StreamError,
 };
 
 fn data(name: &str) -> String {
@@ -116,11 +117,14 @@ struct FakeOpener {
     at_end: AtEnd,
     refuse: Option<StreamError>,
     opens: AtomicU32,
+    /// Відрізки, з якими відкривали потік.
+    ranges: Mutex<Vec<Option<NalRange>>>,
 }
 
 impl NalOpener for FakeOpener {
-    fn open(&self) -> Result<Box<dyn NalStream>, StreamError> {
+    fn open(&self, range: Option<NalRange>) -> Result<Box<dyn NalStream>, StreamError> {
         self.opens.fetch_add(1, Ordering::Relaxed);
+        self.ranges.lock().unwrap().push(range);
         if let Some(e) = &self.refuse {
             return Err(e.clone());
         }
@@ -174,7 +178,24 @@ fn opener(at_end: AtEnd, refuse: Option<StreamError>) -> Arc<FakeOpener> {
         at_end,
         refuse,
         opens: AtomicU32::new(0),
+        ranges: Mutex::default(),
     })
+}
+
+/// NAL файла, повторені `times` разів з наростаючими мітками (довший потік).
+fn repeated(nals: Vec<NalUnit>, times: u64) -> Vec<NalUnit> {
+    let first = nals.iter().map(|n| n.ts).min().unwrap_or(0);
+    let last = nals.iter().map(|n| n.ts).max().unwrap_or(0);
+    // Тривалість файла — до мітки останнього кадру плюс один кадр (25 к/с).
+    let span = last - first + 3600;
+    (0..times)
+        .flat_map(|k| {
+            nals.iter().map(move |n| NalUnit {
+                data: n.data.clone(),
+                ts: n.ts + k * span,
+            })
+        })
+        .collect()
 }
 
 #[test]
@@ -184,6 +205,11 @@ fn decodes_elementary_h265_and_reconnects_after_close() {
     wait_for(&events, "два робочі сеанси", |e| {
         count(e, |e| *e == SourceEvent::Running) >= 2
     });
+    // Другий сеанс щойно почався: дочекатися його кадрів.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while source.stats().frames.load(Ordering::Relaxed) < 10 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
     source.stop();
     let e = events.lock().unwrap().clone();
     let opened = e.iter().find_map(|e| match e {
@@ -248,4 +274,82 @@ fn refused_open_fails_without_retry() {
         "код перевірки не підійшов".into()
     ))));
     assert!(!StreamError::Refused("x".into()).is_retryable());
+}
+
+#[test]
+fn archive_reopens_on_seek_and_after_pause() {
+    let day = RecTime::parse("2026-12-16").unwrap();
+    let at = |s: i64| day.add_seconds(s);
+    let o = Arc::new(FakeOpener {
+        nals: repeated(file_nals("smpte-64x48-h265.mp4"), 100),
+        at_end: AtEnd::Silent,
+        refuse: None,
+        opens: AtomicU32::new(0),
+        ranges: Mutex::default(),
+    });
+    let mut cfg = SourceConfig::nal(NalInput(Arc::clone(&o) as Arc<dyn NalOpener>));
+    cfg.live = false;
+    cfg.reconnect = true;
+    cfg.archive = Some(Archive {
+        start: day,
+        end: day.next_day(),
+    });
+    cfg.archive_from = Some(at(3600));
+    cfg.timeout = Duration::from_millis(500);
+    let events: Events = Arc::default();
+    let sink = Arc::clone(&events);
+    let slot: Arc<FrameSlot<Frame>> = Arc::new(FrameSlot::new());
+    let mut source = Source::spawn(cfg, Arc::clone(&slot), move |e| {
+        sink.lock().unwrap().push(e)
+    })
+    .unwrap();
+    let range = |i: usize| o.ranges.lock().unwrap()[i].expect("відрізок архіву");
+    wait_for(&events, "перший кадр", |e| {
+        e.contains(&SourceEvent::Running)
+    });
+    assert_eq!(
+        range(0),
+        NalRange {
+            from: at(3600),
+            to: day.next_day()
+        }
+    );
+    let p = source.stats().position().expect("позиція") - at(3600).seconds() * 1000;
+    assert!((0..10_000).contains(&p), "позиція +{p} мс від старту");
+
+    // Перемотка — новий запит з нового часу.
+    source.send(Control::Seek(at(7200)));
+    wait_for(&events, "кадр після перемотки", |e| {
+        count(e, |e| *e == SourceEvent::Running) >= 2
+    });
+    assert_eq!(range(1).from, at(7200));
+    // Дочекатися, поки позиція просунеться більше ніж на секунду від цілі перемотки.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while source
+        .stats()
+        .position()
+        .is_none_or(|p| p < at(7200).seconds() * 1000 + 1_500)
+    {
+        assert!(Instant::now() < deadline, "позиція не просувається");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Пауза закриває потік; продовження відкриває з позиції.
+    source.send(Control::Pause);
+    std::thread::sleep(Duration::from_millis(300));
+    let opens = o.opens.load(Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        o.opens.load(Ordering::Relaxed),
+        opens,
+        "на паузі не відкривати"
+    );
+    source.send(Control::Resume);
+    wait_for(&events, "кадр після паузи", |e| {
+        count(e, |e| *e == SourceEvent::Running) >= 3
+    });
+    let from = range(2).from.seconds() - at(7200).seconds();
+    assert!((1..=5).contains(&from), "продовження з +{from} с");
+    source.stop();
+    assert_eq!(source.stats().decode_errors.load(Ordering::Relaxed), 0);
 }

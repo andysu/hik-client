@@ -28,7 +28,7 @@ use crate::convert::Converter;
 use crate::error::{Stage, StreamError};
 use crate::frame::Frame;
 use crate::hw;
-use crate::nal::{AuAssembler, NalInput};
+use crate::nal::{AuAssembler, NalInput, NalRange};
 use crate::slot::FrameSlot;
 
 /// Налаштування джерела.
@@ -592,6 +592,14 @@ impl Run<'_> {
                 // сеансу, а `start_ms` уже містить ціль перемотки.
                 let reached = (a.delivered > 0).then(|| self.stats.position()).flatten();
                 played |= reached.is_some();
+                // Сеанс дійшов до кінця періоду (за 2 с) і замовк: кінець запису.
+                let end_ms = a.archive.end.seconds() * 1000;
+                if reached.is_some_and(|p| p >= end_ms - 2_000)
+                    && matches!(error, StreamError::Timeout(_) | StreamError::Closed)
+                {
+                    events(SourceEvent::Ended);
+                    return;
+                }
                 let silent = (a.opened && matches!(error, StreamError::Timeout(_)))
                     || error == StreamError::NoRecord;
                 if silent && silence.silent(from.unwrap_or(a.start_ms), reached) {
@@ -708,7 +716,7 @@ impl Run<'_> {
     ) -> Result<End, StreamError> {
         let cfg = self.config;
         if let Some(input) = &cfg.nal {
-            return self.session_nal(input, events, backoff, was_running);
+            return self.session_nal(input, events, backoff, was_running, archive);
         }
         let url = self.url(archive.as_deref());
         let rtsp = is_rtsp(&url);
@@ -860,7 +868,8 @@ impl Run<'_> {
                             last_output = Instant::now();
                         }
                         Control::Pause => {
-                            match self.paused(&mut ictx, rtsp, &deadline, &mut a.speed) {
+                            match self.paused(Some(&mut ictx), rtsp, Some(&deadline), &mut a.speed)
+                            {
                                 Paused::Stopped => return Ok(End::Stopped),
                                 Paused::Reopen(t) => {
                                     let at = t
@@ -1016,12 +1025,16 @@ impl Run<'_> {
     /// Сеанс елементарного потоку H.265: відкрити, збирати NAL у кадри, декодувати.
     /// Кадр без контейнера: розмір відомий лише з першого декодованого кадру, тож
     /// `Opened` надсилається перед ним.
+    ///
+    /// Архів: сеанс відкривається з `start_ms`; перемотка — новий сеанс з нового часу,
+    /// пауза закриває потік, продовження відкриває знову з позиції.
     fn session_nal(
         &self,
         input: &NalInput,
         events: &impl Fn(SourceEvent),
         backoff: &mut Backoff,
         was_running: &mut bool,
+        mut archive: Option<&mut ArchiveState>,
     ) -> Result<End, StreamError> {
         let cfg = self.config;
         let fail = |stage, e: &ffmpeg::Error| StreamError::classify(stage, e, cfg.timeout);
@@ -1030,10 +1043,14 @@ impl Run<'_> {
         // запізнілого відкриття відкидається.
         let (tx, rx) = mpsc::channel();
         let opener = Arc::clone(&input.0);
+        let range = archive.as_deref().map(|a| NalRange {
+            from: RecTime::from_seconds(a.start_ms.div_euclid(1000)),
+            to: a.archive.end,
+        });
         thread::Builder::new()
             .name("hikview-nal-open".into())
             .spawn(move || {
-                let _ = tx.send(opener.open());
+                let _ = tx.send(opener.open(range));
             })
             .map_err(|e| StreamError::Network(e.to_string()))?;
         let mut stream = loop {
@@ -1069,11 +1086,18 @@ impl Run<'_> {
             .video()
             .map_err(|e| fail(Stage::Open, &e))?;
         let time_base = ffmpeg::Rational::new(1, 90_000);
+        // Архів: годинник від часу старту сеансу, кінець періоду.
+        let end_ms = archive.as_deref().map(|a| a.archive.end.seconds() * 1000);
+        let mut clock = archive.as_deref_mut().map(|a| {
+            a.opened = true;
+            Clock::stream(a.start_ms)
+        });
 
         let mut frame = ffmpeg::frame::Video::empty();
         let mut sw_frame = ffmpeg::frame::Video::empty();
         let mut converter = Converter::new();
-        let mut pacer = Pacer::new(false);
+        let resync = archive.is_some();
+        let mut pacer = Pacer::new(resync);
         let mut assembler = AuAssembler::default();
         let mut seen_key = false;
         let mut running = false;
@@ -1083,6 +1107,47 @@ impl Run<'_> {
         loop {
             if self.stopped() {
                 return Ok(End::Stopped);
+            }
+            // Команди архіву.
+            if let Some(a) = archive.as_deref_mut() {
+                let mut batch: Vec<Control> = Vec::new();
+                if a.deferred_pause.take() == Some(true) {
+                    batch.push(Control::Pause);
+                }
+                batch.extend(self.commands.try_iter());
+                // Перемотка — новий сеанс: спершу дочитати пачку, щоб швидкість не загубилася.
+                let mut reopen = None;
+                for command in collapse_seeks(batch) {
+                    match command {
+                        Control::Seek(t) => {
+                            reopen = Some(clamp_ms(t.seconds() * 1000, &a.archive));
+                        }
+                        Control::Speed(speed) => {
+                            a.speed = speed;
+                            pacer = Pacer::new(resync);
+                        }
+                        Control::Resume => {}
+                        Control::Pause if reopen.is_some() => {}
+                        Control::Pause => {
+                            // Потік закривається: ретранслятор не має паузи.
+                            let position = (a.delivered > 0)
+                                .then(|| self.stats.position())
+                                .flatten()
+                                .unwrap_or(a.start_ms);
+                            drop(stream);
+                            return match self.paused(None, false, None, &mut a.speed) {
+                                Paused::Stopped => Ok(End::Stopped),
+                                Paused::Reopen(Some(t)) => {
+                                    Ok(End::Reopen(clamp_ms(t.seconds() * 1000, &a.archive)))
+                                }
+                                Paused::Reopen(None) | Paused::Resumed => Ok(End::Reopen(position)),
+                            };
+                        }
+                    }
+                }
+                if let Some(at) = reopen {
+                    return Ok(End::Reopen(at));
+                }
             }
             let limit = if seen_key {
                 cfg.watchdog
@@ -1136,6 +1201,8 @@ impl Run<'_> {
                                 hw_device: hw.as_ref().map(|h| h.device.clone()),
                             }));
                         }
+                        // Архів показується в темпі за мітками, як RTSP-архів.
+                        let pace = archive.as_deref().map(|a| a.speed.stretch());
                         let shown = self.deliver(
                             &frame,
                             &hw,
@@ -1143,16 +1210,25 @@ impl Run<'_> {
                             &mut converter,
                             time_base,
                             &mut pacer,
-                            None,
+                            clock.as_mut(),
                             &mut None,
-                            None,
-                            None,
+                            end_ms,
+                            pace,
                         );
-                        if matches!(shown, Delivery::Shown) && !running {
-                            running = true;
-                            *was_running = true;
-                            backoff.reset();
-                            events(SourceEvent::Running);
+                        match shown {
+                            Delivery::Shown => {
+                                if let Some(a) = archive.as_deref_mut() {
+                                    a.delivered += 1;
+                                }
+                                if !running {
+                                    running = true;
+                                    *was_running = true;
+                                    backoff.reset();
+                                    events(SourceEvent::Running);
+                                }
+                            }
+                            Delivery::PastEnd => return Ok(End::Ended),
+                            Delivery::Skipped => {}
                         }
                     }
                     Err(ffmpeg::Error::Other { errno }) if errno == ffmpeg::error::EAGAIN => break,
@@ -1172,15 +1248,15 @@ impl Run<'_> {
     /// реєстратора) або невдалого PLAY — відкрити знову з позиції.
     fn paused(
         &self,
-        ictx: &mut ffmpeg::format::context::Input,
+        mut ictx: Option<&mut ffmpeg::format::context::Input>,
         rtsp: bool,
-        deadline: &Deadline,
+        deadline: Option<&Deadline>,
         speed: &mut Speed,
     ) -> Paused {
         const LONG: Duration = Duration::from_secs(30);
         let since = Instant::now();
         let mut rtsp_paused = false;
-        if rtsp {
+        if rtsp && let (Some(ictx), Some(deadline)) = (ictx.as_deref_mut(), deadline) {
             deadline.arm(self.config.timeout);
             rtsp_paused = ictx.pause().is_ok();
         }
@@ -1206,6 +1282,9 @@ impl Run<'_> {
                     if !rtsp_paused || since.elapsed() > LONG {
                         break Paused::Reopen(None);
                     }
+                    let (Some(ictx), Some(deadline)) = (ictx.as_deref_mut(), deadline) else {
+                        break Paused::Reopen(None);
+                    };
                     deadline.arm(self.config.timeout);
                     break if ictx.play().is_ok() {
                         Paused::Resumed

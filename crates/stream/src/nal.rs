@@ -12,6 +12,8 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Instant;
 
+use hikview_core::time::RecTime;
+
 use crate::error::StreamError;
 
 /// NAL H.265 без стартового коду з міткою часу 90 кГц.
@@ -27,12 +29,20 @@ pub trait NalStream: Send {
     fn next(&mut self, until: Instant) -> Result<Option<NalUnit>, StreamError>;
 }
 
+/// Відрізок архіву для [`NalOpener::open`]: з `from` до `to`, місцевий час пристрою.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NalRange {
+    pub from: RecTime,
+    pub to: RecTime,
+}
+
 /// Відкриває потік; викликається на кожну спробу підключення в окремому потоці, щоб
 /// зупинка джерела не чекала на нього (результат після зупинки відкидається).
 /// Помилки, які повтор не виправить, мають бути неповторюваними
 /// ([`StreamError::is_retryable`]): [`StreamError::Key`], [`StreamError::Refused`] тощо.
 pub trait NalOpener: Send + Sync {
-    fn open(&self) -> Result<Box<dyn NalStream>, StreamError>;
+    /// Відкрити потік: живий (`None`) або архів з відрізка.
+    fn open(&self, range: Option<NalRange>) -> Result<Box<dyn NalStream>, StreamError>;
     /// Опис джерела для журналу, без секретів.
     fn describe(&self) -> String;
 }

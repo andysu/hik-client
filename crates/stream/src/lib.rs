@@ -14,7 +14,7 @@ pub use backoff::Backoff;
 pub use convert::{ConvertError, Converter};
 pub use error::{Stage, StreamError};
 pub use frame::{ColorMatrix, ColorRange, Frame, FrameError, PixelFormat, Plane};
-pub use nal::{NalInput, NalOpener, NalStream, NalUnit};
+pub use nal::{NalInput, NalOpener, NalRange, NalStream, NalUnit};
 pub use slot::{FrameSlot, Stamped};
 pub use source::{
     Archive, Control, Source, SourceConfig, SourceEvent, SourceStats, Speed, StreamInfo,

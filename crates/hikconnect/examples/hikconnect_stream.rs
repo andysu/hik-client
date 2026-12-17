@@ -16,6 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hikview_hikconnect::hevc;
 use hikview_hikconnect::ps;
+use hikview_hikconnect::records;
 use hikview_hikconnect::relay;
 use hikview_hikconnect::vtm::{self, LiveUrl, Transport, channel, code};
 use hikview_hikconnect::{Client, Config, HikConnectError, Value, mask_tail, new_feature_code};
@@ -38,6 +39,8 @@ hikconnect_stream: відео каналів через ретранслятор
   --to TO           кінець відрізка архіву, той самий формат
   --records         спершу знайти записи в цьому відрізку через API хмари і взяти
                     для архіву час першого знайденого запису
+  --index-channel N канал для пошуку записів (за замовчуванням перший з --channels;
+                    0 — як для одиночних камер у pyEzvizApi)
   --list            лише показати ресурси ретранслятора для пристрою
   --code CODE       код підтвердження входу, якщо сервер його вимагає
   --timeout-ms N    таймаут запитів і з'єднань (за замовчуванням 15000)
@@ -58,6 +61,7 @@ struct Opts {
     out_dir: Option<String>,
     list: bool,
     records: bool,
+    index_channel: Option<u32>,
     /// Відрізок архіву як введено (`YYYY-MM-DDTHH:MM:SS`), для пошуку записів.
     window: Option<(String, String)>,
     code: Option<String>,
@@ -76,6 +80,7 @@ fn parse() -> Result<Opts, String> {
         out_dir: None,
         list: false,
         records: false,
+        index_channel: None,
         window: None,
         code: None,
         timeout: Duration::from_secs(15),
@@ -102,6 +107,10 @@ fn parse() -> Result<Opts, String> {
             "--to" => to = Some(value()?),
             "--list" => o.list = true,
             "--records" => o.records = true,
+            "--index-channel" => {
+                let v = it.next().ok_or("--index-channel без значення")?;
+                o.index_channel = Some(v.parse().map_err(|_| "--index-channel: число")?);
+            }
             "--code" => o.code = Some(value()?),
             "--timeout-ms" => {
                 o.timeout =
@@ -328,7 +337,7 @@ fn run(o: &Opts) -> Result<(), String> {
             .window
             .as_ref()
             .ok_or("--records потребує --playback і --to")?;
-        let ch = o.channels[0];
+        let ch = o.index_channel.unwrap_or(o.channels[0]);
         match client.records(&session, &dev.serial, ch, from, to, 100) {
             Ok(root) => {
                 let found = report_records(&root);
@@ -582,34 +591,53 @@ fn report_records(root: &Value) -> Vec<(String, String)> {
         let keys: Vec<String> = m.iter().map(|(k, v)| format!("{k}: {}", kind(v))).collect();
         println!("  відповідь: {}", keys.join(", "));
     }
-    let mut list: Option<&Vec<Value>> = None;
-    let mut stack = vec![root];
-    while let Some(v) = stack.pop() {
-        let Some(m) = v.as_object() else { continue };
-        for key in [
-            "records",
-            "record",
-            "files",
-            "fileList",
-            "videos",
-            "videoList",
-            "data",
-        ] {
-            match m.get(key) {
-                Some(Value::Array(a)) if list.is_none() => list = Some(a),
-                Some(Value::String(s)) if !s.is_empty() => {
-                    println!(
-                        "  поле {key}: рядок {} симв. (можливо, base64+zlib)",
-                        s.len()
-                    )
+    // Розпакований стиснутий рядок живе до кінця функції.
+    let unpacked: Value;
+    let list: &[Value] = match records::find(root) {
+        None => {
+            println!("  записів у відповіді не знайдено");
+            return Vec::new();
+        }
+        Some(records::Found::Empty) => return Vec::new(),
+        Some(records::Found::List(a)) => a,
+        Some(records::Found::Packed { key, text }) => {
+            println!("  поле {key}: стиснутий рядок {} симв.", text.len());
+            let bytes = match records::unpack(text) {
+                Ok(b) => b,
+                Err(e) => {
+                    println!("  {e}");
+                    return Vec::new();
                 }
-                Some(x @ Value::Object(_)) => stack.push(x),
-                _ => {}
+            };
+            match serde_json::from_slice::<Value>(&bytes) {
+                Ok(v) => {
+                    println!(
+                        "  розпаковано {} байтів, JSON; структура без значень:\n{}",
+                        bytes.len(),
+                        hikview_hikconnect::shape(&v)
+                    );
+                    unpacked = v;
+                }
+                Err(_) => {
+                    // Не JSON: лише розмір і перші байти (заголовок формату).
+                    let head: Vec<String> =
+                        bytes.iter().take(16).map(|b| format!("{b:02x}")).collect();
+                    println!(
+                        "  розпаковано {} байтів, не JSON; перші байти: {}",
+                        bytes.len(),
+                        head.join(" ")
+                    );
+                    return Vec::new();
+                }
+            }
+            match &unpacked {
+                Value::Array(a) => a,
+                v => match records::find(v) {
+                    Some(records::Found::List(a)) => a,
+                    _ => return Vec::new(),
+                },
             }
         }
-    }
-    let Some(list) = list else {
-        return Vec::new();
     };
     let time = |r: &Value, keys: &[&str]| {
         keys.iter().find_map(|k| match r.get(*k) {
@@ -951,5 +979,28 @@ mod tests {
             vec![("20261216T200000Z".into(), "20261216T201000Z".into())]
         );
         assert!(report_records(&serde_json::json!({"records": "eJw="})).is_empty());
+        // Стиснутий рядок: zlib від `[{"begin":…,"end":…}]` у base64.
+        let text = br#"[{"begin":"2026-12-16T21:00:00","end":"2026-12-16T21:05:00"}]"#;
+        let zlib = miniz_oxide::deflate::compress_to_vec_zlib(text, 6);
+        const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut bits = String::new();
+        for b in &zlib {
+            bits.push_str(&format!("{b:08b}"));
+        }
+        let packed: String = bits
+            .as_bytes()
+            .chunks(6)
+            .map(|c| {
+                let mut v = 0usize;
+                for i in 0..6 {
+                    v = v << 1 | usize::from(c.get(i) == Some(&b'1'));
+                }
+                A[v] as char
+            })
+            .collect();
+        assert_eq!(
+            report_records(&serde_json::json!({"data": {"records": packed}})),
+            vec![("20261216T210000Z".into(), "20261216T210500Z".into())]
+        );
     }
 }

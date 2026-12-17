@@ -1462,6 +1462,7 @@ dependencies = [
  "aes",
  "hikview-core",
  "md-5",
+ "miniz_oxide 0.9.1",
  "reqwest",
  "serde_json",
  "thiserror 2.0.21",

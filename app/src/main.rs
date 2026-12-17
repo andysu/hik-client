@@ -1482,6 +1482,11 @@ impl App {
 
 /// Архів розгорнутої камери (Фаза 7.2).
 impl App {
+    /// Чи є архів: камери реєстратора (RTSP) чи пристрою через Hik-Connect.
+    fn has_archive(&self) -> bool {
+        self.args.recorder.is_some() || self.relay.is_some()
+    }
+
     /// Налаштування ISAPI для пошуку відрізків; `None` — без пароля чи з `--no-isapi`.
     fn isapi_config(&self) -> Option<hikview_isapi::Config> {
         let rec = self.args.recorder.as_ref().filter(|r| r.isapi)?;
@@ -1500,19 +1505,31 @@ impl App {
         if self.archive.is_some() {
             return;
         }
-        let (Some(channel), Some(rec)) = (self.tiles[i].spec.channel, self.args.recorder.as_ref())
-        else {
+        let Some(channel) = self.tiles[i].spec.channel else {
             eprintln!(
-                "{}: архів є лише для камер реєстратора (--host)",
+                "{}: архів є лише для камер реєстратора чи Hik-Connect",
                 self.tiles[i].spec.label
             );
             return;
         };
-        let template =
-            rtsp::playback_template(&rec.host, rec.rtsp_port, rec.user.as_deref(), channel);
-        let url = match &self.password {
-            Some(p) => rtsp::with_password(&template, p),
-            None => template,
+        // Через Hik-Connect адреса не потрібна: потік відкриває ретранслятор.
+        let url = match (&self.relay, self.args.recorder.as_ref()) {
+            (Some(_), _) => format!("hikconnect:{channel}/archive"),
+            (None, Some(rec)) => {
+                let template =
+                    rtsp::playback_template(&rec.host, rec.rtsp_port, rec.user.as_deref(), channel);
+                match &self.password {
+                    Some(p) => rtsp::with_password(&template, p),
+                    None => template,
+                }
+            }
+            (None, None) => {
+                eprintln!(
+                    "{}: архів є лише для камер реєстратора чи Hik-Connect",
+                    self.tiles[i].spec.label
+                );
+                return;
+            }
         };
         let slot = {
             let proxy = self.proxy.clone();
@@ -1538,7 +1555,9 @@ impl App {
             Some(d) => d,
             None => today,
         };
-        self.archive = Some(ArchiveView::new(i, channel, day.seconds() * 1000, feed));
+        let mut view = ArchiveView::new(i, channel, day.seconds() * 1000, feed);
+        view.relay = self.relay.is_some();
+        self.archive = Some(view);
         self.select(i);
         self.set_maximized(Some(i));
         self.start_queue.retain(|&q| q != i);
@@ -1629,10 +1648,26 @@ impl App {
         self.search_generation += 1;
         let generation = self.search_generation;
         let cfg = self.isapi_config();
+        let relay = self
+            .relay
+            .as_ref()
+            .map(|r| (Arc::clone(&r.relay), r.serial.clone()));
         let Some(a) = self.archive.as_mut() else {
             return false;
         };
         a.search_generation = generation;
+        if let Some((relay, serial)) = relay {
+            a.search = Search::Running;
+            let proxy = self.proxy.clone();
+            let started =
+                archive::spawn_relay_search(relay, serial, a.channel, a.day_time(), move |r| {
+                    let _ = proxy.send_event(UserEvent::Search(generation, r));
+                });
+            if !started {
+                a.search = Search::Failed("потік пошуку не запустився".into());
+            }
+            return started;
+        }
         let Some(cfg) = cfg else {
             a.search = Search::Unavailable;
             return false;
@@ -1654,12 +1689,21 @@ impl App {
             return;
         };
         let day = a.day_time();
-        let mut cfg = self.config(a.feed.url(), Kind::Main, None);
+        // Через Hik-Connect — джерело ретранслятора з каналом (архів — лише основний потік).
+        let channel = a.relay.then_some(a.channel);
+        let mut cfg = self.config(a.feed.url(), Kind::Main, channel);
         cfg.live = false;
         cfg.repeat = false;
+        // Через Hik-Connect — один запис за раз: ретранслятор не перескакує прогалини, а
+        // кінець запису одразу дає `Ended` і перехід до наступного.
+        let (t, end) = if a.relay {
+            archive::relay_range(&a.records, t, day.next_day().seconds() * 1000)
+        } else {
+            (t, day.next_day().seconds() * 1000)
+        };
         cfg.archive = Some(Archive {
             start: day,
-            end: day.next_day(),
+            end: RecTime::from_seconds(end.div_euclid(1000)),
         });
         cfg.archive_from = Some(RecTime::from_seconds(t.div_euclid(1000)));
         let proxy = self.proxy.clone();
@@ -1703,10 +1747,12 @@ impl App {
             );
             return;
         };
-        let live = matches!(
-            a.feed.state,
-            State::Running | State::Opened | State::Connecting { .. } | State::Retrying { .. }
-        );
+        // Через Hik-Connect перемотка — нове відтворення з межами запису.
+        let live = !a.relay
+            && matches!(
+                a.feed.state,
+                State::Running | State::Opened | State::Connecting { .. } | State::Retrying { .. }
+            );
         match a.feed.source() {
             Some(source) if live => {
                 source.send(Control::Seek(RecTime::from_seconds(t.div_euclid(1000))));
@@ -1751,6 +1797,12 @@ impl App {
         let Some(a) = self.archive.as_mut() else {
             return;
         };
+        if a.relay && speed != Speed::Normal {
+            eprintln!(
+                "архів через Hik-Connect: лише швидкість x1 (ретранслятор віддає запис у реальному часі)"
+            );
+            return;
+        }
         a.speed = speed;
         if let Some(s) = a.feed.source() {
             s.send(Control::Speed(speed));
@@ -1826,7 +1878,7 @@ impl App {
             .as_ref()
             .is_some_and(|g| g.window.fullscreen().is_some());
         let target = self.maximized.unwrap_or(self.selected);
-        let can_archive = self.args.recorder.is_some()
+        let can_archive = self.has_archive()
             && self
                 .tiles
                 .get(target)
@@ -1904,7 +1956,9 @@ impl App {
                             if ui
                                 .add_enabled(can_archive, egui::Button::new("Архів"))
                                 .on_hover_text("Запис вибраної камери (A)")
-                                .on_disabled_hover_text("Архів є лише для камер реєстратора")
+                                .on_disabled_hover_text(
+                                    "Архів є лише для камер реєстратора чи Hik-Connect",
+                                )
                                 .clicked()
                             {
                                 actions.push(UiAction::Archive(target));
@@ -1940,7 +1994,7 @@ impl App {
         actions: &mut Vec<UiAction>,
     ) -> egui::Rect {
         let maximized = self.maximized == Some(i);
-        let can_archive = self.args.recorder.is_some() && self.tiles[i].spec.channel.is_some();
+        let can_archive = self.has_archive() && self.tiles[i].spec.channel.is_some();
         let many = self.tiles.len() > 1;
         let id = egui::Id::unique(("tile_buttons", i));
         let before = ctx.memory(|m| m.area_rect(id)).map(|r| r.size());
@@ -2021,7 +2075,7 @@ impl App {
         now: Instant,
         actions: &mut Vec<UiAction>,
     ) -> egui::Rect {
-        let can_archive = self.args.recorder.is_some();
+        let can_archive = self.has_archive();
         egui::Area::new(egui::Id::unique("camera_list"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(8.0, TOOLBAR_ZONE))
@@ -2177,10 +2231,22 @@ impl App {
             }
             SourceEvent::Ended => {
                 a.seek = None;
+                // Ретранслятор Hik-Connect не перескакує прогалини між записами (запис за
+                // подією): далі — з початку наступного запису за списком.
+                let next = a
+                    .relay
+                    .then(|| a.position())
+                    .flatten()
+                    .and_then(|p| archive::next_record(&a.records, p));
                 eprintln!(
                     "архів: кінець запису, позиція {}",
                     a.position().map(clock).unwrap_or_default()
                 );
+                if let Some(t) = next {
+                    eprintln!("архів: наступний запис з {}", clock(t));
+                    self.archive_play(t);
+                    return;
+                }
             }
             SourceEvent::Connecting { .. } => {}
         }
@@ -2235,8 +2301,10 @@ impl App {
         };
         let day = a.day;
         self.archive_play(t);
+        // Запасні моменти — для реєстратора, що віддає останні хвилини з запізненням.
         if matches!(start, Start::Recent(_))
             && let Some(a) = self.archive.as_mut()
+            && !a.relay
         {
             a.fallback = archive::fallback_times(t, day);
         }
@@ -2298,6 +2366,9 @@ impl App {
                 parts.push(a.position().map(clock).unwrap_or_else(|| "—".into()));
                 if a.speed == Speed::Half {
                     parts.push("x0.5".into());
+                }
+                if a.relay {
+                    parts.push("Hik-Connect, лише x1".into());
                 }
                 if a.paused || a.pending_pause {
                     parts.push("пауза".into());

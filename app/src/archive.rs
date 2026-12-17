@@ -18,6 +18,8 @@ pub const BACK_MS: i64 = 10_000;
 /// Сьогодні архів відкривається на стільки раніше поточного часу: останні ~45 с
 /// реєстратор віддає із запізненням (Фаза 7.1).
 pub const TODAY_LAG_S: i64 = 120;
+/// Через Hik-Connect «сьогодні» після кінця останнього запису — його остання хвилина.
+pub const RELAY_RECENT_MS: i64 = 60_000;
 
 /// Результат фонового пошуку відрізків.
 pub type SearchResult = Result<Found, String>;
@@ -78,6 +80,8 @@ pub struct ArchiveView {
     /// Запасні моменти старту «сьогодні», раніше за поточний: реєстратор може ще не
     /// віддавати останні хвилини, хоча пошук їх показує. Наступний — після «запису немає».
     pub fallback: Vec<i64>,
+    /// Архів через ретранслятор Hik-Connect: лише швидкість x1.
+    pub relay: bool,
 }
 
 impl ArchiveView {
@@ -87,6 +91,7 @@ impl ArchiveView {
             channel,
             day,
             feed,
+            relay: false,
             records: Vec::new(),
             search: Search::Running,
             search_generation: 0,
@@ -117,8 +122,9 @@ impl ArchiveView {
     /// Куди перейти з урахуванням прогалин; `None` — запису в цьому напрямку немає.
     pub fn snap(&self, t: i64, forward: bool) -> Option<i64> {
         let t = t.clamp(self.day, self.day + timeline::DAY_MS - 1000);
-        // Сьогодні список відрізків — знімок на момент пошуку, а запис триває.
-        if self.today && self.records.last().is_some_and(|last| t >= last.end) {
+        // Сьогодні список відрізків — знімок на момент пошуку, а запис триває (реєстратор
+        // з безперервним записом; через Hik-Connect запис за подією, список — межа).
+        if self.today && !self.relay && self.records.last().is_some_and(|last| t >= last.end) {
             return Some(t);
         }
         timeline::snap(t, &self.records, forward, BACK_MS)
@@ -129,6 +135,22 @@ impl ArchiveView {
         let found = matches!(self.search, Search::Done(_));
         match start {
             Start::At(t) => self.snap(t, true).or(Some(t)),
+            // Через Hik-Connect: останній запис до `t` — з `t`, якщо він ще триває, інакше
+            // з його останньої хвилини (короткий запис за подією — з початку; з прогалини
+            // ретранслятор не віддає нічого).
+            Start::Recent(t) if self.relay && found => self
+                .records
+                .iter()
+                .rev()
+                .find(|s| s.start <= t)
+                .map(|s| {
+                    if t < s.end - 1_000 {
+                        t
+                    } else {
+                        s.start.max(s.end - RELAY_RECENT_MS)
+                    }
+                })
+                .or_else(|| self.records.first().map(|s| s.start)),
             Start::Recent(t) => self.snap(t, false).or(Some(t)),
             Start::First if found => self.records.first().map(|s| s.start),
             // Без списку — з початку доби: реєстратор сам почне з першого запису.
@@ -230,6 +252,69 @@ pub fn spawn_search(
     spawned.is_ok()
 }
 
+/// Пошук записів доби через Hik-Connect (пристрій за NAT, Фаза 11.9.5) у фоновому потоці.
+/// Сьогодні — до поточного часу: про майбутнє хмара не знає. `false` — потік не запустився.
+pub fn spawn_relay_search(
+    relay: std::sync::Arc<hikview_hikconnect::relay::Relay>,
+    serial: String,
+    channel: u32,
+    day: RecTime,
+    done: impl FnOnce(SearchResult) + Send + 'static,
+) -> bool {
+    let to = day.next_day().seconds().min(local_now().seconds());
+    let spawned = std::thread::Builder::new()
+        .name("hikview-search".into())
+        .spawn(move || {
+            let started = Instant::now();
+            let result = relay
+                .records(&serial, channel, day, RecTime::from_seconds(to))
+                .map(|found| Found {
+                    segments: found.records.len(),
+                    records: relay_spans(&found.records),
+                    took: started.elapsed(),
+                    incomplete: found.incomplete,
+                })
+                .map_err(|e| e.to_string());
+            done(result);
+        });
+    if let Err(e) = &spawned {
+        eprintln!("архів: потік пошуку не запустився: {e}");
+    }
+    spawned.is_ok()
+}
+
+/// Відтворення через ретранслятор з `t` (мс): з `t` до кінця запису, в якому `t`, або з
+/// початку наступного запису до його кінця. Без запису попереду (сьогодні запис міг
+/// з'явитися після пошуку, чи списку немає) — з `t` до кінця доби `day_end`.
+pub fn relay_range(records: &[Span], t: i64, day_end: i64) -> (i64, i64) {
+    if let Some(s) = records.iter().find(|s| s.start <= t && t < s.end - 1_000) {
+        return (t, s.end);
+    }
+    match records.iter().find(|s| s.start > t) {
+        Some(s) => (s.start, s.end),
+        None => (t, day_end),
+    }
+}
+
+/// Початок першого запису, що починається пізніше позиції `p` (мс) більше ніж на секунду.
+pub fn next_record(records: &[Span], p: i64) -> Option<i64> {
+    records.iter().map(|s| s.start).find(|&t| t > p + 1_000)
+}
+
+/// Записи Hik-Connect як проміжки шкали (мс).
+fn relay_spans(records: &[hikview_hikconnect::records::Record]) -> Vec<Span> {
+    timeline::merge(
+        records
+            .iter()
+            .map(|r| Span {
+                start: r.begin.seconds() * 1000,
+                end: r.end.seconds() * 1000,
+            })
+            .collect(),
+        JOIN_MS,
+    )
+}
+
 /// Місцевий час комп'ютера як час реєстратора (реєстратор позначає місцевий час як `Z`;
 /// розбіжності годинників на DS-7108NI-Q1 не помічено, docs/hikvision-notes.md).
 pub fn local_now() -> RecTime {
@@ -254,6 +339,86 @@ fn utc_offset(utc: i64) -> i64 {
 #[cfg(not(unix))]
 fn utc_offset(_utc: i64) -> i64 {
     0
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[test]
+    fn next_record_skips_current_and_gaps() {
+        let r = [
+            Span {
+                start: 1_000,
+                end: 5_000,
+            },
+            Span {
+                start: 20_000,
+                end: 30_000,
+            },
+        ];
+        assert_eq!(next_record(&r, -2_000), Some(1_000));
+        // Початок у межах секунди від позиції — той самий запис.
+        assert_eq!(next_record(&r, 0), Some(20_000));
+        assert_eq!(next_record(&r, 4_800), Some(20_000));
+        assert_eq!(next_record(&r, 19_500), None);
+        assert_eq!(next_record(&r, 31_000), None);
+    }
+
+    #[test]
+    fn relay_recent_start_is_last_minute_of_long_record() {
+        let feed = Feed::new(
+            "x".into(),
+            std::sync::Arc::new(hikview_stream::FrameSlot::new()),
+            State::Idle,
+        );
+        let mut a = ArchiveView::new(0, 1, 0, feed);
+        a.relay = true;
+        a.today = true;
+        a.records = vec![
+            Span {
+                start: 1_000,
+                end: 31_000,
+            },
+            Span {
+                start: 100_000,
+                end: 4_000_000,
+            },
+        ];
+        a.search = Search::Done(Found {
+            records: a.records.clone(),
+            segments: 2,
+            took: Duration::ZERO,
+            incomplete: None,
+        });
+        // Довгий запис закінчився раніше `t` — остання хвилина, а не початок.
+        assert_eq!(a.start_time(Start::Recent(5_000_000)), Some(3_940_000));
+        // Запис ще триває — з `t`.
+        assert_eq!(a.start_time(Start::Recent(2_000_000)), Some(2_000_000));
+        // Короткий запис — з початку.
+        assert_eq!(a.start_time(Start::Recent(50_000)), Some(1_000));
+    }
+
+    #[test]
+    fn relay_range_is_one_record() {
+        let r = [
+            Span {
+                start: 1_000,
+                end: 5_000,
+            },
+            Span {
+                start: 20_000,
+                end: 30_000,
+            },
+        ];
+        assert_eq!(relay_range(&r, 2_000, 99_000), (2_000, 5_000));
+        // Кінець запису і прогалина — наступний запис цілком.
+        assert_eq!(relay_range(&r, 4_500, 99_000), (20_000, 30_000));
+        assert_eq!(relay_range(&r, 10_000, 99_000), (20_000, 30_000));
+        assert_eq!(relay_range(&r, 0, 99_000), (1_000, 5_000));
+        assert_eq!(relay_range(&r, 31_000, 99_000), (31_000, 99_000));
+        assert_eq!(relay_range(&[], 7_000, 99_000), (7_000, 99_000));
+    }
 }
 
 #[cfg(test)]
