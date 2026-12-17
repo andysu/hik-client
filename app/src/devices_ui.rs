@@ -108,6 +108,8 @@ struct Editor {
     verify: String,
     /// Видалити збережений код перевірки.
     verify_remove: bool,
+    /// Пристрій з Hik-Connect: відкривати лише через ретранслятор.
+    relay_only: bool,
     https: bool,
     insecure_tls: bool,
     errors: Vec<String>,
@@ -143,10 +145,10 @@ impl Editor {
                 stored_code,
             }
         });
-        (
-            !device.host.is_empty() || device.remote_host.is_some(),
-            relay,
-        )
+        // «Завжди через Hik-Connect»: адресу не перевіряти, вона не використовується.
+        let by_address =
+            !device.relay_only && (!device.host.is_empty() || device.remote_host.is_some());
+        (by_address, relay)
     }
 
     fn running(&self) -> bool {
@@ -511,6 +513,7 @@ impl Screen {
                 password: String::new(),
                 verify: String::new(),
                 verify_remove: false,
+                relay_only: d.relay_only,
                 https: d.https,
                 insecure_tls: d.insecure_tls,
                 errors: Vec::new(),
@@ -528,6 +531,7 @@ impl Screen {
                 password: String::new(),
                 verify: String::new(),
                 verify_remove: false,
+                relay_only: false,
                 https: false,
                 insecure_tls: false,
                 errors: Vec::new(),
@@ -626,6 +630,14 @@ impl Screen {
                             ui.label("");
                             ui.checkbox(&mut e.verify_remove, "Видалити збережений код перевірки");
                             ui.end_row();
+                            ui.label("");
+                            ui.checkbox(&mut e.relay_only, "Завжди через Hik-Connect")
+                                .on_hover_text(
+                                    "Не пробувати адресу: реєстратор за NAT. Без позначки \
+                                     спершу пробується адреса, а якщо вона не відповідає — \
+                                     Hik-Connect.",
+                                );
+                            ui.end_row();
                         }
                         field(ui, "Порт RTSP", &mut e.rtsp_port, "554");
                         field(ui, "Порт HTTP", &mut e.http_port, "80 або 443 з HTTPS");
@@ -701,6 +713,10 @@ impl Screen {
                                 let token = self.next_token;
                                 e.check = if by_address {
                                     Check::Running(token)
+                                } else if device.relay_only {
+                                    Check::Done(Ok(
+                                        "не перевіряється: «Завжди через Hik-Connect»".into()
+                                    ))
                                 } else {
                                     Check::Done(Err(
                                         "адреси немає, перевіряється лише Hik-Connect".into()
@@ -879,6 +895,7 @@ impl Editor {
         };
         d.http_port = http_port;
         d.rtsp_port = rtsp_port;
+        d.relay_only = self.hikconnect() && self.relay_only;
         d.https = self.https;
         d.insecure_tls = self.https && self.insecure_tls;
         errors.extend(d.check().into_iter().map(|e| e.message));
@@ -928,6 +945,7 @@ mod tests {
             password: "p".into(),
             verify: String::new(),
             verify_remove: false,
+            relay_only: false,
             https: false,
             insecure_tls: true,
             errors: Vec::new(),
@@ -994,6 +1012,12 @@ mod tests {
                 stored_code: Some("d4".into()),
             })
         );
+        // «Завжди через Hik-Connect» — лише ретранслятор.
+        e.relay_only = true;
+        let d = e.device().unwrap();
+        assert!(d.relay_only);
+        assert!(!e.check_plan(&d).0);
+        e.relay_only = false;
         // Код з форми перевіряється до збереження; «видалити код» — перевірка без коду.
         e.verify = " ABCDEF ".into();
         e.host = "10.0.0.9".into();

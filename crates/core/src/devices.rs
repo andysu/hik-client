@@ -93,6 +93,10 @@ pub struct Device {
     /// Порядок, назви і приховані канали; порожньо — усі канали з реєстратора як є.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub channels: Vec<ChannelPref>,
+    /// Пристрій з Hik-Connect: відкривати лише через ретранслятор, не пробуючи адресу
+    /// (реєстратор за NAT; Фаза 11.9.4).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub relay_only: bool,
 }
 
 impl Device {
@@ -118,7 +122,15 @@ impl Device {
             remote_http_port: None,
             remote_rtsp_port: None,
             channels: Vec::new(),
+            relay_only: false,
         }
+    }
+
+    /// Чи відкривати пристрій лише через ретранслятор Hik-Connect: так задано або адреси
+    /// немає зовсім.
+    pub fn relay_first(&self) -> bool {
+        self.source == Source::Hikconnect
+            && (self.relay_only || (self.host.is_empty() && self.remote_host.is_none()))
     }
 
     /// Ця сама адреса, але запасна: `host` і порти замінено на `remote_*`. `None`, якщо
@@ -778,6 +790,7 @@ mod tests {
         b.remote_host = Some("203.0.113.4".into());
         b.remote_http_port = Some(3980);
         b.remote_rtsp_port = Some(10554);
+        b.relay_only = true;
         list.hikconnect = Some(HikConnectAccount {
             account: "user@example.org".into(),
             api: Some("https://apiieu.example.org".into()),

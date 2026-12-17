@@ -46,6 +46,8 @@ const PLAYBACK_SERVER_TIMEOUT_S: u32 = 10;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RelayChannel {
     pub channel: u32,
+    /// Назва каналу в Hik-Connect (`resourceName`), може бути порожньою.
+    pub name: String,
     pub stream_biz_url: String,
     /// Сервер VTM зі списку ресурсів, якщо є.
     pub server: Option<(String, u16)>,
@@ -91,6 +93,7 @@ pub fn relay_channels(res: &Value, serial: &str) -> Vec<RelayChannel> {
             let id = text(r.get("resourceId"));
             Some(RelayChannel {
                 channel,
+                name: text(r.get("resourceName")).trim().to_owned(),
                 stream_biz_url: text(r.get("streamBizUrl")),
                 server: vtms
                     .and_then(|m| m.get(&id))
@@ -864,7 +867,7 @@ mod tests {
             "resourceInfos": [
                 {"deviceSerial": "SN1", "localIndex": "0", "resourceId": "r0", "streamBizUrl": "b0"},
                 {"deviceSerial": "sn1", "localIndex": 3, "resourceId": "r3", "streamBizUrl": "b3"},
-                {"deviceSerial": "SN1", "localIndex": "1", "resourceId": "r1", "streamBizUrl": "b1"},
+                {"deviceSerial": "SN1", "localIndex": "1", "resourceId": "r1", "streamBizUrl": "b1", "resourceName": " Двір "},
                 {"deviceSerial": "SN2", "localIndex": "2", "resourceId": "r2", "streamBizUrl": "b2"}
             ],
             "VTM": {
@@ -878,11 +881,13 @@ mod tests {
             vec![
                 RelayChannel {
                     channel: 1,
+                    name: "Двір".into(),
                     stream_biz_url: "b1".into(),
                     server: Some(("vtm.example.com".into(), 8554)),
                 },
                 RelayChannel {
                     channel: 3,
+                    name: String::new(),
                     stream_biz_url: "b3".into(),
                     server: None,
                 },

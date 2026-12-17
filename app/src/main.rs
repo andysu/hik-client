@@ -13,6 +13,7 @@ mod grid;
 mod hc_check;
 mod hikconnect_ui;
 mod recorder;
+mod relay_source;
 mod secrets;
 mod tile;
 mod timeline;
@@ -25,7 +26,9 @@ use std::time::{Duration, Instant};
 use hikview_core::rtsp;
 use hikview_core::time::RecTime;
 use hikview_render::{Rect, grid as grid_cells, grid_dims};
-use hikview_stream::{Archive, Control, FrameSlot, SourceConfig, SourceEvent, Speed, StreamError};
+use hikview_stream::{
+    Archive, Control, FrameSlot, NalInput, SourceConfig, SourceEvent, Speed, StreamError,
+};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
 use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
@@ -140,6 +143,21 @@ enum DevEvent {
     NeedPassword { id: String, reason: String },
     /// Пристрій не відповідає: перегляд не відкрито.
     Unreachable { id: String, message: String },
+    /// Пристрій відкрито через ретранслятор Hik-Connect (Фаза 11.9.4).
+    OpenedRelay {
+        id: String,
+        view: Box<relay_source::RelayView>,
+        channels: Vec<hikview_hikconnect::relay::RelayChannel>,
+        /// Нова сесія акаунта для сховища (акаунт, секрет).
+        session: Option<(String, String)>,
+    },
+    /// Через ретранслятор не відкрито; `address` — чому не вдалося за адресою, якщо пробували.
+    RelayFailed {
+        id: String,
+        message: String,
+        address: Option<String>,
+        session: Option<(String, String)>,
+    },
     /// Результат перевірки через Hik-Connect; `session` — нова сесія акаунта (секрет для
     /// сховища), якщо її оновлено.
     RelayChecked {
@@ -340,6 +358,8 @@ struct App {
     /// події воркера попереднього перегляду не пройшли перевірку.
     archive_generation: u64,
     password: Option<String>,
+    /// Пристрій відкрито через ретранслятор Hik-Connect: плитки беруть кадри з нього.
+    relay: Option<relay_source::RelayView>,
     error: Option<String>,
     /// Екран пристроїв, коли він показаний (тоді плиток немає).
     devices: Option<devices_ui::Screen>,
@@ -554,9 +574,25 @@ impl App {
         }
     }
 
-    /// Налаштування воркера для потоку плитки.
-    fn config(&self, url: &str, kind: Kind) -> SourceConfig {
-        let mut cfg = SourceConfig::new(url.to_string());
+    /// Налаштування воркера для потоку плитки. Пристрій, відкритий через ретранслятор:
+    /// джерело — канал `channel` через Hik-Connect.
+    fn config(&self, url: &str, kind: Kind, channel: Option<u32>) -> SourceConfig {
+        let mut cfg = match (&self.relay, channel) {
+            (Some(r), Some(channel)) => {
+                SourceConfig::nal(NalInput(Arc::new(relay_source::RelayOpener {
+                    relay: Arc::clone(&r.relay),
+                    serial: r.serial.clone(),
+                    channel,
+                    stream: match kind {
+                        Kind::Sub => hikview_hikconnect::relay::STREAM_SUB,
+                        Kind::Main => hikview_hikconnect::relay::STREAM_MAIN,
+                    },
+                    code: r.code.clone(),
+                    timeout: self.args.timeout,
+                })))
+            }
+            _ => SourceConfig::new(url.to_string()),
+        };
         cfg.hwaccel = match kind {
             Kind::Sub => self.args.hwaccel.clone(),
             Kind::Main => self.args.main_hwaccel.clone(),
@@ -575,7 +611,15 @@ impl App {
         let Some(url) = self.tiles[i].feed(kind).map(|f| f.url().to_string()) else {
             return;
         };
-        let cfg = self.config(&url, kind);
+        // Код перевірки пристрою вже не підійшов: тим самим кодом не відкривати.
+        if let Some(e) = self.relay.as_ref().and_then(|r| r.key_error.clone())
+            && let Some(feed) = self.tiles[i].feed_mut(kind)
+        {
+            feed.state = State::Failed(e);
+            self.redraw_window();
+            return;
+        }
+        let cfg = self.config(&url, kind, self.tiles[i].spec.channel);
         let proxy = self.proxy.clone();
         if let Some(feed) = self.tiles[i].feed_mut(kind) {
             feed.start(cfg, move |generation, e| {
@@ -1610,7 +1654,7 @@ impl App {
             return;
         };
         let day = a.day_time();
-        let mut cfg = self.config(a.feed.url(), Kind::Main);
+        let mut cfg = self.config(a.feed.url(), Kind::Main, None);
         cfg.live = false;
         cfg.repeat = false;
         cfg.archive = Some(Archive {
@@ -2599,6 +2643,106 @@ impl App {
         self.redraw_window();
     }
 
+    /// Акаунт Hik-Connect у списку пристроїв.
+    fn hc_account(&self) -> Option<String> {
+        self.devices
+            .as_ref()
+            .or(self.devices_hidden.as_ref())
+            .and_then(|s| s.list.hikconnect.as_ref())
+            .map(|a| a.account.clone())
+    }
+
+    /// Зберегти сесію акаунта Hik-Connect, лише якщо акаунт за цей час не забули і не
+    /// змінили: інакше вона перезапише сесію іншого акаунта чи поверне забутий.
+    fn save_hc_session(&mut self, account: String, secret: String) {
+        if self.hc_account().as_deref() == Some(account.as_str()) {
+            self.secret_job(move |passwords, _| {
+                let _ = passwords.save(secrets::HIKCONNECT_SESSION, &secret);
+            });
+        }
+    }
+
+    /// Відкрити пристрій з Hik-Connect через ретранслятор (Фаза 11.9.4). `address` — чому
+    /// не вдалося за адресою, якщо пробували (для повідомлення про невдачу).
+    fn open_relay(&mut self, id: String, address: Option<String>) {
+        let Some(screen) = self.devices.as_mut() else {
+            return;
+        };
+        let Some(device) = screen.list.get(&id).cloned() else {
+            return;
+        };
+        let account = screen.list.hikconnect.clone();
+        let (Some(account), Some(serial)) = (account, device.serial.clone()) else {
+            screen.opening = None;
+            let why = if screen.list.hikconnect.is_none() {
+                "акаунт Hik-Connect не додано: увійдіть у вікні «Додати з Hik-Connect»"
+            } else {
+                "немає серійного номера: додайте пристрій заново через «Додати з Hik-Connect»"
+            };
+            let text = match address {
+                Some(a) => format!("«{}» не відповідає за адресою: {a}; {why}", device.name),
+                None => format!("«{}»: {why}", device.name),
+            };
+            screen.set_status(text, true);
+            return;
+        };
+        screen.status = None;
+        screen.opening = Some(id.clone());
+        eprintln!("{}: відкриття через Hik-Connect", device.name);
+        let timeout = self.args.timeout;
+        self.secret_job(move |passwords, proxy| {
+            let mut store_error = None;
+            let mut get = |k: &str| match passwords.lookup(k) {
+                secrets::Lookup::Found(v) => Some(v),
+                secrets::Lookup::Missing => None,
+                secrets::Lookup::Unavailable(e) => {
+                    store_error = Some(e.to_string());
+                    None
+                }
+            };
+            let session = get(secrets::HIKCONNECT_SESSION)
+                .and_then(|s| hikview_hikconnect::Session::from_secret(&s, &account.account));
+            let password = get(secrets::HIKCONNECT_PASSWORD);
+            let code = get(&secrets::verify_code_key(&id));
+            let name = account.account.clone();
+            let req = hc_check::Request {
+                account: account.account,
+                feature_code: account.feature_code,
+                api: account.api,
+                serial: serial.clone(),
+                code: None,
+                session,
+                password,
+                store_error,
+            };
+            let proxy = proxy.clone();
+            std::thread::spawn(move || {
+                let secret = |s: hikview_hikconnect::Session| (name.clone(), s.to_secret(&name));
+                let event = match hc_check::connect(req, timeout) {
+                    Ok(c) => DevEvent::OpenedRelay {
+                        id,
+                        session: c.session.map(secret),
+                        channels: c.channels,
+                        view: Box::new(relay_source::RelayView {
+                            relay: Arc::new(c.relay),
+                            serial,
+                            code,
+                            account: name.clone(),
+                            key_error: None,
+                        }),
+                    },
+                    Err(f) => DevEvent::RelayFailed {
+                        id,
+                        message: f.message,
+                        address,
+                        session: f.session.map(|s| secret(*s)),
+                    },
+                };
+                let _ = proxy.send_event(UserEvent::Devices(event));
+            });
+        });
+    }
+
     /// Перевірка пристрою через ретранслятор Hik-Connect: сесія, пароль акаунта і код
     /// перевірки зі сховища — у черзі сховища, мережа — окремим потоком.
     fn relay_check(
@@ -2884,24 +3028,15 @@ impl App {
         let Some(device) = screen.list.get(&id).cloned() else {
             return;
         };
-        // Пристрій з Hik-Connect без адреси в мережі: лише запасна адреса, а без неї перегляд
-        // можливий тільки через ретранслятор (Фаза 11.9.4).
-        let device = if device.host.is_empty() {
-            match device.remote() {
-                Some(d) => d,
-                None => {
-                    screen.set_status(
-                        format!(
-                            "«{}»: адреси немає; перегляд через Hik-Connect ще не реалізовано",
-                            device.name
-                        ),
-                        true,
-                    );
-                    return;
-                }
-            }
-        } else {
-            device
+        // Пристрій з Hik-Connect: «завжди через Hik-Connect» або адреси немає — одразу
+        // ретранслятор (Фаза 11.9.4); інакше спершу адреса, ретранслятор — якщо не відповідає.
+        if device.relay_first() {
+            return self.open_relay(id, None);
+        }
+        // Без адреси в мережі — запасна (зовнішня).
+        let device = match device.remote() {
+            Some(d) if device.host.is_empty() => d,
+            _ => device,
         };
         let args = match args::for_device(&device) {
             Ok(a) => a,
@@ -3029,44 +3164,125 @@ impl App {
                 eprintln!("{name}: відкрито");
                 self.devices_hidden = self.devices.take();
                 let grid = self.ui_state.grid_of(&id);
-                self.start_view(*args, Some(password), grid);
+                self.start_view(*args, Some(password), grid, None);
                 self.ui_state.last_device = Some(id.clone());
                 self.current_device = Some(id);
                 self.save_ui_state();
             }
             DevEvent::NeedPassword { id, reason } => {
-                if let Some(screen) = self
+                let Some(screen) = self
                     .devices
                     .as_mut()
                     .filter(|s| s.opening.as_deref() == Some(id.as_str()))
+                else {
+                    return;
+                };
+                // Пристрій з Hik-Connect: пароля немає чи він не підійшов за адресою —
+                // ретранслятор, якому пароль пристрою не потрібен. Пароль для перегляду за
+                // адресою вводиться у формі «Змінити».
+                if screen
+                    .list
+                    .get(&id)
+                    .is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect)
                 {
-                    screen.ask_password(&id, reason);
+                    eprintln!("за адресою не відкрито ({reason}); через Hik-Connect");
+                    return self.open_relay(id, Some(reason));
                 }
+                screen.ask_password(&id, reason);
             }
             DevEvent::Unreachable { id, message } => {
+                let Some(screen) = self
+                    .devices
+                    .as_mut()
+                    .filter(|s| s.opening.as_deref() == Some(id.as_str()))
+                else {
+                    return;
+                };
+                let device = screen.list.get(&id);
+                // Пристрій з Hik-Connect, що не відповідає за адресою (за NAT), —
+                // через ретранслятор.
+                if device.is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect) {
+                    eprintln!("за адресою не відповідає ({message}); через Hik-Connect");
+                    return self.open_relay(id, Some(message));
+                }
+                screen.opening = None;
+                let name = device.map(|d| d.name.clone()).unwrap_or(id);
+                screen.set_status(format!("«{name}» не відповідає: {message}"), true);
+            }
+            DevEvent::OpenedRelay {
+                id,
+                view,
+                channels,
+                session,
+            } => {
+                if let Some((name, secret)) = session {
+                    self.save_hc_session(name, secret);
+                }
+                let Some(screen) = self
+                    .devices
+                    .as_mut()
+                    .filter(|s| s.opening.as_deref() == Some(id.as_str()))
+                else {
+                    return;
+                };
+                screen.opening = None;
+                let name = screen
+                    .list
+                    .get(&id)
+                    .map(|d| d.name.clone())
+                    .unwrap_or_default();
+                if channels.is_empty() {
+                    screen.set_status(
+                        format!("«{name}»: у Hik-Connect немає каналів цього пристрою"),
+                        true,
+                    );
+                    return;
+                }
+                let mut args = args::empty();
+                args.sources = channels
+                    .iter()
+                    .map(|c| args::Spec {
+                        source: format!("hikconnect:{}/sub", c.channel),
+                        label: relay_source::label(c),
+                        main: Some(format!("hikconnect:{}/main", c.channel)),
+                        channel: Some(c.channel),
+                    })
+                    .collect();
+                args.timeout = self.args.timeout;
+                eprintln!(
+                    "{name}: відкрито через Hik-Connect, каналів {}",
+                    channels.len()
+                );
+                self.devices_hidden = self.devices.take();
+                let grid = self.ui_state.grid_of(&id);
+                self.start_view(args, None, grid, Some(*view));
+                self.ui_state.last_device = Some(id.clone());
+                self.current_device = Some(id);
+                self.save_ui_state();
+            }
+            DevEvent::RelayFailed {
+                id,
+                message,
+                address,
+                session,
+            } => {
+                if let Some((name, secret)) = session {
+                    self.save_hc_session(name, secret);
+                }
                 if let Some(screen) = self
                     .devices
                     .as_mut()
                     .filter(|s| s.opening.as_deref() == Some(id.as_str()))
                 {
                     screen.opening = None;
-                    let device = screen.list.get(&id);
-                    let hc = device
-                        .is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect);
-                    let name = device.map(|d| d.name.clone()).unwrap_or(id);
-                    // Пристрій з Hik-Connect за NAT адресою не відповідає; відео через
-                    // ретранслятор — Фаза 11.9.4.
-                    let note = if hc {
-                        ". Перегляд через Hik-Connect (для пристроїв за NAT) ще не реалізовано; \
-                         «Змінити» → «Перевірити підключення» показує, чи доступне відео через \
-                         Hik-Connect"
-                    } else {
-                        ""
+                    let name = screen.list.get(&id).map(|d| d.name.clone()).unwrap_or(id);
+                    let text = match address {
+                        Some(a) => format!(
+                            "«{name}» не відкрито: за адресою — {a}; через Hik-Connect — {message}"
+                        ),
+                        None => format!("«{name}» не відкрито через Hik-Connect: {message}"),
                     };
-                    screen.set_status(
-                        format!("«{name}» не відповідає за адресою: {message}{note}"),
-                        true,
-                    );
+                    screen.set_status(text, true);
                 }
             }
             DevEvent::HikConnect(e) => self.hikconnect_event(*e),
@@ -3080,19 +3296,11 @@ impl App {
                 result,
                 session,
             } => {
-                let mut account = None;
                 if let Some(screen) = self.devices.as_mut().or(self.devices_hidden.as_mut()) {
                     screen.relay_check_done(token, result);
-                    account = screen.list.hikconnect.as_ref().map(|a| a.account.clone());
                 }
-                // Сесію зберегти, лише якщо акаунт за час перевірки не забули і не змінили:
-                // інакше вона перезапише сесію іншого акаунта чи поверне забутий.
-                if let Some((name, secret)) = session
-                    && account.as_deref() == Some(name.as_str())
-                {
-                    self.secret_job(move |passwords, _| {
-                        let _ = passwords.save(secrets::HIKCONNECT_SESSION, &secret);
-                    });
+                if let Some((name, secret)) = session {
+                    self.save_hc_session(name, secret);
                 }
             }
             DevEvent::SecretSaved { what, name, saved } => {
@@ -3122,8 +3330,15 @@ impl App {
 
     /// Показати плитки пристрою з параметрами `args`.
     /// `layout` — збережена сітка пристрою (`None` — типова, усі камери).
-    fn start_view(&mut self, args: Args, password: Option<String>, layout: Option<Option<u32>>) {
+    fn start_view(
+        &mut self,
+        args: Args,
+        password: Option<String>,
+        layout: Option<Option<u32>>,
+        relay: Option<relay_source::RelayView>,
+    ) {
         self.stop_view();
+        self.relay = relay;
         self.tiles = build_tiles(&args, &password, &self.proxy);
         self.args = args;
         self.password = password;
@@ -3141,6 +3356,12 @@ impl App {
 
     /// Зупинити всі потоки поточного пристрою і прибрати його плитки.
     fn stop_view(&mut self) {
+        // Ретранслятор міг оновити сесію акаунта: зберегти, поки акаунт той самий.
+        if let Some(r) = self.relay.take()
+            && let Some(s) = r.relay.take_updated_session()
+        {
+            self.save_hc_session(r.account.clone(), s.to_secret(&r.account));
+        }
         if let Some(mut a) = self.archive.take() {
             a.feed.stop_detached();
             let _ = a.feed.slot.take();
@@ -3378,6 +3599,16 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
+        // Сесію, оновлену ретранслятором під час перегляду, зберегти тут і зараз: черга
+        // сховища після виходу вже не виконається.
+        if let Some(r) = &self.relay
+            && self.hc_account().as_deref() == Some(r.account.as_str())
+            && let Some(s) = r.relay.take_updated_session()
+        {
+            let _ = self
+                .passwords
+                .save(secrets::HIKCONNECT_SESSION, &s.to_secret(&r.account));
+        }
         if self.devices_mode {
             self.remember_view();
             // Наступний запуск відкриває те, що відкрито зараз; список — якщо пристрій
@@ -3441,6 +3672,11 @@ impl ApplicationHandler<UserEvent> for App {
                     ),
                     SourceEvent::Failed(e) => eprintln!("{label}: помилка джерела: {e}"),
                     _ => {}
+                }
+                if let SourceEvent::Failed(e @ StreamError::Key(_)) = &event
+                    && let Some(r) = self.relay.as_mut()
+                {
+                    r.key_error = Some(e.to_string());
                 }
                 match kind {
                     Kind::Sub => self.tiles[i].sub.apply(event),
@@ -3733,6 +3969,7 @@ fn run(
         search_generation: 0,
         archive_generation: 0,
         password,
+        relay: None,
         error: None,
         devices_mode: devices.is_some(),
         devices: devices.map(devices_ui::Screen::load),

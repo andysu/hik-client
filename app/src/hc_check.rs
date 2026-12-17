@@ -1,10 +1,13 @@
-//! Перевірка пристрою з Hik-Connect через ретранслятор (Фаза 11.9.1а).
+//! Перевірка пристрою з Hik-Connect через ретранслятор (Фаза 11.9.1а) і підключення до
+//! ретранслятора для перегляду (Фаза 11.9.4).
 //!
 //! Сесія акаунта береться збережена; прострочена — оновлюється, інакше вхід збереженим
 //! паролем. Код підтвердження (SMS чи e-mail) тут не запитується: для нього є вікно
 //! «Додати з Hik-Connect». Виконується у фоновому потоці.
 
-use hikview_hikconnect::relay::{self, CheckOptions, Relay, RelayError};
+use std::time::Duration;
+
+use hikview_hikconnect::relay::{self, CheckOptions, Relay, RelayChannel, RelayError};
 use hikview_hikconnect::{Client, Config, HikConnectError as E, Session};
 
 /// Що потрібно для перевірки.
@@ -52,61 +55,92 @@ fn outcome(r: Result<relay::CheckResult, RelayError>, session: Option<Session>) 
     }
 }
 
-pub fn run(req: Request, opts: CheckOptions) -> Outcome {
+/// Сеанс ретранслятора з дійсною сесією акаунта.
+pub struct Connected {
+    pub relay: Relay,
+    /// Канали пристрою в ресурсах ретранслятора.
+    pub channels: Vec<RelayChannel>,
+    /// Нова сесія (оновлена чи після входу): її треба зберегти замість старої.
+    pub session: Option<Session>,
+}
+
+/// Невдале підключення: опис і сесія, яку все одно треба зберегти (оновлена до того, як
+/// знадобився вхід паролем).
+pub struct Failure {
+    pub message: String,
+    pub session: Option<Box<Session>>,
+}
+
+/// Підключитися до ретранслятора для пристрою: збережена сесія (прострочену оновлює
+/// `Relay`), інакше вхід збереженим паролем. Перевіряє сесію запитом каналів пристрою.
+pub fn connect(req: Request, timeout: Duration) -> Result<Connected, Failure> {
+    let fail = |message: String, session: Option<Session>| Failure {
+        message,
+        session: session.map(Box::new),
+    };
     let mut cfg = Config::new(req.feature_code.clone());
-    cfg.timeout = opts.timeout;
+    cfg.timeout = timeout;
     if let Some(api) = &req.api {
         // Недовірену адресу з файлу не беремо: запит піде на типовий сервер.
         let _ = cfg.set_saved_api(api);
     }
-    let mut client = match Client::new(cfg) {
-        Ok(c) => c,
-        Err(e) => {
-            return Outcome {
-                result: Err(e.to_string()),
-                session: None,
-            };
-        }
-    };
-    let code = req.code.as_deref();
+    let mut client = Client::new(cfg).map_err(|e| fail(e.to_string(), None))?;
     // Сесія, оновлена до того, як знадобився вхід паролем: зберегти, якщо вхід не вдасться.
     let mut refreshed = None;
     if let Some(session) = req.session {
-        // Прострочену сесію `Relay` оновлює сам; не вдалося — вхід паролем нижче.
         let relay = Relay::new(client, session);
-        let r = relay::check(&relay, &req.serial, code, opts);
-        let updated = relay.take_updated_session();
-        match r {
-            Err(RelayError::Api(E::SessionExpired)) => {
-                refreshed = updated;
+        match relay.channels(&req.serial) {
+            Ok(channels) => {
+                return Ok(Connected {
+                    session: relay.take_updated_session(),
+                    relay,
+                    channels,
+                });
+            }
+            Err(E::SessionExpired) => {
+                refreshed = relay.take_updated_session();
                 client = relay.into_client();
             }
-            r => return outcome(r, updated),
+            Err(e) => return Err(fail(e.to_string(), relay.take_updated_session())),
         }
     }
     let Some(password) = req.password else {
         let text = match req.store_error {
             Some(e) => format!(
                 "сховище паролів недоступне ({e}): увійдіть в акаунт у вікні \
-                                «Додати з Hik-Connect»"
+                 «Додати з Hik-Connect»"
             ),
             None => "акаунт Hik-Connect не ввійшов: увійдіть у вікні «Додати з Hik-Connect»".into(),
         };
-        return Outcome {
-            result: Err(text),
-            session: refreshed,
-        };
+        return Err(fail(text, refreshed));
     };
-    match client.login(&req.account, &password, None) {
-        Ok(session) => {
-            let relay = Relay::new(client, session.clone());
-            let r = relay::check(&relay, &req.serial, code, opts);
-            outcome(r, Some(relay.take_updated_session().unwrap_or(session)))
-        }
-        Err(e) => Outcome {
-            result: Err(login_error(&e)),
-            session: refreshed,
+    let session = client
+        .login(&req.account, &password, None)
+        .map_err(|e| fail(login_error(&e), refreshed))?;
+    let relay = Relay::new(client, session.clone());
+    let channels = relay
+        .channels(&req.serial)
+        .map_err(|e| fail(e.to_string(), Some(session.clone())))?;
+    Ok(Connected {
+        session: Some(relay.take_updated_session().unwrap_or(session)),
+        relay,
+        channels,
+    })
+}
+
+pub fn run(req: Request, opts: CheckOptions) -> Outcome {
+    let serial = req.serial.clone();
+    let code = req.code.clone();
+    match connect(req, opts.timeout) {
+        Err(f) => Outcome {
+            result: Err(f.message),
+            session: f.session.map(|s| *s),
         },
+        Ok(c) => {
+            let r = relay::check(&c.relay, &serial, code.as_deref(), opts);
+            let session = c.relay.take_updated_session().or(c.session);
+            outcome(r, session)
+        }
     }
 }
 
