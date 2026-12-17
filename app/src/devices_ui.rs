@@ -376,7 +376,17 @@ impl Screen {
                     .inner_margin(16.0),
             )
             .show(ui, |ui| {
-                ui.heading("Пристрої");
+                ui.horizontal(|ui| {
+                    ui.heading("Пристрої");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak(format!(
+                            "HikView {} ({}, {})",
+                            hikview_core::version::VERSION,
+                            hikview_core::version::COMMIT,
+                            hikview_core::version::COMMIT_DATE
+                        ));
+                    });
+                });
                 ui.add_space(4.0);
                 if let Some(b) = &self.broken {
                     ui.colored_label(

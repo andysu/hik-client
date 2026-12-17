@@ -6,7 +6,8 @@ use std::time::{Duration, Instant};
 
 use hikview_hikconnect::HikConnectError as E;
 use hikview_hikconnect::relay::{self, Relay, RelayError, RelayStream, Request};
-use hikview_stream::{NalOpener, NalRange, NalStream, NalUnit, StreamError};
+use hikview_hikconnect::video;
+use hikview_stream::{NalCodec, NalOpener, NalRange, NalStream, NalUnit, StreamError};
 
 /// Пристрій, відкритий через ретранслятор: спільний сеанс і код перевірки.
 pub struct RelayView {
@@ -75,6 +76,10 @@ impl NalStream for Stream {
                 n.map(|n| NalUnit {
                     data: n.data,
                     ts: n.ts,
+                    codec: match n.codec {
+                        video::Codec::H264 => NalCodec::H264,
+                        video::Codec::H265 => NalCodec::H265,
+                    },
                 })
             })
             .map_err(stream_error)

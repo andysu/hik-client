@@ -12,6 +12,7 @@ pub const USAGE: &str = "\
 hikview: перегляд камер у сітці до 16 плиток
 
 Використання:
+  hikview --version   (версія, коміт, платформа і FFmpeg)
   hikview <URL або файл> [<URL або файл>...] [опції]
   hikview [--devices-file PATH]  (без джерел: список пристроїв)
   hikview --host IP [--port 554] [--user USER] [--channels 1-16 | --channel N]

@@ -278,6 +278,8 @@ hikview/
 │   └── probe/                 # консольна утиліта для замірів (RTSP → декодування → метрики)
 ├── scripts/
 │   ├── check.sh               # обов'язкові перевірки: fmt, clippy, тести
+│   ├── build.sh               # збірка однією командою (Linux, macOS)
+│   ├── build.ps1              # збірка однією командою (Windows)
 │   └── build-ffmpeg.sh        # мінімальна збірка FFmpeg у third_party/ffmpeg
 └── docs/
     ├── macos-dev.md           # збірка і перевірка на Intel Mac
@@ -288,6 +290,22 @@ hikview/
 ## 10. Збірка
 
 Основна складність це FFmpeg під три ОС. Першою цільовою ОС розробки і тестування обрано macOS, Linux і Windows підключаються після неї.
+
+Останню версію з репозиторію можна зібрати однією командою. Скрипт перевіряє, що встановлено, для відсутнього показує команду встановлення і запускає її лише після відповіді «y», збирає FFmpeg, якщо його ще немає, і release-збірку `hikview` та `hikview-probe`.
+
+Linux і macOS:
+```bash
+./scripts/build.sh
+```
+Опції: `--pull` (спершу `git pull --ff-only`; зупиняється, якщо є незакомічені зміни), `--package` (macOS: ще й `dist/HikView.app` і zip), `--check` (лише показати, що встановлено). Перевіряються Git, Rust, компілятор C і make (на macOS — Xcode Command Line Tools), curl, tar, xz, pkg-config, libclang, на Linux також libva для VA-API (необов'язково). Пакети ставляться через dnf, apt, pacman або zypper, Rust — через rustup. Запуск після збірки: `source third_party/ffmpeg/env.sh && target/release/hikview`.
+
+Windows x64 (PowerShell):
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build.ps1
+```
+Опції `-Pull` і `-Check`. Відсутнє (Git, Rust, Visual Studio Build Tools, LLVM) ставиться через winget. FFmpeg 9.1 LGPL shared завантажується готовим з [FFmpeg-Builds](https://github.com/FFmpeg-Builds/FFmpeg-Builds) (реліз `latest`) з перевіркою контрольної суми. Результат: `dist\HikView\` (exe і DLL FFmpeg) і `dist\HikView-<версія>-windows-x64.zip`. Скрипт ще не запускався на Windows.
+
+Версія: `hikview --version` і `hikview-probe --version` друкують номер, коміт, його дату, платформу і версію FFmpeg, наприклад `HikView 2.0.0 (9020142, 2026-12-17, x86_64-unknown-linux-gnu), FFmpeg 9.1`. Той самий рядок — першим у журналі, номер і коміт — у правому верхньому куті екрана пристроїв. Номер версії задається в `Cargo.toml` робочого простору (`[workspace.package]`), коміт і дату додає `crates/core/build.rs`; без Git їх можна задати змінними `HIKVIEW_COMMIT` і `HIKVIEW_COMMIT_DATE`.
 
 Перевірочні приклади Фази 0 (потрібен `source third_party/ffmpeg/env.sh`):
 ```bash

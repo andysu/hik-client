@@ -1,5 +1,5 @@
-//! Джерело з елементарного потоку H.265 (Фаза 11.9.3): NAL з тестового файла подаються
-//! через `NalOpener`, як їх віддає ретранслятор Hik-Connect.
+//! Джерело з елементарного потоку H.265 і H.264 (Фази 11.9.3, 11.9.7): NAL з тестового
+//! файла подаються через `NalOpener`, як їх віддає ретранслятор Hik-Connect.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 use ffmpeg_next as ffmpeg;
 use hikview_core::time::RecTime;
 use hikview_stream::{
-    Archive, Control, Frame, FrameSlot, NalInput, NalOpener, NalRange, NalStream, NalUnit, Source,
-    SourceConfig, SourceEvent, StreamError,
+    Archive, Control, Frame, FrameSlot, NalCodec, NalInput, NalOpener, NalRange, NalStream,
+    NalUnit, Source, SourceConfig, SourceEvent, StreamError,
 };
 
 fn data(name: &str) -> String {
@@ -21,8 +21,8 @@ fn data(name: &str) -> String {
     p.to_string_lossy().into_owned()
 }
 
-/// NAL з файла MP4 (hvcC): параметри з extradata перед кожним ключовим кадром, як у
-/// потоці реєстратора; мітки — PTS у 90 кГц.
+/// NAL з файла MP4 (hvcC або avcC): параметри з extradata перед кожним ключовим кадром,
+/// як у потоці реєстратора; мітки — PTS у 90 кГц.
 fn file_nals(name: &str) -> Vec<NalUnit> {
     hikview_stream::init();
     let mut ictx = ffmpeg::format::input(&data(name)).unwrap();
@@ -39,20 +39,42 @@ fn file_nals(name: &str) -> Vec<NalUnit> {
             std::slice::from_raw_parts((*p).extradata, (*p).extradata_size as usize).to_vec()
         }
     };
-    // hvcC: 22 байти заголовка (молодші 2 біти байта 21 — довжина префікса − 1), далі
-    // масиви NAL параметрів.
-    let len_size = usize::from(extra[21] & 3) + 1;
+    let codec = match par.id() {
+        ffmpeg::codec::Id::H264 => NalCodec::H264,
+        _ => NalCodec::H265,
+    };
     let mut params = Vec::new();
-    let mut pos = 23;
-    for _ in 0..extra[22] {
-        let n = u16::from_be_bytes([extra[pos + 1], extra[pos + 2]]);
-        pos += 3;
-        for _ in 0..n {
-            let l = usize::from(u16::from_be_bytes([extra[pos], extra[pos + 1]]));
-            params.push(extra[pos + 2..pos + 2 + l].to_vec());
-            pos += 2 + l;
+    let take = |pos: &mut usize, params: &mut Vec<Vec<u8>>| {
+        let l = usize::from(u16::from_be_bytes([extra[*pos], extra[*pos + 1]]));
+        params.push(extra[*pos + 2..*pos + 2 + l].to_vec());
+        *pos += 2 + l;
+    };
+    let len_size = if codec == NalCodec::H264 {
+        // avcC: 5 байт заголовка (молодші 2 біти байта 4 — довжина префікса − 1), кількість
+        // SPS і SPS, кількість PPS і PPS.
+        let mut pos = 6;
+        for _ in 0..extra[5] & 0x1F {
+            take(&mut pos, &mut params);
         }
-    }
+        let pps = extra[pos];
+        pos += 1;
+        for _ in 0..pps {
+            take(&mut pos, &mut params);
+        }
+        usize::from(extra[4] & 3) + 1
+    } else {
+        // hvcC: 22 байти заголовка (молодші 2 біти байта 21 — довжина префікса − 1), далі
+        // масиви NAL параметрів.
+        let mut pos = 23;
+        for _ in 0..extra[22] {
+            let n = u16::from_be_bytes([extra[pos + 1], extra[pos + 2]]);
+            pos += 3;
+            for _ in 0..n {
+                take(&mut pos, &mut params);
+            }
+        }
+        usize::from(extra[21] & 3) + 1
+    };
     let mut out = Vec::new();
     for (s, packet) in ictx.packets() {
         if s.index() != index {
@@ -66,6 +88,7 @@ fn file_nals(name: &str) -> Vec<NalUnit> {
             out.extend(params.iter().map(|p| NalUnit {
                 data: p.clone(),
                 ts,
+                codec,
             }));
         }
         let mut d = packet.data().unwrap();
@@ -76,6 +99,7 @@ fn file_nals(name: &str) -> Vec<NalUnit> {
             out.push(NalUnit {
                 data: d[len_size..len_size + l].to_vec(),
                 ts,
+                codec,
             });
             d = &d[len_size + l..];
         }
@@ -193,6 +217,7 @@ fn repeated(nals: Vec<NalUnit>, times: u64) -> Vec<NalUnit> {
             nals.iter().map(move |n| NalUnit {
                 data: n.data.clone(),
                 ts: n.ts + k * span,
+                codec: n.codec,
             })
         })
         .collect()
@@ -236,6 +261,72 @@ fn decodes_elementary_h265_and_reconnects_after_close() {
     assert_eq!(source.stats().decode_errors.load(Ordering::Relaxed), 0);
     let f = slot.take().expect("кадр у слоті");
     assert_eq!((f.frame.width, f.frame.height), (64, 48));
+}
+
+#[test]
+fn decodes_elementary_h264_and_reopens_when_codec_changes() {
+    let h264 = file_nals("smpte-64x48-h264.mp4");
+    assert!(h264.iter().all(|n| n.codec == NalCodec::H264));
+    let o = Arc::new(FakeOpener {
+        nals: h264.clone(),
+        at_end: AtEnd::Close,
+        refuse: None,
+        opens: AtomicU32::new(0),
+        ranges: Mutex::default(),
+    });
+    let (mut source, events, slot) = spawn(Arc::clone(&o));
+    wait_for(&events, "робочий сеанс", |e| {
+        count(e, |e| *e == SourceEvent::Running) >= 1
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while source.stats().frames.load(Ordering::Relaxed) < 5 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    source.stop();
+    let opened = events.lock().unwrap().iter().find_map(|e| match e {
+        SourceEvent::Opened(i) => Some(i.clone()),
+        _ => None,
+    });
+    let opened = opened.expect("Opened");
+    assert_eq!(
+        (opened.width, opened.height, opened.codec.as_str()),
+        (64, 48, "h264")
+    );
+    assert!(source.stats().frames.load(Ordering::Relaxed) >= 5);
+    assert_eq!(source.stats().decode_errors.load(Ordering::Relaxed), 0);
+    let f = slot.take().expect("кадр у слоті");
+    assert_eq!((f.frame.width, f.frame.height), (64, 48));
+
+    // Кодек змінився посеред сеансу (перемкнули кодування на пристрої): новий сеанс.
+    let o = Arc::new(FakeOpener {
+        nals: [file_nals("smpte-64x48-h265.mp4"), h264].concat(),
+        at_end: AtEnd::Silent,
+        refuse: None,
+        opens: AtomicU32::new(0),
+        ranges: Mutex::default(),
+    });
+    let (mut source, events, _) = spawn(Arc::clone(&o));
+    let changed = |e: &SourceEvent| match e {
+        SourceEvent::Retrying {
+            error: StreamError::Server(m),
+            ..
+        } => m.contains("кодек"),
+        _ => false,
+    };
+    wait_for(
+        &events,
+        "повтор після зміни кодека",
+        |e| e.iter().any(changed),
+    );
+    source.stop();
+    // Повтор, а не Failed: помилка повторювана.
+    assert!(
+        !events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, SourceEvent::Failed(_)))
+    );
 }
 
 #[test]

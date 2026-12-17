@@ -6,18 +6,19 @@
 //!       --account LOGIN --device NAME --channels 1-4 --seconds 60 --out-dir /tmp/x
 //!
 //! Друкує кроки з часом, без токенів, сесій, ключів і повних серійних номерів. Кожен
-//! канал — окреме з'єднання в окремому потоці. З `--out-dir` пишуться `chN-sub.h265`
-//! (Annex B, розшифровані позначені NAL; ключ — за першим позначеним VPS, код перевірки
+//! канал — окреме з'єднання в окремому потоці. З `--out-dir` пишуться `chN-sub.h264` або
+//! `chN-sub.h265` за кодеком потоку (Annex B, розшифровані позначені NAL; ключ — за першим
+//! позначеним набором параметрів, VPS або SPS, код перевірки
 //! — змінною HIKC_VERIFY) і `chN-sub.packets` (пакети потоку з 4-байтною довжиною перед кожним).
 
 use std::io::Write;
 use std::process::ExitCode;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hikview_hikconnect::hevc;
 use hikview_hikconnect::ps;
 use hikview_hikconnect::records;
 use hikview_hikconnect::relay;
+use hikview_hikconnect::video;
 use hikview_hikconnect::vtm::{self, LiveUrl, Transport, channel, code};
 use hikview_hikconnect::{Client, Config, HikConnectError, Value, mask_tail, new_feature_code};
 
@@ -33,7 +34,7 @@ hikconnect_stream: відео каналів через ретранслятор
   --stream S        sub або main (за замовчуванням sub)
   --seconds N       тривалість (за замовчуванням 10)
   --interval N      проміжна статистика кожні N с (за замовчуванням 5; 0 — вимкнути)
-  --out-dir DIR     записати chN-<потік>.h265 і .packets у цю теку
+  --out-dir DIR     записати chN-<потік>.h264 або .h265 (за кодеком) і .packets у цю теку
   --playback FROM   архів замість живого потоку: з місцевого часу пристрою
                     YYYY-MM-DDTHH:MM:SS (потрібен і --to)
   --to TO           кінець відрізка архіву, той самий формат
@@ -273,18 +274,18 @@ fn run(o: &Opts) -> Result<(), String> {
     );
 
     // Кандидати ключа: ключ від хмари за кодом перевірки і сам код. Котрий підходить,
-    // видно з першого VPS (сам ключ не друкується).
+    // видно з першого VPS або SPS (сам ключ не друкується).
     let mut keys: Vec<(&'static str, [u8; 16])> = Vec::new();
     if let Ok(check) = std::env::var("HIKC_VERIFY") {
         let check = check.trim().to_owned();
         match client.encrypt_key(&session, &dev.serial, &check) {
             Ok(k) => {
                 println!("[{:>5} мс] ключ розшифровки від хмари отримано", ms(start));
-                keys.push(("ключ від хмари", hevc::key_from_str(&k)));
+                keys.push(("ключ від хмари", video::key_from_str(&k)));
             }
             Err(e) => println!("[{:>5} мс] ключ розшифровки від хмари: {e}", ms(start)),
         }
-        keys.push(("код перевірки", hevc::key_from_str(&check)));
+        keys.push(("код перевірки", video::key_from_str(&check)));
     }
 
     let res = client
@@ -491,7 +492,7 @@ struct Stats {
     decrypted: u64,
     /// Позначені зашифрованими, але ключ ще невідомий — пропущено.
     undecryptable: u64,
-    depack: hevc::DepackStats,
+    depack: video::DepackStats,
     /// Інтервали між кадрами за годинником комп'ютера, мс.
     intervals: Vec<f64>,
     /// Відставання кадру від його мітки RTP відносно найменшого, мс.
@@ -712,28 +713,27 @@ fn capture(
         st.open_ms
     );
     let ssn = info.stream_ssn.clone().unwrap_or_default();
-    let mut h265 = match &out {
-        Some(p) => {
-            Some(std::fs::File::create(p.with_extension("h265")).map_err(|e| format!("{e}"))?)
-        }
-        None => None,
-    };
+    // Файл елементарного потоку створюється, коли стане відомий кодек.
+    let mut es: Option<std::fs::File> = None;
+    let mut codec: Option<video::Codec> = None;
     let mut raw = match &out {
         Some(p) => {
             Some(std::fs::File::create(p.with_extension("packets")).map_err(|e| format!("{e}"))?)
         }
         None => None,
     };
-    let decryptors: Vec<hevc::Decryptor> =
-        keys.iter().map(|(_, k)| hevc::Decryptor::new(k)).collect();
-    let mut depack = hevc::Depacketizer::new();
+    let decryptors: Vec<video::Decryptor> =
+        keys.iter().map(|(_, k)| video::Decryptor::new(k)).collect();
+    let mut depack = video::Depacketizer::new();
     // Архів реєстратора приходить як MPEG-PS.
     let mut demux = ps::PsDemuxer::new();
     let mut splitter: ps::NalSplitter<(bool, f64)> = ps::NalSplitter::new();
     let mut ps_media = 0.0f64;
     let mut started = false;
-    // Ключ визначається за першим позначеним VPS: None — ще невідомий.
+    // Ключ визначається за першим позначеним набором параметрів: None — ще невідомий.
     let mut key: Option<usize> = None;
+    // Ключ уже вибрано або визнано, що жоден не підходить.
+    let mut key_decided = false;
     conn.get_mut()
         .set_read_timeout(Some(Duration::from_millis(500)))
         .map_err(|e| e.to_string())?;
@@ -825,10 +825,10 @@ fn capture(
                 });
             }
         } else {
-            let Some(r) = hevc::parse_rtp(&p.body) else {
+            let Some(r) = video::parse_rtp(&p.body) else {
                 continue;
             };
-            if r.payload_type != hevc::PT_VIDEO {
+            if r.payload_type != video::PT_VIDEO {
                 continue;
             }
             // Мітка RTP (90 кГц) з урахуванням переповнення 32 біт.
@@ -843,37 +843,62 @@ fn capture(
             });
         }
         for (mut nal, flagged, media_ms) in nals {
-            let t = hevc::nal_type(&nal).unwrap_or(0);
+            // Кодек: з розбору RTP або (MPEG-PS) за першим набором параметрів.
+            let Some(c) = codec
+                .or_else(|| depack.codec())
+                .or_else(|| video::detect_codec(&nal))
+            else {
+                continue;
+            };
+            let t = c.nal_type(&nal).unwrap_or(0);
+            let param_set = t == c.first_param_set();
             if !started {
-                if t != 32 {
+                if !param_set {
                     continue;
                 }
                 started = true;
-            }
-            if flagged {
-                if key.is_none() && t == 32 {
-                    key = decryptors.iter().position(|d| {
-                        let mut probe = nal.clone();
-                        d.decrypt_nal(&mut probe);
-                        hevc::vps_looks_valid(&probe)
-                    });
-                    st.key = match key {
-                        Some(i) => keys[i].0,
-                        None => "ключ не підійшов",
-                    };
-                    println!(
-                        "[{:>5} мс] к{ch}: VPS зашифрований, {}",
-                        ms(start),
-                        match key {
-                            Some(i) => format!("підійшов {}", keys[i].0),
-                            None if keys.is_empty() => "HIKC_VERIFY не задано".into(),
-                            None => "жоден ключ не підійшов".into(),
-                        }
+                codec = Some(c);
+                println!("[{:>5} мс] к{ch}: кодек {}", ms(start), c.name());
+                if let Some(p) = &out {
+                    es = Some(
+                        std::fs::File::create(p.with_extension(c.name()))
+                            .map_err(|e| format!("{e}"))?,
                     );
                 }
-                match key {
+            }
+            if flagged {
+                // Ключ — за першим позначеним NAL, на якому є що перевірити: набір
+                // параметрів довший за блок AES або (H.264) інший NAL — за збігом заголовка
+                // з відкритою копією (з чужим ключем так буває раз на 256).
+                if !key_decided {
+                    let checks: Vec<video::KeyCheck> =
+                        decryptors.iter().map(|d| d.check_key(c, &nal)).collect();
+                    if keys.is_empty() || checks.iter().any(|k| *k != video::KeyCheck::Unknown) {
+                        key_decided = true;
+                        key = checks.iter().position(|k| {
+                            matches!(k, video::KeyCheck::Valid | video::KeyCheck::Likely)
+                        });
+                        st.key = match key {
+                            Some(i) => keys[i].0,
+                            None => "ключ не підійшов",
+                        };
+                        println!(
+                            "[{:>5} мс] к{ch}: відео {} зашифроване, {}",
+                            ms(start),
+                            c.name(),
+                            match key {
+                                Some(i) => format!("підійшов {}", keys[i].0),
+                                None if keys.is_empty() => "HIKC_VERIFY не задано".into(),
+                                None => "жоден ключ не підійшов".into(),
+                            }
+                        );
+                    }
+                }
+                // Поки ключ не вибрано, NAL короткий: шифротексту в ньому немає, і
+                // «розшифровка» будь-яким ключем лише прибирає копію заголовка H.264.
+                match key.or((!key_decided).then_some(0)) {
                     Some(i) => {
-                        decryptors[i].decrypt_nal(&mut nal);
+                        decryptors[i].decrypt_nal(c, &mut nal);
                         st.decrypted += 1;
                     }
                     None => {
@@ -882,11 +907,11 @@ fn capture(
                     }
                 }
             }
-            if t < 32 && nal.get(2).is_some_and(|b| b & 0x80 != 0) {
+            if let Some(key_frame) = frame_start(c, &nal) {
                 st.frames += 1;
                 st.media_first.get_or_insert(media_ms);
                 st.media_last = Some(media_ms);
-                if (16..=21).contains(&t) {
+                if key_frame {
                     st.keyframes += 1;
                 }
                 st.first_frame_ms
@@ -905,7 +930,7 @@ fn capture(
                 }
                 st.lag.push(offset - base.unwrap_or(offset));
             }
-            if let Some(f) = h265.as_mut() {
+            if let Some(f) = es.as_mut() {
                 f.write_all(&[0, 0, 0, 1]).map_err(|e| e.to_string())?;
                 f.write_all(&nal).map_err(|e| e.to_string())?;
             }
@@ -916,25 +941,24 @@ fn capture(
     let mut last = Vec::new();
     splitter.flush(&mut |n, (e, _)| last.push((n, e)));
     for (mut nal, flagged) in last {
-        if !started {
+        let Some(c) = codec.filter(|_| started) else {
             break;
-        }
+        };
         if flagged {
             let Some(i) = key else {
                 st.undecryptable += 1;
                 break;
             };
-            decryptors[i].decrypt_nal(&mut nal);
+            decryptors[i].decrypt_nal(c, &mut nal);
             st.decrypted += 1;
         }
-        let t = hevc::nal_type(&nal).unwrap_or(0);
-        if t < 32 && nal.get(2).is_some_and(|b| b & 0x80 != 0) {
+        if let Some(key_frame) = frame_start(c, &nal) {
             st.frames += 1;
-            if (16..=21).contains(&t) {
+            if key_frame {
                 st.keyframes += 1;
             }
         }
-        if let Some(f) = h265.as_mut() {
+        if let Some(f) = es.as_mut() {
             f.write_all(&[0, 0, 0, 1]).map_err(|e| e.to_string())?;
             f.write_all(&nal).map_err(|e| e.to_string())?;
         }
@@ -944,9 +968,37 @@ fn capture(
     Ok(st)
 }
 
+/// Перший зріз кадру: `Some(true)` — ключового (IRAP H.265 без зарезервованих, IDR H.264),
+/// `Some(false)` — іншого; `None` — не перший зріз.
+fn frame_start(c: video::Codec, nal: &[u8]) -> Option<bool> {
+    let t = c.nal_type(nal)?;
+    match c {
+        video::Codec::H265 if t < 32 && nal.get(2).is_some_and(|b| b & 0x80 != 0) => {
+            Some((16..=21).contains(&t))
+        }
+        video::Codec::H264 if (1..=5).contains(&t) && nal.get(1).is_some_and(|b| b & 0x80 != 0) => {
+            Some(t == 5)
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_starts() {
+        use video::Codec::{H264, H265};
+        assert_eq!(frame_start(H265, &[19 << 1, 1, 0x80]), Some(true));
+        assert_eq!(frame_start(H265, &[1 << 1, 1, 0x80]), Some(false));
+        assert_eq!(frame_start(H265, &[1 << 1, 1, 0x00]), None);
+        assert_eq!(frame_start(H265, &[32 << 1, 1, 0x80]), None);
+        assert_eq!(frame_start(H264, &[0x65, 0x88]), Some(true));
+        assert_eq!(frame_start(H264, &[0x41, 0x9a]), Some(false));
+        assert_eq!(frame_start(H264, &[0x41, 0x1a]), None);
+        assert_eq!(frame_start(H264, &[0x67, 0x80]), None);
+    }
 
     #[test]
     fn channel_lists() {

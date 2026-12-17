@@ -9,6 +9,7 @@ pub const USAGE: &str = "\
 hikview-probe: RTSP → декодування → метрики
 
 Використання:
+  hikview-probe --version   (версія, коміт, платформа і FFmpeg)
   hikview-probe <URL або файл> [<URL або файл>...] [опції]
   hikview-probe --host IP [--port 554] [--user USER] [--channel 1 | --channels 1-4,7]
                 [--stream sub|main] [опції]

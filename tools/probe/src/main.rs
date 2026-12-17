@@ -32,6 +32,14 @@ const TICK: Duration = Duration::from_millis(100);
 const SAMPLE: Duration = Duration::from_secs(1);
 
 fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!(
+            "{}, FFmpeg {}",
+            hikview_core::version::describe("hikview-probe"),
+            hikview_stream::ffmpeg_version()
+        );
+        return ExitCode::SUCCESS;
+    }
     let args = match args::parse(std::env::args().skip(1)) {
         Ok(Parsed::Run(args)) => args,
         Ok(Parsed::Help) => {

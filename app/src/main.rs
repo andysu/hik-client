@@ -3936,7 +3936,20 @@ fn log_to_file_in_bundle() {
 #[cfg(not(target_os = "macos"))]
 fn log_to_file_in_bundle() {}
 
+/// Рядок версії застосунку з версією FFmpeg.
+fn version_line() -> String {
+    format!(
+        "{}, FFmpeg {}",
+        hikview_core::version::describe("HikView"),
+        hikview_stream::ffmpeg_version()
+    )
+}
+
 fn main() -> ExitCode {
+    if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
+        println!("{}", version_line());
+        return ExitCode::SUCCESS;
+    }
     // Перевірка сховища паролів ОС (Фаза 8.2): запис, читання і видалення тестового запису.
     if std::env::args().nth(1).as_deref() == Some("--check-secrets") {
         return match secrets::self_check() {
@@ -3954,6 +3967,9 @@ fn main() -> ExitCode {
         .collect();
     if argv.is_empty() {
         log_to_file_in_bundle();
+    }
+    if !argv.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!("{}", version_line());
     }
     if let Some((path, seconds)) = args::devices_mode(&argv) {
         return run(args::empty(), None, Some(path), seconds);

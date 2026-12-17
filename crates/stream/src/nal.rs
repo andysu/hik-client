@@ -1,11 +1,12 @@
-//! Елементарний потік H.265 як джерело кадрів (Фаза 11.9.3): NAL з мітками часу без
-//! контейнера, наприклад з ретранслятора Hik-Connect. Крейт не залежить від
-//! постачальника потоку: той реалізує [`NalOpener`] і [`NalStream`].
+//! Елементарний потік H.265 або H.264 як джерело кадрів (Фази 11.9.3, 11.9.7): NAL з
+//! мітками часу без контейнера, наприклад з ретранслятора Hik-Connect. Крейт не залежить
+//! від постачальника потоку: той реалізує [`NalOpener`] і [`NalStream`].
 //!
-//! Декодер FFmpeg очікує кадр (access unit) на пакет, тож NAL збираються в кадри за
-//! правилами H.265 (розд. 7.4.2.4.4): новий кадр починає NAL параметрів, AUD або
-//! префіксний SEI після частини кадру (VCL), а також VCL з
-//! `first_slice_segment_in_pic_flag`. Кадр віддається, коли прийшов перший NAL
+//! Декодер FFmpeg очікує кадр (access unit) на пакет, тож NAL збираються в кадри.
+//! H.265 (розд. 7.4.2.4.4): новий кадр починає NAL параметрів, AUD або префіксний SEI
+//! після частини кадру (VCL), а також VCL з `first_slice_segment_in_pic_flag`. H.264
+//! (розд. 7.4.1.2.3): новий кадр починає AUD, SPS, PPS, SEI, типи 14–18 після частини
+//! кадру, а також зріз з `first_mb_in_slice = 0`. Кадр віддається, коли прийшов перший NAL
 //! наступного, тож затримка — один кадр.
 
 use std::fmt;
@@ -16,11 +17,59 @@ use hikview_core::time::RecTime;
 
 use crate::error::StreamError;
 
-/// NAL H.265 без стартового коду з міткою часу 90 кГц.
+/// Кодек елементарного потоку.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NalCodec {
+    H264,
+    H265,
+}
+
+impl NalCodec {
+    /// Тип NAL.
+    pub fn nal_type(self, nal: &[u8]) -> Option<u8> {
+        nal.first().map(|b| match self {
+            NalCodec::H264 => b & 0x1F,
+            NalCodec::H265 => (b >> 1) & 0x3F,
+        })
+    }
+
+    fn is_vcl(self, t: u8) -> bool {
+        match self {
+            NalCodec::H264 => (1..=5).contains(&t),
+            NalCodec::H265 => t < 32,
+        }
+    }
+
+    /// Кадр з випадковим доступом: H.265 — IRAP (BLA, IDR, CRA і зарезервовані 22–23),
+    /// H.264 — IDR.
+    fn is_key(self, t: u8) -> bool {
+        match self {
+            NalCodec::H264 => t == 5,
+            NalCodec::H265 => (16..=23).contains(&t),
+        }
+    }
+
+    /// NAL, що починає новий кадр, якщо в поточному вже є частина кадру.
+    fn starts_au(self, nal: &[u8]) -> bool {
+        let Some(t) = self.nal_type(nal) else {
+            return false;
+        };
+        match self {
+            // Перший зріз кадру: `first_mb_in_slice` = 0, тобто ue(v) з першим бітом 1.
+            NalCodec::H264 if self.is_vcl(t) => nal.get(1).is_some_and(|b| b & 0x80 != 0),
+            NalCodec::H264 => matches!(t, 6..=9 | 14..=18),
+            NalCodec::H265 if self.is_vcl(t) => nal.get(2).is_some_and(|b| b & 0x80 != 0),
+            NalCodec::H265 => matches!(t, 32..=35 | 39 | 41..=44 | 48..=55),
+        }
+    }
+}
+
+/// NAL без стартового коду з міткою часу 90 кГц.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NalUnit {
     pub data: Vec<u8>,
     pub ts: u64,
+    pub codec: NalCodec,
 }
 
 /// Відкритий елементарний потік.
@@ -57,29 +106,6 @@ impl fmt::Debug for NalInput {
     }
 }
 
-/// Тип NAL H.265.
-pub fn nal_type(nal: &[u8]) -> Option<u8> {
-    nal.first().map(|b| (b >> 1) & 0x3F)
-}
-
-fn is_vcl(t: u8) -> bool {
-    t < 32
-}
-
-/// Кадр з випадковим доступом (IRAP: BLA, IDR, CRA і зарезервовані 22–23).
-fn is_irap(t: u8) -> bool {
-    (16..=23).contains(&t)
-}
-
-/// NAL, що починає новий кадр, якщо в поточному вже є частина кадру.
-fn starts_au(nal: &[u8]) -> bool {
-    match nal_type(nal) {
-        Some(t) if is_vcl(t) => nal.get(2).is_some_and(|b| b & 0x80 != 0),
-        Some(t) => matches!(t, 32..=35 | 39 | 41..=44 | 48..=55),
-        None => false,
-    }
-}
-
 /// Кадр у форматі Annex B (зі стартовими кодами).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccessUnit {
@@ -105,21 +131,22 @@ pub struct AuAssembler {
 impl AuAssembler {
     /// Додати NAL; повертає попередній кадр, якщо цей NAL почав новий.
     pub fn push(&mut self, nal: &NalUnit) -> Option<AccessUnit> {
-        let t = nal_type(&nal.data)?;
-        let done = if self.has_vcl && starts_au(&nal.data) {
+        let c = nal.codec;
+        let t = c.nal_type(&nal.data)?;
+        let done = if self.has_vcl && c.starts_au(&nal.data) {
             self.flush()
         } else {
             None
         };
         if self.data.is_empty() {
-            self.began = starts_au(&nal.data);
+            self.began = c.starts_au(&nal.data);
         }
-        if is_vcl(t) {
+        if c.is_vcl(t) {
             if !self.has_vcl {
                 self.ts = Some(nal.ts);
             }
             self.has_vcl = true;
-            self.key |= is_irap(t);
+            self.key |= c.is_key(t);
         }
         self.ts.get_or_insert(nal.ts);
         self.data.extend_from_slice(&[0, 0, 0, 1]);
@@ -147,7 +174,55 @@ mod tests {
         NalUnit {
             data: vec![t << 1, 0x01, if first_slice { 0x80 } else { 0x00 }, 0xAB],
             ts,
+            codec: NalCodec::H265,
         }
+    }
+
+    fn nal264(t: u8, first_slice: bool, ts: u64) -> NalUnit {
+        NalUnit {
+            data: vec![0x60 | t, if first_slice { 0x88 } else { 0x08 }, 0xAB],
+            ts,
+            codec: NalCodec::H264,
+        }
+    }
+
+    #[test]
+    fn groups_h264_nals_into_access_units() {
+        let mut a = AuAssembler::default();
+        let mut out = Vec::new();
+        for n in [
+            nal264(9, false, 0), // AUD
+            nal264(7, false, 0), // SPS
+            nal264(8, false, 0), // PPS
+            nal264(6, false, 0), // SEI
+            nal264(5, true, 3600),
+            nal264(5, false, 3600), // другий зріз того самого кадру
+            nal264(1, true, 7200),
+            nal264(6, false, 10800), // SEI після зрізу — новий кадр
+            nal264(1, true, 10800),
+        ] {
+            out.extend(a.push(&n));
+        }
+        out.extend(a.flush());
+        assert_eq!(out.len(), 3);
+        assert!(out[0].key && !out[1].key && !out[2].key);
+        assert_eq!(
+            out.iter().map(|a| a.ts).collect::<Vec<_>>(),
+            vec![3600, 7200, 10800]
+        );
+        assert!(out[0].data.starts_with(&[0, 0, 0, 1, 0x69]));
+        assert_eq!(
+            out[0]
+                .data
+                .windows(4)
+                .filter(|w| w == &[0, 0, 0, 1])
+                .count(),
+            6
+        );
+        // Потік почався з середини IDR: кадр не ключовий.
+        let mut a = AuAssembler::default();
+        a.push(&nal264(5, false, 0));
+        assert!(!a.push(&nal264(7, false, 3600)).unwrap().key);
     }
 
     #[test]
@@ -202,7 +277,8 @@ mod tests {
         assert_eq!(
             a.push(&NalUnit {
                 data: vec![],
-                ts: 0
+                ts: 0,
+                codec: NalCodec::H265,
             }),
             None
         );

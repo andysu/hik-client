@@ -28,7 +28,7 @@ use crate::convert::Converter;
 use crate::error::{Stage, StreamError};
 use crate::frame::Frame;
 use crate::hw;
-use crate::nal::{AuAssembler, NalInput, NalRange};
+use crate::nal::{AuAssembler, NalCodec, NalInput, NalRange};
 use crate::slot::FrameSlot;
 
 /// Налаштування джерела.
@@ -1022,9 +1022,9 @@ impl Run<'_> {
         }
     }
 
-    /// Сеанс елементарного потоку H.265: відкрити, збирати NAL у кадри, декодувати.
-    /// Кадр без контейнера: розмір відомий лише з першого декодованого кадру, тож
-    /// `Opened` надсилається перед ним.
+    /// Сеанс елементарного потоку H.265 або H.264: відкрити, збирати NAL у кадри,
+    /// декодувати. Декодер обирається за кодеком першого NAL. Кадр без контейнера: розмір
+    /// відомий лише з першого декодованого кадру, тож `Opened` надсилається перед ним.
     ///
     /// Архів: сеанс відкривається з `start_ms`; перемотка — новий сеанс з нового часу,
     /// пауза закриває потік, продовження відкриває знову з позиції.
@@ -1037,7 +1037,6 @@ impl Run<'_> {
         mut archive: Option<&mut ArchiveState>,
     ) -> Result<End, StreamError> {
         let cfg = self.config;
-        let fail = |stage, e: &ffmpeg::Error| StreamError::classify(stage, e, cfg.timeout);
         // Відкриття (запити до хмари, з'єднання з ретранслятором) перервати не можна, тож
         // воно йде в окремому потоці: зупинка джерела не чекає на нього, результат
         // запізнілого відкриття відкидається.
@@ -1068,23 +1067,10 @@ impl Run<'_> {
         if self.stopped() {
             return Ok(End::Stopped);
         }
-        let codec = ffmpeg::decoder::find(ffmpeg::codec::Id::HEVC)
-            .ok_or_else(|| StreamError::Format("FFmpeg зібрано без декодера H.265".into()))?;
-        let mut codec_ctx = ffmpeg::codec::context::Context::new_with_codec(codec);
-        if cfg.threads > 1 {
-            codec_ctx.set_threading(ffmpeg::threading::Config {
-                kind: ffmpeg::threading::Type::Frame,
-                count: cfg.threads,
-            });
-        }
-        let hw = cfg
-            .hwaccel
-            .as_deref()
-            .and_then(|wanted| hw::attach(&mut codec_ctx, wanted).ok());
-        let mut decoder = codec_ctx
-            .decoder()
-            .video()
-            .map_err(|e| fail(Stage::Open, &e))?;
+        // Декодер — за кодеком першого NAL.
+        let mut decoder: Option<(ffmpeg::decoder::Video, NalCodec)> = None;
+        let mut codec_name = String::new();
+        let mut hw: Option<hw::HwDecode> = None;
         let time_base = ffmpeg::Rational::new(1, 90_000);
         // Архів: годинник від часу старту сеансу, кінець періоду.
         let end_ms = archive.as_deref().map(|a| a.archive.end.seconds() * 1000);
@@ -1168,6 +1154,17 @@ impl Run<'_> {
             self.stats
                 .bytes
                 .fetch_add(nal.data.len() as u64, Ordering::Relaxed);
+            let decoder = match &mut decoder {
+                Some((d, c)) if *c == nal.codec => d,
+                // Кодек змінився (налаштування пристрою під час перегляду): новий сеанс.
+                Some(_) => return Err(StreamError::Server("кодек потоку змінився".into())),
+                slot @ None => {
+                    let (d, name, h) = open_nal_decoder(nal.codec, cfg)?;
+                    codec_name = name;
+                    hw = h;
+                    &mut slot.insert((d, nal.codec)).0
+                }
+            };
             let Some(au) = assembler.push(&nal) else {
                 continue;
             };
@@ -1197,7 +1194,7 @@ impl Run<'_> {
                             events(SourceEvent::Opened(StreamInfo {
                                 width: frame.width(),
                                 height: frame.height(),
-                                codec: codec.name().to_string(),
+                                codec: codec_name.clone(),
                                 hw_device: hw.as_ref().map(|h| h.device.clone()),
                             }));
                         }
@@ -1390,6 +1387,36 @@ enum Paused {
     /// Відкрити знову: з часу `Seek` або з поточної позиції.
     Reopen(Option<RecTime>),
     Stopped,
+}
+
+/// Декодер елементарного потоку: назва кодека для `Opened` і апаратний пристрій, якщо
+/// вдалося його підключити.
+fn open_nal_decoder(
+    codec: NalCodec,
+    cfg: &SourceConfig,
+) -> Result<(ffmpeg::decoder::Video, String, Option<hw::HwDecode>), StreamError> {
+    let (id, label) = match codec {
+        NalCodec::H264 => (ffmpeg::codec::Id::H264, "H.264"),
+        NalCodec::H265 => (ffmpeg::codec::Id::HEVC, "H.265"),
+    };
+    let found = ffmpeg::decoder::find(id)
+        .ok_or_else(|| StreamError::Format(format!("FFmpeg зібрано без декодера {label}")))?;
+    let mut ctx = ffmpeg::codec::context::Context::new_with_codec(found);
+    if cfg.threads > 1 {
+        ctx.set_threading(ffmpeg::threading::Config {
+            kind: ffmpeg::threading::Type::Frame,
+            count: cfg.threads,
+        });
+    }
+    let hw = cfg
+        .hwaccel
+        .as_deref()
+        .and_then(|wanted| hw::attach(&mut ctx, wanted).ok());
+    let decoder = ctx
+        .decoder()
+        .video()
+        .map_err(|e| StreamError::classify(Stage::Open, &e, cfg.timeout))?;
+    Ok((decoder, found.name().to_string(), hw))
 }
 
 /// Час у межах періоду архіву, мс.

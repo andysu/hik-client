@@ -7,12 +7,12 @@
 mod client;
 mod device;
 mod error;
-pub mod hevc;
 pub mod ps;
 pub mod records;
 pub mod relay;
 mod shape;
 pub mod sync;
+pub mod video;
 pub mod vtm;
 
 pub use client::{

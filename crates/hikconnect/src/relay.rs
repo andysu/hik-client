@@ -4,7 +4,7 @@
 //! Для реєстратора за NAT відео доступне лише через ретранслятор. [`Relay`] тримає сесію
 //! акаунта (оновлює прострочену), кеш ресурсів VTM і запас одноразових токенів VTDU.
 //! [`RelayStream`] — один відкритий потік: живий (RTP з H.265) або архів (MPEG-PS); він
-//! надсилає keepalive, перевіряє код перевірки на першому зашифрованому VPS і віддає
+//! надсилає keepalive, перевіряє код перевірки на першому зашифрованому наборі параметрів (VPS або SPS) і віддає
 //! розшифровані NAL з мітками часу 90 кГц.
 
 use std::collections::VecDeque;
@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 
 use crate::records::{self, Record};
 use crate::vtm::{self, Conn, LiveUrl, channel, code};
-use crate::{Client, HikConnectError, Session, hevc, ps};
+use crate::{Client, HikConnectError, Session, ps, video};
 
 /// Тип клієнта в адресі потоку (як у застосунку Hik-Connect для ПК).
 pub const CLIENT_TYPE: u32 = 55;
@@ -180,9 +180,9 @@ impl RelayError {
     }
 }
 
-// ---------- перевірка першого VPS ----------
+// ---------- перевірка першого набору параметрів ----------
 
-/// Що показав перший VPS потоку.
+/// Що показав перший набір параметрів потоку (VPS H.265 або SPS H.264).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// Відео зашифроване, код перевірки його розшифровує.
@@ -195,23 +195,9 @@ pub enum Verdict {
     NotEncrypted,
 }
 
-/// Перевірити код на першому VPS. `flagged` — позначка шифрування з потоку (розширення
-/// RTP або `PES_scrambling_control`).
-pub fn classify_vps(nal: &[u8], flagged: bool, code: Option<&str>) -> Verdict {
-    if !flagged {
-        return Verdict::NotEncrypted;
-    }
-    let Some(code) = code.map(str::trim).filter(|c| !c.is_empty()) else {
-        return Verdict::NeedCode;
-    };
-    let mut probe = nal.to_vec();
-    hevc::Decryptor::new(&hevc::key_from_str(code)).decrypt_nal(&mut probe);
-    if hevc::vps_looks_valid(&probe) {
-        Verdict::CodeOk
-    } else {
-        Verdict::CodeWrong
-    }
-}
+/// Скільки збігів заголовка ([`video::KeyCheck::Likely`]) поспіль вважати перевіркою коду,
+/// коли набір параметрів закороткий для перевірки: з чужим кодом — раз на 65 536.
+const LIKELY_NEEDED: u8 = 2;
 
 // ---------- потік ----------
 
@@ -243,17 +229,18 @@ impl Unwrap {
     }
 }
 
-/// NAL H.265 з потоку ретранслятора: розшифрований, без стартового коду.
+/// NAL з потоку ретранслятора: розшифрований, без стартового коду.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Nal {
     pub data: Vec<u8>,
     /// Мітка часу, 90 кГц, без переповнення (RTP для живого потоку, PTS для архіву).
     pub ts: u64,
+    pub codec: video::Codec,
 }
 
 impl Nal {
     pub fn nal_type(&self) -> Option<u8> {
-        hevc::nal_type(&self.data)
+        self.codec.nal_type(&self.data)
     }
 }
 
@@ -273,11 +260,16 @@ pub struct StreamStats {
 pub struct RelayStream<S = TcpStream> {
     conn: Conn<S>,
     ssn: String,
-    code: Option<String>,
-    decryptor: Option<hevc::Decryptor>,
-    /// Позначка шифрування першого VPS; `None` — VPS ще не було.
+    decryptor: Option<video::Decryptor>,
+    /// Кодек за першим набором параметрів; `None` — його ще не було.
+    codec: Option<video::Codec>,
+    /// Позначка шифрування першого набору параметрів; `None` — його ще не було.
     encrypted: Option<bool>,
-    depack: hevc::Depacketizer,
+    /// Код перевірено на розшифрованому NAL (для незашифрованого потоку — завжди).
+    code_checked: bool,
+    /// Збігів заголовка поспіль, поки код не перевірено.
+    likely: u8,
+    depack: video::Depacketizer,
     demux: ps::PsDemuxer,
     splitter: ps::NalSplitter<(bool, u64)>,
     is_ps: Option<bool>,
@@ -314,19 +306,18 @@ impl RelayStream<TcpStream> {
 impl<S: Read + Write> RelayStream<S> {
     /// Потік над уже відкритим з'єднанням; `ssn` — сеанс потоку для keepalive.
     pub fn new(conn: Conn<S>, ssn: String, code: Option<&str>) -> Self {
-        let code = code
-            .map(str::trim)
-            .filter(|c| !c.is_empty())
-            .map(str::to_owned);
         Self {
             conn,
             ssn,
             decryptor: code
-                .as_deref()
-                .map(|c| hevc::Decryptor::new(&hevc::key_from_str(c))),
-            code,
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| video::Decryptor::new(&video::key_from_str(c))),
+            codec: None,
             encrypted: None,
-            depack: hevc::Depacketizer::new(),
+            code_checked: false,
+            likely: 0,
+            depack: video::Depacketizer::new(),
             demux: ps::PsDemuxer::new(),
             splitter: ps::NalSplitter::new(),
             is_ps: None,
@@ -340,9 +331,21 @@ impl<S: Read + Write> RelayStream<S> {
         }
     }
 
-    /// Чи зашифроване відео (за першим VPS); `None` — VPS ще не прийшов.
+    /// Чи зашифроване відео (за першим набором параметрів); `None` — він ще не прийшов.
     pub fn encrypted(&self) -> Option<bool> {
         self.encrypted
+    }
+
+    /// Кодек потоку; `None` — першого набору параметрів ще не було.
+    pub fn codec(&self) -> Option<video::Codec> {
+        self.codec
+    }
+
+    /// Чи перевірено код на розшифрованому відео. Для незашифрованого потоку — так, щойно
+    /// прийшов перший набір параметрів. Набір параметрів, коротший за блок AES, нічого не
+    /// показує, тоді код перевіряється на наступних зашифрованих NAL.
+    pub fn code_checked(&self) -> bool {
+        self.code_checked
     }
 
     /// Чи потік — MPEG-PS (архів); `None` — ще не відомо.
@@ -358,9 +361,10 @@ impl<S: Read + Write> RelayStream<S> {
     }
 
     /// Наступний NAL. `Ok(None)` — до `until` нічого не прийшло, потік живий: можна
-    /// викликати знову. NAL до першого VPS пропускаються (декодер почне з нього).
-    /// Зашифрований VPS без коду — [`RelayError::NeedCode`], з чужим кодом —
-    /// [`RelayError::WrongCode`].
+    /// викликати знову. NAL до першого набору параметрів (VPS H.265, SPS H.264)
+    /// пропускаються: декодер почне з нього. Зашифроване відео без коду —
+    /// [`RelayError::NeedCode`], з чужим кодом — [`RelayError::WrongCode`] на першому NAL,
+    /// де є що перевірити (до цього NAL з чужим кодом у чергу не потрапляє).
     pub fn next_nal(&mut self, until: Instant) -> Result<Option<Nal>, RelayError> {
         loop {
             if let Some(n) = self.queue.pop_front() {
@@ -418,10 +422,10 @@ impl<S: Read + Write> RelayStream<S> {
                 );
             }
         } else {
-            let Some(r) = hevc::parse_rtp(&p.body) else {
+            let Some(r) = video::parse_rtp(&p.body) else {
                 return Ok(());
             };
-            if r.payload_type != hevc::PT_VIDEO {
+            if r.payload_type != video::PT_VIDEO {
                 return Ok(());
             }
             let ts = self.rtp_ts.push(u64::from(r.timestamp), 32);
@@ -431,26 +435,45 @@ impl<S: Read + Write> RelayStream<S> {
                 });
         }
         for (mut data, flagged, ts) in raw {
+            // Кодек: з розбору RTP або (MPEG-PS) за першим набором параметрів.
+            let Some(codec) = self
+                .codec
+                .or_else(|| self.depack.codec())
+                .or_else(|| video::detect_codec(&data))
+            else {
+                continue;
+            };
             if self.encrypted.is_none() {
-                if hevc::nal_type(&data) != Some(32) {
+                if codec.nal_type(&data) != Some(codec.first_param_set()) {
                     continue;
                 }
-                match classify_vps(&data, flagged, self.code.as_deref()) {
-                    Verdict::NeedCode => return Err(RelayError::NeedCode),
-                    Verdict::CodeWrong => return Err(RelayError::WrongCode),
-                    Verdict::CodeOk | Verdict::NotEncrypted => {}
-                }
+                self.codec = Some(codec);
                 self.encrypted = Some(flagged);
+                self.code_checked = !flagged;
             }
             if flagged {
                 let Some(d) = &self.decryptor else {
                     return Err(RelayError::NeedCode);
                 };
-                d.decrypt_nal(&mut data);
+                if !self.code_checked {
+                    match d.check_key(codec, &data) {
+                        video::KeyCheck::Valid => self.code_checked = true,
+                        video::KeyCheck::Likely => {
+                            self.likely += 1;
+                            self.code_checked = self.likely >= LIKELY_NEEDED;
+                        }
+                        video::KeyCheck::Wrong => return Err(RelayError::WrongCode),
+                        video::KeyCheck::Unknown => {}
+                    }
+                }
+                d.decrypt_nal(codec, &mut data);
                 self.stats.decrypted += 1;
             }
+            if data.is_empty() {
+                continue;
+            }
             self.stats.nals += 1;
-            self.queue.push_back(Nal { data, ts });
+            self.queue.push_back(Nal { data, ts, codec });
         }
         Ok(())
     }
@@ -740,11 +763,11 @@ impl Relay {
 /// Результат перевірки через ретранслятор.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CheckResult {
-    /// Потік відкрито, перший VPS отримано.
+    /// Потік відкрито, перший набір параметрів (VPS або SPS) отримано.
     Video { channel: u32, verdict: Verdict },
     /// Ретранслятор відмовив (код `result` з `StreamInfoRsp`).
     Refused { channel: u32, code: u64 },
-    /// Потік відкрито, але VPS не прийшов за відведений час.
+    /// Потік відкрито, але набір параметрів не прийшов за відведений час.
     NoVideo { channel: u32 },
     /// У ресурсах ретранслятора немає каналів цього пристрою.
     NoChannels,
@@ -802,7 +825,7 @@ impl CheckResult {
 pub struct CheckOptions {
     /// Очікування з'єднання і відповіді сервера.
     pub timeout: Duration,
-    /// Скільки чекати першого VPS після відкриття потоку.
+    /// Скільки чекати першого набору параметрів після відкриття потоку.
     pub wait: Duration,
     /// Скільки каналів пробувати, якщо попередні порожні (код 5456).
     pub max_channels: usize,
@@ -818,25 +841,29 @@ impl Default for CheckOptions {
     }
 }
 
-/// Висновок за першим VPS потоку; `None` — VPS не прийшов до `until`.
-fn first_vps_verdict<S: Read + Write>(
+/// Висновок за початком відео: незашифроване — за першим набором параметрів, зашифроване —
+/// коли код перевірено ([`RelayStream::code_checked`]). `None` — до `until` висновку немає.
+fn first_param_set_verdict<S: Read + Write>(
     stream: &mut RelayStream<S>,
     until: Instant,
 ) -> Result<Option<Verdict>, RelayError> {
-    match stream.next_nal(until) {
-        Ok(Some(_)) => Ok(Some(if stream.encrypted() == Some(true) {
-            Verdict::CodeOk
-        } else {
-            Verdict::NotEncrypted
-        })),
-        Ok(None) => Ok(None),
-        Err(RelayError::NeedCode) => Ok(Some(Verdict::NeedCode)),
-        Err(RelayError::WrongCode) => Ok(Some(Verdict::CodeWrong)),
-        Err(e) => Err(e),
+    loop {
+        match stream.next_nal(until) {
+            Ok(Some(_)) if stream.encrypted() == Some(false) => {
+                return Ok(Some(Verdict::NotEncrypted));
+            }
+            Ok(Some(_)) if stream.code_checked() => return Ok(Some(Verdict::CodeOk)),
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(None),
+            Err(RelayError::NeedCode) => return Ok(Some(Verdict::NeedCode)),
+            Err(RelayError::WrongCode) => return Ok(Some(Verdict::CodeWrong)),
+            Err(e) => return Err(e),
+        }
     }
 }
 
-/// Перевірити пристрій через ретранслятор: субпотік першого каналу з відео і перший VPS.
+/// Перевірити пристрій через ретранслятор: субпотік першого каналу з відео і перший набір
+/// параметрів.
 /// `code` — код перевірки (ключ шифрування відео), якщо є. Помилка
 /// `Api(SessionExpired)` означає, що сесію не вдалося оновити: потрібен новий вхід.
 pub fn check(
@@ -873,7 +900,7 @@ pub fn check(
             Err(e) => return Err(e),
         };
         return Ok(
-            match first_vps_verdict(&mut stream, Instant::now() + opts.wait)? {
+            match first_param_set_verdict(&mut stream, Instant::now() + opts.wait)? {
                 Some(verdict) => CheckResult::Video {
                     channel: ch.channel,
                     verdict,
@@ -910,9 +937,9 @@ mod tests {
     /// Зашифрувати NAL так, як це робить реєстратор (AES-128-ECB тіла після заголовка).
     fn encrypt(nal: &[u8], code: &str) -> Vec<u8> {
         let mut out = nal.to_vec();
-        let cipher = aes::Aes128::new(&Array::from(hevc::key_from_str(code)));
+        let cipher = aes::Aes128::new(&Array::from(video::key_from_str(code)));
         let body = &mut out[2..];
-        let n = body.len().min(hevc::ENCRYPTED_PREFIX);
+        let n = body.len().min(video::ENCRYPTED_PREFIX);
         for chunk in body[..n].as_chunks_mut::<16>().0 {
             let mut block = Array::from(*chunk);
             cipher.encrypt_block(&mut block);
@@ -922,7 +949,7 @@ mod tests {
     }
 
     fn rtp(seq: u16, ts: u32, encrypted: bool, nal: &[u8]) -> Vec<u8> {
-        let mut p = vec![0x80 | if encrypted { 0x10 } else { 0 }, hevc::PT_VIDEO];
+        let mut p = vec![0x80 | if encrypted { 0x10 } else { 0 }, video::PT_VIDEO];
         p.extend_from_slice(&seq.to_be_bytes());
         p.extend_from_slice(&ts.to_be_bytes());
         p.extend_from_slice(&[0x55, 0x66, 0x77, 0x88]);
@@ -934,20 +961,51 @@ mod tests {
     }
 
     #[test]
-    fn verdict_by_code() {
+    fn key_check_by_code() {
         let plain = vps();
         let enc = encrypt(&plain, "ABCDEF");
         let mut back = enc.clone();
-        hevc::Decryptor::new(&hevc::key_from_str("ABCDEF")).decrypt_nal(&mut back);
+        video::Decryptor::new(&video::key_from_str("ABCDEF"))
+            .decrypt_nal(video::Codec::H265, &mut back);
         assert_eq!(back, plain);
-        assert_eq!(classify_vps(&enc, true, Some(" ABCDEF ")), Verdict::CodeOk);
-        assert_eq!(classify_vps(&enc, true, Some("QWERTY")), Verdict::CodeWrong);
-        assert_eq!(classify_vps(&enc, true, None), Verdict::NeedCode);
-        assert_eq!(classify_vps(&enc, true, Some("  ")), Verdict::NeedCode);
-        assert_eq!(
-            classify_vps(&plain, false, Some("x")),
-            Verdict::NotEncrypted
-        );
+        let check = |code: &str, codec, nal: &[u8]| {
+            video::Decryptor::new(&video::key_from_str(code)).check_key(codec, nal)
+        };
+        use video::Codec::{H264, H265};
+        use video::KeyCheck::{Valid, Wrong};
+        assert_eq!(check("ABCDEF", H265, &enc), Valid);
+        assert_eq!(check("QWERTY", H265, &enc), Wrong);
+        // H.264: SPS з відкритою копією заголовка.
+        let sps = encrypt_h264(&sps264(), "ABCDEF");
+        assert_eq!(check("ABCDEF", H264, &sps), Valid);
+        assert_eq!(check("QWERTY", H264, &sps), Wrong);
+    }
+
+    /// SPS H.264 (Main, рівень 3.1) з тілом понад 16 байт.
+    fn sps264() -> Vec<u8> {
+        let mut v = vec![0x67, 77, 0x40, 31];
+        v.extend((0..40).map(|i| (i * 5 + 3) as u8));
+        v
+    }
+
+    fn idr264() -> Vec<u8> {
+        let mut v = vec![0x65, 0x88, 0x84];
+        v.extend((0..60).map(|i| (i * 11 + 2) as u8));
+        v
+    }
+
+    /// Зашифрувати NAL H.264 так, як це робить реєстратор: відкрита копія заголовка і
+    /// AES-128-ECB усього NAL разом із заголовком.
+    fn encrypt_h264(nal: &[u8], code: &str) -> Vec<u8> {
+        let mut body = nal.to_vec();
+        let cipher = aes::Aes128::new(&Array::from(video::key_from_str(code)));
+        let n = body.len().min(video::ENCRYPTED_PREFIX);
+        for chunk in body[..n].as_chunks_mut::<16>().0 {
+            let mut block = Array::from(*chunk);
+            cipher.encrypt_block(&mut block);
+            *chunk = block.into();
+        }
+        [vec![nal[0]], body].concat()
     }
 
     #[test]
@@ -1102,6 +1160,78 @@ mod tests {
         let st = s.stats();
         assert_eq!((st.packets, st.nals, st.decrypted), (4, 3, 2));
         assert_eq!(s.is_ps(), Some(false));
+        assert_eq!(s.codec(), Some(video::Codec::H265));
+    }
+
+    #[test]
+    fn stream_decrypts_h264_from_first_sps() {
+        let code = "ABCDEF";
+        let idr = encrypt_h264(&idr264(), code);
+        // IDR фрагментами FU-A: FU-індикатор (NRI 3, тип 28) і FU-заголовки.
+        let (a, b) = idr[1..].split_at(30);
+        let list = [
+            // До першого SPS — пропускається.
+            (channel::STREAM, rtp(1, 100, false, &[0x41, 0x9a, 0xAA])),
+            (
+                channel::STREAM,
+                rtp(2, 3600, true, &encrypt_h264(&sps264(), code)),
+            ),
+            // PPS коротший за блок: шифротекст відкритий.
+            (
+                channel::STREAM,
+                rtp(
+                    3,
+                    3600,
+                    true,
+                    &encrypt_h264(&[0x68, 0xee, 0x3c, 0x80], code),
+                ),
+            ),
+            (
+                channel::STREAM,
+                rtp(4, 3600, true, &[&[0x7c, 0x85][..], a].concat()),
+            ),
+            (
+                channel::STREAM,
+                rtp(5, 3600, false, &[&[0x7c, 0x45][..], b].concat()),
+            ),
+            (channel::STREAM, rtp(6, 7200, false, &[0x41, 0x9a, 0xBB])),
+        ];
+        let mut s = mem_stream(&list, Some(code));
+        let first = s.next_nal(soon()).unwrap().unwrap();
+        assert_eq!((first.data, first.ts), (sps264(), 3600));
+        assert_eq!(first.codec, video::Codec::H264);
+        assert_eq!(s.codec(), Some(video::Codec::H264));
+        assert_eq!(s.encrypted(), Some(true));
+        assert_eq!(
+            s.next_nal(soon()).unwrap().unwrap().data,
+            vec![0x68, 0xee, 0x3c, 0x80]
+        );
+        let i = s.next_nal(soon()).unwrap().unwrap();
+        assert_eq!((i.nal_type(), i.data), (Some(5), idr264()));
+        assert_eq!(
+            s.next_nal(soon()).unwrap().unwrap().data,
+            vec![0x41, 0x9a, 0xBB]
+        );
+        assert_eq!(s.stats().decrypted, 3);
+        // Чужий код і без коду — на першому SPS.
+        let list = [(
+            channel::STREAM,
+            rtp(1, 0, true, &encrypt_h264(&sps264(), code)),
+        )];
+        assert_eq!(
+            mem_stream(&list, Some("QWERTY")).next_nal(soon()),
+            Err(RelayError::WrongCode)
+        );
+        assert_eq!(
+            mem_stream(&list, None).next_nal(soon()),
+            Err(RelayError::NeedCode)
+        );
+        assert!(mem_stream(&list, Some(code)).next_nal(soon()).is_ok());
+        // Без шифрування.
+        let list = [(channel::STREAM, rtp(1, 0, false, &sps264()))];
+        let mut s = mem_stream(&list, None);
+        assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, sps264());
+        assert_eq!(s.encrypted(), Some(false));
     }
 
     #[test]
@@ -1116,6 +1246,53 @@ mod tests {
         let mut s = mem_stream(&list, None);
         assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, vps());
         assert_eq!(s.encrypted(), Some(false));
+    }
+
+    #[test]
+    fn short_sps_defers_code_check_to_next_encrypted_nals() {
+        let code = "ABCDEF";
+        // SPS без VUI: шифротекст коротший за блок, тобто відкритий.
+        let short_sps = [
+            0x67, 77, 0x40, 30, 0x95, 0xa8, 0x2d, 0x0f, 0x69, 0xb8, 0x08, 0x08,
+        ];
+        let p = |seq, nal: &[u8], enc| (channel::STREAM, rtp(seq, 0, enc, nal));
+        let list = [
+            p(1, &encrypt_h264(&short_sps, code), true),
+            p(2, &encrypt_h264(&idr264(), code), true),
+            p(3, &encrypt_h264(&idr264(), code), true),
+        ];
+        // Чужий код: SPS пройшов, але перший довгий NAL — помилка, у черзі лише SPS.
+        let mut s = mem_stream(&list, Some("QWERTY"));
+        assert_eq!(
+            s.next_nal(soon()).unwrap().unwrap().data,
+            short_sps.to_vec()
+        );
+        assert!(!s.code_checked());
+        assert_eq!(s.next_nal(soon()), Err(RelayError::WrongCode));
+        assert_eq!(
+            first_param_set_verdict(&mut mem_stream(&list, Some("QWERTY")), soon()),
+            Ok(Some(Verdict::CodeWrong))
+        );
+        // Правильний код: перевірено після двох збігів заголовка.
+        let mut s = mem_stream(&list, Some(code));
+        assert_eq!(
+            s.next_nal(soon()).unwrap().unwrap().data,
+            short_sps.to_vec()
+        );
+        assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, idr264());
+        assert!(!s.code_checked());
+        assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, idr264());
+        assert!(s.code_checked());
+        assert_eq!(
+            first_param_set_verdict(&mut mem_stream(&list, Some(code)), soon()),
+            Ok(Some(Verdict::CodeOk))
+        );
+        // Лише короткий SPS — висновку немає (не «код підійшов»).
+        let list = [p(1, &encrypt_h264(&short_sps, code), true)];
+        assert_eq!(
+            first_param_set_verdict(&mut mem_stream(&list, Some("QWERTY")), soon()),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -1185,6 +1362,40 @@ mod tests {
         assert_eq!((b.data, b.ts), (vec![0x02, 0x01, 0xAA], 12600));
         assert_eq!(s.is_ps(), Some(true));
         assert_eq!(s.encrypted(), Some(true));
+        assert_eq!(s.codec(), Some(video::Codec::H265));
+
+        // H.264 у MPEG-PS: та сама схема, що й у RTP (вживу не перевірено: архів
+        // ретранслятор віддає з основного потоку, а він на пристроях — H.265).
+        let list = [
+            (
+                channel::STREAM,
+                with(pes(
+                    &[&start[..], &encrypt_h264(&sps264(), "ABCDEF")].concat(),
+                    9000,
+                    true,
+                )),
+            ),
+            (
+                channel::STREAM,
+                with(pes(
+                    &[&start[..], &encrypt_h264(&idr264(), "ABCDEF")].concat(),
+                    9000,
+                    true,
+                )),
+            ),
+            (
+                channel::STREAM,
+                with(pes(
+                    &[&start[..], &[0x41, 0x9a, 0xBB]].concat(),
+                    12600,
+                    false,
+                )),
+            ),
+        ];
+        let mut s = mem_stream(&list, Some("ABCDEF"));
+        assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, sps264());
+        assert_eq!(s.next_nal(soon()).unwrap().unwrap().data, idr264());
+        assert_eq!(s.codec(), Some(video::Codec::H264));
     }
 
     /// Тестовий сервер VTM: приймає `StreamInfoReq`, відповідає `rsp`, надсилає `media` і
@@ -1265,22 +1476,25 @@ mod tests {
     }
 
     #[test]
-    fn first_vps_verdicts() {
+    fn first_param_set_verdicts() {
         let list = [(channel::STREAM, rtp(1, 0, true, &encrypt(&vps(), "ABCDEF")))];
         let mut s = mem_stream(&list, Some("ABCDEF"));
-        assert_eq!(first_vps_verdict(&mut s, soon()), Ok(Some(Verdict::CodeOk)));
+        assert_eq!(
+            first_param_set_verdict(&mut s, soon()),
+            Ok(Some(Verdict::CodeOk))
+        );
         let mut s = mem_stream(&list, Some("QWERTY"));
         assert_eq!(
-            first_vps_verdict(&mut s, soon()),
+            first_param_set_verdict(&mut s, soon()),
             Ok(Some(Verdict::CodeWrong))
         );
         let mut s = mem_stream(&list, None);
         assert_eq!(
-            first_vps_verdict(&mut s, soon()),
+            first_param_set_verdict(&mut s, soon()),
             Ok(Some(Verdict::NeedCode))
         );
         let mut s = mem_stream(&[], None);
-        assert_eq!(first_vps_verdict(&mut s, soon()), Ok(None));
+        assert_eq!(first_param_set_verdict(&mut s, soon()), Ok(None));
     }
 
     /// Штучний API Hik-Connect: перший запит ресурсів — 401 (сесія прострочена), далі
