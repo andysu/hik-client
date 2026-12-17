@@ -208,7 +208,7 @@ codesign "${SIGN[@]}" "$APP/Contents/MacOS/hikview"
 codesign "${SIGN[@]}" "$APP"
 codesign --verify --deep --strict "$APP"
 # Чим підписано: Identifier, Authority (сертифікат) або Signature=adhoc.
-codesign -dv "$APP" 2>&1 | grep -E '^(Identifier|Authority|Signature)=' | sed 's/^/  /' || true
+codesign -dvv "$APP" 2>&1 | grep -E '^(Identifier|Authority|Signature)=' | sed 's/^/  /' || true
 
 echo "== перевірка запуску"
 "$APP/Contents/MacOS/hikview" --help >/dev/null
