@@ -96,12 +96,12 @@ CNF
 
 # Сертифікат — до збірки, щоб не чекати її марно.
 if [ -n "$SIGN_ID" ] && ! identity_found "$SIGN_ID"; then
-  echo "Сертифіката для підпису коду «$SIGN_ID» у Keychain немає."
+  echo "Сертифіката для підпису коду «${SIGN_ID}» у Keychain немає."
   echo "Без нього пакет підписується ad-hoc, і Keychain питатиме пароль входу після кожного"
   echo "перезбирання. Власний сертифікат (самопідписаний, на 10 років, лише для цього Mac)"
   echo "створюється один раз і імпортується у Keychain входу."
-  if ask "Створити сертифікат «$SIGN_ID»?" && create_identity "$SIGN_ID"; then
-    echo "Сертифікат «$SIGN_ID» створено."
+  if ask "Створити сертифікат «${SIGN_ID}»?" && create_identity "$SIGN_ID"; then
+    echo "Сертифікат «${SIGN_ID}» створено."
   else
     echo "Сертифікат не створено: підпис ad-hoc."
     SIGN_ID=""
@@ -193,7 +193,7 @@ if ! file "$APP/Contents/MacOS/hikview" | grep -q 'Mach-O'; then
 fi
 
 if [ -n "$SIGN_ID" ]; then
-  echo "== підпис сертифікатом «$SIGN_ID»"
+  echo "== підпис сертифікатом «${SIGN_ID}»"
   # Без мітки часу: її сервер — лише для сертифікатів Apple, і вона потребує мережі.
   # Перший підпис macOS може спитати дозвіл codesign на ключ — «Always Allow».
   SIGN=(--force --timestamp=none --sign "$SIGN_ID")
