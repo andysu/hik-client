@@ -2,13 +2,16 @@
 //! декодування, слот останнього кадру.
 
 pub mod backoff;
+pub mod clip;
 pub mod convert;
 pub mod error;
 pub mod frame;
 pub mod hw;
+pub mod jpeg;
 pub mod nal;
 pub mod slot;
 pub mod source;
+pub mod step;
 
 pub use backoff::Backoff;
 pub use convert::{ConvertError, Converter};
@@ -19,6 +22,7 @@ pub use slot::{FrameSlot, Stamped};
 pub use source::{
     Archive, Control, Source, SourceConfig, SourceEvent, SourceStats, Speed, StreamInfo,
 };
+pub use step::Step;
 
 /// Ініціалізувати FFmpeg один раз на процес і залишити в журналі FFmpeg лише помилки
 /// (Hikvision на початку кожного потоку дає попередження `PPS id out of range`).

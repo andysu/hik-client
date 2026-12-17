@@ -31,6 +31,17 @@ pub struct Found {
     pub took: Duration,
     /// Список неповний (помилка на пізнішій сторінці, забагато відрізків).
     pub incomplete: Option<String>,
+    /// Файли запису основного потоку (ISAPI) для збереження фрагмента; через Hik-Connect
+    /// порожньо.
+    pub files: Vec<RecFile>,
+}
+
+/// Файл запису на реєстраторі: межі (мс, час реєстратора) і адреса для завантаження.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecFile {
+    pub start: i64,
+    pub end: i64,
+    pub uri: String,
 }
 
 /// З якого часу почати відтворення доби, коли прийде список відрізків.
@@ -250,6 +261,16 @@ pub fn spawn_search(
                     ),
                     took: started.elapsed(),
                     incomplete: found.incomplete.map(|e| e.to_string()),
+                    files: found
+                        .segments
+                        .iter()
+                        .filter(|s| !s.playback_uri.is_empty())
+                        .map(|s| RecFile {
+                            start: s.start.seconds() * 1000,
+                            end: s.end.seconds() * 1000,
+                            uri: s.playback_uri.clone(),
+                        })
+                        .collect(),
                 })
                 .map_err(|e| e.to_string());
             done(result);
@@ -281,6 +302,7 @@ pub fn spawn_relay_search(
                     records: relay_spans(&found.records),
                     took: started.elapsed(),
                     incomplete: found.incomplete,
+                    files: Vec::new(),
                 })
                 .map_err(|e| e.to_string());
             done(result);
@@ -398,6 +420,7 @@ mod relay_tests {
             segments: 2,
             took: Duration::ZERO,
             incomplete: None,
+            files: Vec::new(),
         });
         // Продовження: запис подовжився — з `t`; з'явився наступний — з його початку.
         assert_eq!(a.start_time(Start::Continue(2_000_000)), Some(2_000_000));
@@ -480,6 +503,7 @@ mod tests {
             segments: 2,
             took: Duration::ZERO,
             incomplete: None,
+            files: Vec::new(),
         });
         assert_eq!(v.start_time(Start::First), Some(v.day + 3_600_000));
         assert_eq!(
@@ -508,6 +532,7 @@ mod tests {
             segments: 0,
             took: Duration::ZERO,
             incomplete: None,
+            files: Vec::new(),
         });
         v.records.clear();
         assert_eq!(v.start_time(Start::First), None);
@@ -552,6 +577,7 @@ mod tests {
             segments: 3,
             took: Duration::ZERO,
             incomplete: None,
+            files: Vec::new(),
         });
         assert_eq!(v.search_text(), "записано 1 год 16 хв");
     }

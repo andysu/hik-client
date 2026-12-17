@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use hikview_core::time::RecTime;
 use hikview_stream::{
-    Archive, Control, Frame, FrameSlot, Source, SourceConfig, SourceEvent, Speed,
+    Archive, Control, Frame, FrameSlot, Source, SourceConfig, SourceEvent, Speed, Step,
 };
 
 fn data() -> String {
@@ -240,4 +240,117 @@ fn seek_during_retry_wait_reconnects_at_once() {
         sent.elapsed()
     );
     source.stop();
+}
+
+/// Крок на паузі: дочекатися нового кадру і повернути його час.
+fn step(run: &Run, s: Step) -> i64 {
+    let before = run.frames();
+    run.source.send(Control::Step(s));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while run.frames() == before {
+        assert!(Instant::now() < deadline, "крок {s:?} не дав кадру");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let times = run.times.lock().unwrap();
+    assert_eq!(times.len(), before + 1, "крок {s:?} дав рівно один кадр");
+    *times.last().unwrap()
+}
+
+#[test]
+fn steps_by_frame_and_key_frame_on_pause() {
+    let run = start(60, true);
+    run.source.send(Control::Seek(t0().add_seconds(5)));
+    std::thread::sleep(Duration::from_millis(450));
+    run.source.send(Control::Pause);
+    std::thread::sleep(Duration::from_millis(200));
+    let p = *run.times.lock().unwrap().last().unwrap();
+    assert!(p > ms(5000) && p % 1000 != 0, "позиція {p}");
+    assert_eq!(step(&run, Step::FrameForward), p + 100);
+    assert_eq!(step(&run, Step::FrameBack), p);
+    assert_eq!(step(&run, Step::FrameBack), p - 100);
+    // Ключовий кадр щосекунди: назад — початок поточної секунди, вперед — наступна.
+    let key = (p - 100) / 1000 * 1000;
+    assert_eq!(step(&run, Step::KeyBack), key);
+    assert_eq!(step(&run, Step::KeyForward), key + 1000);
+    assert_eq!(step(&run, Step::KeyBack), key);
+    // Ключовий 5 с — перший у кеші (перемотка його очистила): далі назад — перемоткою.
+    assert_eq!(key, ms(5000));
+    assert_eq!(step(&run, Step::KeyBack), ms(4000));
+    assert!(
+        run.source
+            .stats()
+            .paused
+            .load(std::sync::atomic::Ordering::Relaxed),
+        "після кроку — пауза"
+    );
+    // Продовження — з кадру після показаного.
+    let before = run.frames();
+    run.source.send(Control::Resume);
+    std::thread::sleep(Duration::from_millis(350));
+    let times = run.times.lock().unwrap().clone();
+    assert!(times.len() > before + 1);
+    assert_eq!(times[before], ms(4100));
+    run.source.send(Control::Seek(t0().add_seconds(9)));
+    run.finish(Duration::from_secs(10));
+}
+
+/// Пауза і крок однією пачкою (крок під час відтворення): крок не губиться.
+#[test]
+fn step_while_playing_pauses_and_steps() {
+    let run = start(60, true);
+    run.source.send(Control::Seek(t0().add_seconds(5)));
+    std::thread::sleep(Duration::from_millis(450));
+    let before = run.frames();
+    run.source.send(Control::Pause);
+    run.source.send(Control::Step(Step::KeyBack));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while *run.times.lock().unwrap().last().unwrap() != ms(5000) {
+        assert!(Instant::now() < deadline, "ключовий кадр 5 с не показано");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(run.frames() > before);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(
+        *run.times.lock().unwrap().last().unwrap(),
+        ms(5000),
+        "після кроку — пауза"
+    );
+    run.source.send(Control::Seek(t0().add_seconds(9)));
+    run.source.send(Control::Resume);
+    run.finish(Duration::from_secs(10));
+}
+
+/// Крок назад за межі кешу (перевідкриття з паузою після кадру), одразу перемотка:
+/// після неї відтворення йде, а не стає на паузу.
+#[test]
+fn seek_after_step_reopen_keeps_playing() {
+    let run = start(60, true);
+    run.source.send(Control::Seek(t0().add_seconds(5)));
+    std::thread::sleep(Duration::from_millis(250));
+    run.source.send(Control::Pause);
+    run.source.send(Control::Step(Step::KeyBack));
+    run.source.send(Control::Step(Step::KeyBack));
+    run.source.send(Control::Seek(t0().add_seconds(7)));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while run
+        .times
+        .lock()
+        .unwrap()
+        .last()
+        .is_none_or(|&t| t < ms(7000))
+    {
+        assert!(Instant::now() < deadline, "перемотка на 7 с не відбулась");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let n = run.frames();
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(run.frames() > n + 2, "після перемотки відтворення стоїть");
+    assert!(
+        !run.source
+            .stats()
+            .paused
+            .load(std::sync::atomic::Ordering::Relaxed)
+    );
+    run.finish(Duration::from_secs(10));
 }

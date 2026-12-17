@@ -176,7 +176,7 @@ pub fn matrix_for(space: color::Space, width: u32, height: u32) -> ColorMatrix {
     }
 }
 
-fn to_duration(ts: i64, tb: ffmpeg::Rational) -> Option<Duration> {
+pub(crate) fn to_duration(ts: i64, tb: ffmpeg::Rational) -> Option<Duration> {
     let (num, den) = (i128::from(tb.numerator()), i128::from(tb.denominator()));
     if ts < 0 || num <= 0 || den <= 0 {
         return None;

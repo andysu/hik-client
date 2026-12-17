@@ -2,7 +2,7 @@
 # Мінімальна збірка FFmpeg (shared, LGPL) для HikView на macOS і Linux.
 #
 # Збирає лише те, що потрібно клієнту: RTSP, декодери H.264/H.265 і аудіо реєстраторів,
-# MP4 для експорту, апаратне декодування (VideoToolbox на macOS, VAAPI на Linux, якщо є libva).
+# MP4 і MPEG-PS для збереження відео з архіву, JPEG для стоп-кадрів, апаратне декодування (VideoToolbox на macOS, VAAPI на Linux, якщо є libva).
 # Без GPL-компонентів і без сторонніх бібліотек.
 #
 # Використання:
@@ -78,11 +78,13 @@ rm -rf "$BUILD/ffmpeg-$FFMPEG_VERSION"
 mkdir -p "$BUILD"
 tar -xJf "$SRC/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$BUILD"
 
-# Компоненти, потрібні клієнту.
+# Компоненти, потрібні клієнту. Рядки цього блоку записуються в $PREFIX/components:
+# scripts/build.sh порівнює їх і перезбирає FFmpeg, коли склад змінився.
 PROTOCOLS="file,tcp,udp,rtp"
-DEMUXERS="rtsp,rtp,sdp,mov,h264,hevc"
+DEMUXERS="rtsp,rtp,sdp,mov,h264,hevc,mpegps"
 MUXERS="mp4,mov"
 DECODERS="h264,hevc,aac,mp2,pcm_alaw,pcm_mulaw,adpcm_g726,adpcm_g722"
+ENCODERS="mjpeg"
 PARSERS="h264,hevc,aac,mpegaudio"
 BSFS="h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata"
 
@@ -117,6 +119,7 @@ cd "$BUILD/ffmpeg-$FFMPEG_VERSION"
   --enable-demuxer="$DEMUXERS" \
   --enable-muxer="$MUXERS" \
   --enable-decoder="$DECODERS" \
+  --enable-encoder="$ENCODERS" \
   --enable-parser="$PARSERS" \
   --enable-bsf="$BSFS" \
   $HW_FLAGS
@@ -124,6 +127,10 @@ cd "$BUILD/ffmpeg-$FFMPEG_VERSION"
 make -j"$JOBS"
 rm -rf "$PREFIX"
 make install
+
+# Склад збірки для scripts/build.sh (ті самі рядки, що в блоці компонентів вище).
+grep -E '^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS)=' "$ROOT/scripts/build-ffmpeg.sh" \
+  > "$PREFIX/components"
 
 case "$OS" in
   Darwin) LIBVAR="DYLD_FALLBACK_LIBRARY_PATH" ;;

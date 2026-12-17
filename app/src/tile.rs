@@ -5,7 +5,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 
 use hikview_stream::{
-    Frame, FrameSlot, Source, SourceConfig, SourceEvent, StreamError, StreamInfo,
+    Frame, FrameSlot, Source, SourceConfig, SourceEvent, Stamped, StreamError, StreamInfo,
 };
 
 use crate::args::Spec;
@@ -288,6 +288,8 @@ pub struct Tile {
     pub transitions: Vec<Duration>,
     /// Час останнього показаного кадру.
     pub last_frame: Option<Instant>,
+    /// Останній показаний кадр (для стоп-кадру).
+    pub image: Option<Arc<Stamped<Frame>>>,
     pub shown_since: u64,
     pub fps: f64,
     /// Бітрейт показуваного потоку, кбіт/с, і байти на початку вимірювання.
@@ -308,6 +310,7 @@ impl Tile {
             main_requested: None,
             transitions: Vec::new(),
             last_frame: None,
+            image: None,
             shown_since: 0,
             fps: 0.0,
             kbps: 0.0,

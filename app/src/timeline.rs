@@ -159,6 +159,8 @@ pub struct Layout {
     pub zoom: Area,
     /// Рядок стану між кнопками: камера, позиція, швидкість, пошук.
     pub status: Area,
+    /// Другий рядок: відтворення, покроковий перегляд, стоп-кадр, збереження відео.
+    pub controls: Area,
     /// Смуга відрізків; під нею — підписи позначок.
     pub bar: Area,
     pub labels: Area,
@@ -174,7 +176,7 @@ const HINT: f32 = 16.0;
 
 /// Розкладка для вікна `width`×`height` логічних пікселів.
 pub fn layout(width: f32, height: f32) -> Layout {
-    let panel_h = PAD + ROW + 6.0 + BAR + LABELS + HINT + PAD;
+    let panel_h = PAD + ROW + 4.0 + ROW + 6.0 + BAR + LABELS + HINT + PAD;
     let panel = Area {
         x: 0.0,
         y: (height - panel_h).max(0.0),
@@ -195,9 +197,15 @@ pub fn layout(width: f32, height: f32) -> Layout {
     let zoom = button((width - PAD - 76.0).max(today.x + today.w + 8.0), 76.0);
     let status_x = today.x + today.w + 12.0;
     let status = button(status_x, (zoom.x - 12.0 - status_x).max(0.0));
+    let controls = Area {
+        x: PAD,
+        y: row_y + ROW + 4.0,
+        w: (width - 2.0 * PAD).max(1.0),
+        h: ROW,
+    };
     let bar = Area {
         x: PAD,
-        y: row_y + ROW + 6.0,
+        y: controls.y + ROW + 6.0,
         w: (width - 2.0 * PAD).max(1.0),
         h: BAR,
     };
@@ -219,6 +227,7 @@ pub fn layout(width: f32, height: f32) -> Layout {
         today,
         zoom,
         status,
+        controls,
         bar,
         labels,
         hint,
@@ -328,6 +337,7 @@ mod tests {
             ] {
                 assert!(a.x + a.w <= b.x, "{w}: {a:?} {b:?}");
             }
+            assert!(l.controls.y >= l.prev.y + l.prev.h && l.controls.y + l.controls.h <= l.bar.y);
             assert!(l.bar.contains(l.bar.x + 1.0, l.bar.y + 1.0));
             assert!(!l.bar.contains(l.bar.x + 1.0, l.labels.y + 1.0));
         }

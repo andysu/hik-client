@@ -312,8 +312,11 @@ if [ ! -f "$FFMPEG/env.sh" ] || [ ! -x "$FFMPEG/bin/ffprobe" ]; then
   NEED_FF="локальної збірки FFmpeg ще немає"
 else
   HAVE_FF="$(ff_probe -version | awk 'NR == 1 {print $3}' || true)"
+  WANT_PARTS="$(grep -E '^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS)=' "$ROOT/scripts/build-ffmpeg.sh")"
   if [ "$HAVE_FF" != "$WANT_FF" ]; then
     NEED_FF="у third_party/ffmpeg версія ${HAVE_FF:-невідома}, потрібна $WANT_FF"
+  elif [ "$(cat "$FFMPEG/components" 2>/dev/null)" != "$WANT_PARTS" ]; then
+    NEED_FF="змінився склад збірки (нові демультиплексори чи кодери)"
   elif [ "$OS" = Linux ] && libva_found && ! ff_probe -buildconf | grep -e --enable-vaapi >/dev/null; then
     echo
     echo "FFmpeg зібрано без VA-API, а libva тепер є."

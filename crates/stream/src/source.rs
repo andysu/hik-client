@@ -30,6 +30,7 @@ use crate::frame::Frame;
 use crate::hw;
 use crate::nal::{AuAssembler, NalCodec, NalInput, NalRange};
 use crate::slot::FrameSlot;
+use crate::step::{self, Step};
 
 /// Налаштування джерела.
 #[derive(Debug, Clone)]
@@ -92,6 +93,9 @@ pub enum Control {
     Resume,
     /// Швидкість відтворення.
     Speed(Speed),
+    /// Крок на паузі: кадр чи ключовий кадр вперед або назад (див. [`crate::step`]).
+    /// Під час відтворення застосунок спершу надсилає [`Control::Pause`].
+    Step(Step),
 }
 
 /// Швидкість відтворення архіву. Швидше за x1 реєстратор не віддає (Фаза 7.0).
@@ -371,6 +375,8 @@ struct ArchiveState {
     /// Пауза (`true`) чи продовження, надіслані між сеансами: застосовуються в
     /// наступному сеансі, інакше застосунок показував би паузу під час відтворення.
     deferred_pause: Option<bool>,
+    /// Стати на паузу після першого показаного кадру сеансу (крок назад перемоткою).
+    pause_after_frame: bool,
 }
 
 /// Темп показу: кадр показується тоді, коли настає його час від першого кадру, з
@@ -545,6 +551,7 @@ impl Run<'_> {
             opened: false,
             delivered: 0,
             deferred_pause: None,
+            pause_after_frame: false,
         });
         let mut silence = Silence::default();
         // Чи йшло відтворення після останньої перемотки: тоді тиша — кінець запису,
@@ -659,11 +666,16 @@ impl Run<'_> {
                 match command {
                     Control::Seek(t) => {
                         a.start_ms = clamp_ms(t.seconds() * 1000, &a.archive);
+                        a.pause_after_frame = false;
                         sought = true;
                     }
                     Control::Speed(speed) => a.speed = speed,
                     Control::Pause => a.deferred_pause = Some(true),
-                    Control::Resume => a.deferred_pause = Some(false),
+                    Control::Resume => {
+                        a.deferred_pause = Some(false);
+                        a.pause_after_frame = false;
+                    }
+                    Control::Step(_) => {}
                 }
             }
             let now = Instant::now();
@@ -813,6 +825,13 @@ impl Run<'_> {
         let mut frame = ffmpeg::frame::Video::empty();
         let mut sw_frame = ffmpeg::frame::Video::empty();
         let mut converter = Converter::new();
+        // Архів: стиснені пакети останніх секунд і показаний кадр (PTS, час) — для кроку
+        // на паузі; `detached` — декодер після кроку з кешу не в такт із читанням потоку.
+        let mut cache = archive
+            .is_some()
+            .then(|| step::Cache::new(ms_to_units(step::CACHE_SPAN_MS, time_base)));
+        let mut shown: Option<(i64, i64)> = None;
+        let mut detached = false;
         let resync = archive.is_some();
         let mut pacer = Pacer::new(resync);
         let mut seen_key = false;
@@ -844,14 +863,25 @@ impl Run<'_> {
                     batch.push(Control::Pause);
                 }
                 batch.extend(self.commands.try_iter());
-                for command in collapse_seeks(batch) {
+                // Перемотка чи продовження скасовують паузу після першого кадру
+                // (крок назад за межі кешу): застосунок уже вважає, що йде відтворення.
+                if batch
+                    .iter()
+                    .any(|c| matches!(c, Control::Seek(_) | Control::Resume))
+                {
+                    a.pause_after_frame = false;
+                }
+                let mut queue: std::collections::VecDeque<Control> = collapse_seeks(batch).into();
+                while let Some(command) = queue.pop_front() {
                     match command {
                         Control::Pause | Control::Resume if reopen.is_some() => {}
                         Control::Speed(speed) => {
                             a.speed = speed;
                             pacer = Pacer::new(resync);
                         }
-                        Control::Resume => {}
+                        // Крок приходить на паузі (застосунок спершу надсилає паузу; крок у тій
+                        // самій пачці обробляє цикл паузи нижче).
+                        Control::Resume | Control::Step(_) => {}
                         Control::Seek(t) => {
                             let at = clamp_ms(t.seconds() * 1000, &a.archive);
                             if rtsp {
@@ -866,12 +896,38 @@ impl Run<'_> {
                             seen_key = false;
                             pacer = Pacer::new(resync);
                             last_output = Instant::now();
+                            if let Some(c) = cache.as_mut() {
+                                c.clear();
+                            }
+                            shown = None;
+                            detached = false;
                         }
-                        Control::Pause => {
-                            match self.paused(Some(&mut ictx), rtsp, Some(&deadline), &mut a.speed)
-                            {
+                        // Пауза триває і після кроку: цикл до продовження, перемотки чи зупинки.
+                        Control::Pause => loop {
+                            // Команди, що прийшли в одній пачці з паузою (пауза і крок
+                            // під час відтворення), — раніше за нові з каналу.
+                            let next = match queue.pop_front() {
+                                Some(Control::Step(s)) => Paused::Step(s),
+                                // Черга розбирається до першого виклику `paused`, тож
+                                // мережевої паузи ще не було: потік і далі йде.
+                                Some(Control::Resume) => Paused::Resumed,
+                                Some(Control::Seek(t)) => Paused::Reopen(Some(t)),
+                                Some(Control::Speed(speed)) => {
+                                    a.speed = speed;
+                                    continue;
+                                }
+                                Some(Control::Pause) => continue,
+                                None => self.paused(
+                                    Some(&mut ictx),
+                                    rtsp,
+                                    Some(&deadline),
+                                    &mut a.speed,
+                                ),
+                            };
+                            match next {
                                 Paused::Stopped => return Ok(End::Stopped),
                                 Paused::Reopen(t) => {
+                                    a.pause_after_frame = false;
                                     let at = t
                                         .map(|t| clamp_ms(t.seconds() * 1000, &a.archive))
                                         .or_else(|| {
@@ -883,11 +939,70 @@ impl Run<'_> {
                                     return Ok(End::Reopen(at));
                                 }
                                 Paused::Resumed => {
+                                    // Після кроку з кешу декодер не в такт із потоком:
+                                    // продовжити з показаного кадру.
+                                    if std::mem::take(&mut detached) {
+                                        let at = shown.map_or(a.start_ms, |(_, t)| t);
+                                        if rtsp {
+                                            return Ok(End::Reopen(at));
+                                        }
+                                        let zero = a.archive.start.seconds() * 1000;
+                                        deadline.arm(cfg.timeout);
+                                        seek_file(&mut ictx, at - zero)
+                                            .map_err(|e| fail(Stage::Read, &e))?;
+                                        decoder.flush();
+                                        skip_before = Some(at + 1);
+                                        seen_key = false;
+                                        if let Some(c) = cache.as_mut() {
+                                            c.clear();
+                                        }
+                                    }
                                     pacer = Pacer::new(resync);
                                     last_output = Instant::now();
+                                    break;
+                                }
+                                Paused::Step(s) => {
+                                    let end = self.step(
+                                        s,
+                                        &mut Stepping {
+                                            ictx: &mut ictx,
+                                            decoder: &mut decoder,
+                                            cache: cache.as_mut(),
+                                            shown: &mut shown,
+                                            detached: &mut detached,
+                                            video_index,
+                                            time_base,
+                                            hw: &hw,
+                                            sw_frame: &mut sw_frame,
+                                            converter: &mut converter,
+                                            clock: &mut clock,
+                                            rtsp,
+                                            deadline: &deadline,
+                                        },
+                                    )?;
+                                    match end {
+                                        StepEnd::Stopped => return Ok(End::Stopped),
+                                        StepEnd::Reopen(at) => {
+                                            // Перемотка чи продовження далі в тій самій пачці
+                                            // важливіші за крок.
+                                            let seek = queue.iter().rev().find_map(|c| match c {
+                                                Control::Seek(t) => Some(t.seconds() * 1000),
+                                                _ => None,
+                                            });
+                                            a.pause_after_frame = seek.is_none()
+                                                && !queue
+                                                    .iter()
+                                                    .any(|c| matches!(c, Control::Resume));
+                                            return Ok(End::Reopen(clamp_ms(
+                                                seek.unwrap_or(at),
+                                                &a.archive,
+                                            )));
+                                        }
+                                        StepEnd::Shown | StepEnd::Nothing => {}
+                                    }
                                 }
                             }
-                        }
+                        },
                     }
                 }
                 if let Some(at) = reopen {
@@ -992,6 +1107,9 @@ impl Run<'_> {
                 seen_key = true;
                 last_output = Instant::now();
             }
+            if let Some(c) = cache.as_mut() {
+                c.push(packet.clone(), packet.pts(), packet.is_key(), packet.size());
+            }
             if decoder.send_packet(&packet).is_err() {
                 self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
                 continue;
@@ -1005,6 +1123,12 @@ impl Run<'_> {
                                 on_delivered(&mut running);
                                 if let Some(a) = archive.as_deref_mut() {
                                     a.delivered += 1;
+                                    shown = frame.timestamp().map(|p| {
+                                        (p, self.stats.position_ms.load(Ordering::Relaxed))
+                                    });
+                                    if std::mem::take(&mut a.pause_after_frame) {
+                                        a.deferred_pause = Some(true);
+                                    }
                                 }
                             }
                             Delivery::PastEnd => return Ok(End::Ended),
@@ -1112,7 +1236,7 @@ impl Run<'_> {
                             a.speed = speed;
                             pacer = Pacer::new(resync);
                         }
-                        Control::Resume => {}
+                        Control::Resume | Control::Step(_) => {}
                         Control::Pause if reopen.is_some() => {}
                         Control::Pause => {
                             // Потік закривається: ретранслятор не має паузи.
@@ -1121,12 +1245,20 @@ impl Run<'_> {
                                 .flatten()
                                 .unwrap_or(a.start_ms);
                             drop(stream);
-                            return match self.paused(None, false, None, &mut a.speed) {
+                            // Покрокового перегляду через ретранслятор немає: крок лишає паузу.
+                            let result = loop {
+                                match self.paused(None, false, None, &mut a.speed) {
+                                    Paused::Step(_) => {}
+                                    other => break other,
+                                }
+                            };
+                            return match result {
                                 Paused::Stopped => Ok(End::Stopped),
                                 Paused::Reopen(Some(t)) => {
                                     Ok(End::Reopen(clamp_ms(t.seconds() * 1000, &a.archive)))
                                 }
                                 Paused::Reopen(None) | Paused::Resumed => Ok(End::Reopen(position)),
+                                Paused::Step(_) => unreachable!("крок оброблено вище"),
                             };
                         }
                     }
@@ -1290,6 +1422,7 @@ impl Run<'_> {
                     };
                 }
                 Ok(Control::Seek(t)) => break Paused::Reopen(Some(t)),
+                Ok(Control::Step(s)) => break Paused::Step(s),
                 // Швидкість, задана на паузі, діє після продовження.
                 Ok(Control::Speed(s)) => *speed = s,
                 Ok(Control::Pause) => {}
@@ -1299,6 +1432,189 @@ impl Run<'_> {
         };
         self.stats.paused.store(false, Ordering::Relaxed);
         result
+    }
+
+    /// Крок на паузі (див. [`crate::step`]). Кадр показується одразу, без темпу; час —
+    /// від показаного кадру за різницею PTS, для кадрів з потоку — за годинником сеансу.
+    fn step(&self, s: Step, x: &mut Stepping<'_>) -> Result<StepEnd, StreamError> {
+        let (Some(cache), Some((shown_pts, shown_ms))) = (x.cache.as_deref_mut(), *x.shown) else {
+            return Ok(StepEnd::Nothing);
+        };
+        let tb = x.time_base;
+        let to_ms = |pts: i64| shown_ms + units_to_ms(pts - shown_pts, tb);
+        // Чи підходить кадр для кроку вперед чи ключового кадру назад.
+        let fits = |pts: i64, key: bool| match s {
+            Step::FrameForward => pts > shown_pts,
+            Step::KeyForward => pts > shown_pts && key,
+            Step::KeyBack | Step::FrameBack => true,
+        };
+        let start = if s.back() {
+            cache.key_before(shown_pts)
+        } else if *x.detached {
+            cache.key_at(shown_pts)
+        } else {
+            None
+        };
+        if s.back() && start.is_none() {
+            // Раніше кешу: перемотка на GOP раніше (сеанс почнеться з ключового кадру не
+            // пізніше цього часу), пауза на першому кадрі сеансу.
+            let gop = cache.gop().map_or(4_000, |g| units_to_ms(g, tb)).max(1_000);
+            return Ok(StepEnd::Reopen(shown_ms - gop));
+        }
+        let mut frame = ffmpeg::frame::Video::empty();
+        if let Some(start) = start {
+            // Повторне декодування з кешу від ключового кадру.
+            x.decoder.flush();
+            let mut best = None;
+            let mut done = false;
+            let mut next = start;
+            while next < cache.len() && !done {
+                if self.stopped() {
+                    return Ok(StepEnd::Stopped);
+                }
+                if x.decoder.send_packet(cache.get(next)).is_err() {
+                    self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                }
+                next += 1;
+                while x.decoder.receive_frame(&mut frame).is_ok() {
+                    let Some(pts) = frame.timestamp() else {
+                        continue;
+                    };
+                    if s == Step::FrameBack {
+                        if pts < shown_pts {
+                            best = Some(frame.clone());
+                        } else {
+                            done = true;
+                            break;
+                        }
+                    } else if fits(pts, frame.is_key()) {
+                        best = Some(frame.clone());
+                        done = true;
+                        break;
+                    }
+                }
+            }
+            if let Some(found) = best.filter(|_| done || s.back()) {
+                // Декодер відстав від читання потоку, якщо кеш пройдено не весь.
+                *x.detached = done || next < cache.len();
+                let pts = found.timestamp().unwrap_or(shown_pts);
+                let t = to_ms(pts);
+                self.publish(&found, x, t);
+                *x.shown = Some((pts, t));
+                return Ok(StepEnd::Shown);
+            }
+            if s.back() {
+                return Ok(StepEnd::Nothing);
+            }
+            // Вперед: кеш пройдено весь — декодер знову в такт із потоком.
+            *x.detached = false;
+        }
+        // Вперед із потоку.
+        if x.rtsp {
+            x.deadline.arm(self.config.timeout);
+            if x.ictx.play().is_err() {
+                return Ok(StepEnd::Reopen(shown_ms + 1));
+            }
+        }
+        let started = Instant::now();
+        loop {
+            if self.stopped() {
+                return Ok(StepEnd::Stopped);
+            }
+            if started.elapsed() > self.config.watchdog {
+                return Ok(StepEnd::Nothing);
+            }
+            x.deadline.arm(self.config.timeout);
+            let mut packet = ffmpeg::Packet::empty();
+            match packet.read(x.ictx) {
+                Ok(()) => {}
+                Err(ffmpeg::Error::Eof) => return Ok(StepEnd::Nothing),
+                Err(ffmpeg::Error::InvalidData) => continue,
+                Err(_) if self.stopped() => return Ok(StepEnd::Stopped),
+                Err(e) => {
+                    return Err(StreamError::classify(Stage::Read, &e, self.config.timeout));
+                }
+            }
+            if packet.stream() != x.video_index {
+                continue;
+            }
+            self.stats
+                .bytes
+                .fetch_add(packet.size() as u64, Ordering::Relaxed);
+            if let Some(c) = x.cache.as_deref_mut() {
+                c.push(packet.clone(), packet.pts(), packet.is_key(), packet.size());
+            }
+            if x.decoder.send_packet(&packet).is_err() {
+                self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            while x.decoder.receive_frame(&mut frame).is_ok() {
+                let Some(pts) = frame.timestamp() else {
+                    continue;
+                };
+                // Годинник бачить кожен кадр, щоб після продовження час ішов далі.
+                let clocked = x
+                    .clock
+                    .as_mut()
+                    .and_then(|c| c.time(crate::convert::to_duration(pts, tb)));
+                if fits(pts, frame.is_key()) {
+                    let t = clocked.unwrap_or_else(|| to_ms(pts));
+                    let found = frame.clone();
+                    self.publish(&found, x, t);
+                    *x.shown = Some((pts, t));
+                    return Ok(StepEnd::Shown);
+                }
+            }
+        }
+    }
+
+    /// Показати кадр кроку з часом `time_ms`.
+    fn publish(&self, frame: &ffmpeg::frame::Video, x: &mut Stepping<'_>, time_ms: i64) {
+        let Some(mut out) = self.frame_out(frame, x.hw, x.sw_frame, x.converter, x.time_base)
+        else {
+            return;
+        };
+        out.time_ms = Some(time_ms);
+        self.stats.position_ms.store(time_ms, Ordering::Relaxed);
+        self.stats.frames.fetch_add(1, Ordering::Relaxed);
+        self.slot.publish(out);
+    }
+
+    /// Кадр декодера → [`Frame`]: копія з GPU для апаратного кадру і перетворення формату.
+    fn frame_out(
+        &self,
+        frame: &ffmpeg::frame::Video,
+        hw: &Option<hw::HwDecode>,
+        sw_frame: &mut ffmpeg::frame::Video,
+        converter: &mut Converter,
+        time_base: ffmpeg::Rational,
+    ) -> Option<Frame> {
+        let is_hw = hw.as_ref().is_some_and(|h| h.is_hw_frame(frame));
+        let counter = if is_hw {
+            &self.stats.hw_frames
+        } else {
+            &self.stats.sw_frames
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        let src = match hw {
+            Some(hw) if is_hw => {
+                if hw.transfer(frame, sw_frame).is_err() {
+                    self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                    return None;
+                }
+                // Копія не несе позначок кольору й часу апаратного кадру.
+                copy_props(frame, sw_frame);
+                &*sw_frame
+            }
+            _ => frame,
+        };
+        match converter.convert(src, time_base) {
+            Ok(out) => Some(out),
+            Err(_) => {
+                self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1315,31 +1631,8 @@ impl Run<'_> {
         end_ms: Option<i64>,
         pace: Option<f64>,
     ) -> Delivery {
-        let is_hw = hw.as_ref().is_some_and(|h| h.is_hw_frame(frame));
-        let counter = if is_hw {
-            &self.stats.hw_frames
-        } else {
-            &self.stats.sw_frames
-        };
-        counter.fetch_add(1, Ordering::Relaxed);
-        let src = match hw {
-            Some(hw) if is_hw => {
-                if hw.transfer(frame, sw_frame).is_err() {
-                    self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                    return Delivery::Skipped;
-                }
-                // Копія не несе позначок кольору й часу апаратного кадру.
-                copy_props(frame, sw_frame);
-                &*sw_frame
-            }
-            _ => frame,
-        };
-        let mut out = match converter.convert(src, time_base) {
-            Ok(out) => out,
-            Err(_) => {
-                self.stats.decode_errors.fetch_add(1, Ordering::Relaxed);
-                return Delivery::Skipped;
-            }
+        let Some(mut out) = self.frame_out(frame, hw, sw_frame, converter, time_base) else {
+            return Delivery::Skipped;
         };
         if let Some(clock) = clock {
             out.time_ms = clock.time(out.pts);
@@ -1381,11 +1674,58 @@ impl Run<'_> {
     }
 }
 
+/// Стан сеансу, потрібний для кроку на паузі.
+struct Stepping<'a> {
+    ictx: &'a mut ffmpeg::format::context::Input,
+    decoder: &'a mut ffmpeg::decoder::Video,
+    cache: Option<&'a mut step::Cache<ffmpeg::Packet>>,
+    shown: &'a mut Option<(i64, i64)>,
+    detached: &'a mut bool,
+    video_index: usize,
+    time_base: ffmpeg::Rational,
+    hw: &'a Option<hw::HwDecode>,
+    sw_frame: &'a mut ffmpeg::frame::Video,
+    converter: &'a mut Converter,
+    clock: &'a mut Option<Clock>,
+    rtsp: bool,
+    deadline: &'a Deadline,
+}
+
+/// Результат кроку на паузі.
+enum StepEnd {
+    Shown,
+    /// Потрібного кадру немає (кінець файлу, кадр не знайдено): лишається показаний.
+    Nothing,
+    /// Відкрити з часу (мс) і стати на паузу на першому кадрі.
+    Reopen(i64),
+    Stopped,
+}
+
+/// Мілісекунди → одиниці часу потоку.
+fn ms_to_units(ms: i64, tb: ffmpeg::Rational) -> i64 {
+    let (num, den) = (i64::from(tb.numerator()), i64::from(tb.denominator()));
+    if num <= 0 {
+        return ms;
+    }
+    ms * den / (num * 1000)
+}
+
+/// Одиниці часу потоку → мілісекунди.
+fn units_to_ms(units: i64, tb: ffmpeg::Rational) -> i64 {
+    let (num, den) = (i64::from(tb.numerator()), i64::from(tb.denominator()));
+    if den <= 0 {
+        return units;
+    }
+    units * num * 1000 / den
+}
+
 /// Результат паузи архіву.
 enum Paused {
     Resumed,
     /// Відкрити знову: з часу `Seek` або з поточної позиції.
     Reopen(Option<RecTime>),
+    /// Крок на паузі; після нього — знову пауза.
+    Step(Step),
     Stopped,
 }
 

@@ -7,6 +7,7 @@
 
 mod archive;
 mod args;
+mod capture;
 mod devices_ui;
 mod gpu;
 mod grid;
@@ -21,13 +22,14 @@ mod timeline;
 use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 use std::time::{Duration, Instant};
 
 use hikview_core::rtsp;
 use hikview_core::time::RecTime;
 use hikview_render::{Rect, grid as grid_cells};
 use hikview_stream::{
-    Archive, Control, FrameSlot, NalInput, SourceConfig, SourceEvent, Speed, StreamError,
+    Archive, Control, FrameSlot, NalInput, SourceConfig, SourceEvent, Speed, Step, StreamError,
 };
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalSize, PhysicalPosition};
@@ -58,6 +60,32 @@ const STATE_SIZE: f32 = 11.0;
 const STALE_DIM: egui::Color32 = egui::Color32::from_black_alpha(140);
 /// Колір рамки вибраної плитки.
 const SELECTED: egui::Color32 = egui::Color32::from_rgb(90, 160, 255);
+
+/// Повідомлення угорі посередині вікна на підкладці, поверх панелей.
+fn draw_notice(ctx: &egui::Context, text: &str) {
+    let screen = ctx.viewport_rect();
+    let painter = ctx.layer_painter(egui::LayerId::new(
+        egui::Order::Tooltip,
+        egui::Id::unique("notice"),
+    ));
+    let galley = painter.layout(
+        text.to_string(),
+        egui::FontId::proportional(13.0),
+        egui::Color32::WHITE,
+        (screen.width() - 48.0).clamp(1.0, 720.0),
+    );
+    let pad = egui::vec2(10.0, 6.0);
+    let size = galley.size() + 2.0 * pad;
+    let plate = egui::Rect::from_min_size(
+        egui::pos2(
+            screen.center().x - size.x / 2.0,
+            screen.top() + TOOLBAR_ZONE,
+        ),
+        size,
+    );
+    painter.rect_filled(plate, 4.0, PLATE);
+    painter.galley(plate.min + pad, galley, egui::Color32::WHITE);
+}
 
 /// Лише основний модифікатор: Command на macOS, Control на інших ОС.
 fn primary_chord(m: ModifiersState) -> bool {
@@ -120,7 +148,20 @@ enum UiAction {
     Step(i64),
     /// Назад до списку пристроїв.
     Devices,
+    /// Стоп-кадр вибраної камери.
+    Snapshot,
+    /// Архів: пауза і продовження.
+    ArchivePause,
+    /// Архів: крок на паузі.
+    ArchiveStep(Step),
+    /// Архів: зберегти фрагмент відео навколо позиції.
+    SaveClip,
+    /// Скасувати збереження відео.
+    CancelClip,
 }
+
+/// Скільки повідомлення («Стоп-кадр збережено…») лишається поверх вікна.
+const NOTICE: Duration = Duration::from_secs(5);
 
 /// Скільки верхня панель лишається після останнього руху миші.
 const TOOLBAR_HIDE: Duration = Duration::from_secs(3);
@@ -141,6 +182,21 @@ enum UserEvent {
     Search(u64, SearchResult),
     /// Результат фонової дії екрана пристроїв.
     Devices(DevEvent),
+    /// Повідомлення поверх вікна (збережено стоп-кадр, помилка збереження).
+    Notice(String),
+    /// Збереження відео просунулося (перемалювати панель архіву).
+    ClipProgress,
+    /// Збереження відео закінчилося: повідомлення.
+    ClipDone(String),
+}
+
+/// Фонове збереження фрагмента архіву.
+struct ClipJob {
+    cancel: Arc<AtomicBool>,
+    /// Завантажено байтів відрізка.
+    bytes: Arc<AtomicU64>,
+    /// Завантаження скінчилося, іде перепакування в MP4.
+    remuxing: Arc<AtomicBool>,
 }
 
 /// Результати фонових дій екрана пристроїв (мережа, сховище паролів).
@@ -410,6 +466,12 @@ struct App {
     ui_state_path: Option<std::path::PathBuf>,
     /// Пристрій, чия сітка зараз показана.
     current_device: Option<String>,
+    /// Назва відкритого пристрою (для назв збережених файлів).
+    current_name: Option<String>,
+    /// Повідомлення поверх вікна і коли воно з'явилося.
+    notice: Option<(String, Instant)>,
+    /// Збереження фрагмента архіву, що йде у фоні.
+    clip: Option<ClipJob>,
     /// Пристрій, що відкривається автоматично після створення вікна.
     auto_open: Option<String>,
 }
@@ -624,6 +686,7 @@ impl App {
             t.sub.state = State::Idle;
             let _ = t.sub.slot.take();
             t.last_frame = None;
+            t.image = None;
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.clear(i);
             }
@@ -937,6 +1000,7 @@ impl App {
             t.sub_released = false;
             t.main_requested = None;
             t.last_frame = None;
+            t.image = None;
             let _ = t.sub.slot.take();
             if let Some(gpu) = self.gpu.as_mut() {
                 gpu.clear(i);
@@ -1230,6 +1294,10 @@ impl App {
                     );
                 }
             }
+            // Повідомлення (збереження стоп-кадру чи відео) — угорі посередині, поверх усього.
+            if let Some((text, _)) = &self.notice {
+                draw_notice(ui.ctx(), text);
+            }
             // Під курсором — назва перетягуваної камери, поверх панелей.
             if let Some(t) = self.drag.and_then(|i| self.tiles.get(i)) {
                 let painter = ui.ctx().layer_painter(egui::LayerId::new(
@@ -1329,6 +1397,7 @@ impl App {
                         a.feed.shown += 1;
                         self.tiles[i].shown_since += 1;
                         self.tiles[i].last_frame = Some(started);
+                        self.tiles[i].image = Some(stamped);
                     }
                     Err(e) => eprintln!("архів: кадр відкинуто: {e}"),
                 }
@@ -1368,6 +1437,7 @@ impl App {
                     }
                     t.shown_since += 1;
                     t.last_frame = Some(started);
+                    t.image = Some(stamped);
                 }
                 Err(e) => eprintln!("{}: кадр відкинуто: {e}", self.tiles[i].spec.label),
             }
@@ -1541,6 +1611,10 @@ impl App {
             if self.maximized.is_none() && self.archive.is_none() {
                 self.undo_swap();
             }
+            return;
+        }
+        if physical == PhysicalKey::Code(KeyCode::KeyS) && self.modifiers.is_empty() {
+            self.snapshot();
             return;
         }
         if physical == PhysicalKey::Code(KeyCode::KeyC) && self.modifiers.is_empty() {
@@ -1719,6 +1793,9 @@ impl App {
             && let Some(at) = self.egui_wake
         {
             earliest(at);
+        }
+        if let Some((_, since)) = &self.notice {
+            earliest(*since + NOTICE);
         }
         // Сховати верхню панель після бездіяльності миші.
         if self.hidden_since.is_none() && self.last_motion.elapsed() < TOOLBAR_HIDE {
@@ -2032,6 +2109,207 @@ impl App {
         }
     }
 
+    /// Повідомлення поверх вікна на [`NOTICE`].
+    fn notify(&mut self, text: String) {
+        self.notice = Some((text, Instant::now()));
+        self.redraw_window();
+    }
+
+    /// Стоп-кадр: останній показаний кадр камери архіву, розгорнутої чи вибраної плитки —
+    /// JPEG у фоні в теці зображень. Час у назві — час кадру архіву або поточний.
+    fn snapshot(&mut self) {
+        let i = match &self.archive {
+            Some(a) => a.tile,
+            None => self.maximized.unwrap_or(self.selected),
+        };
+        let Some(t) = self.tiles.get(i) else {
+            return;
+        };
+        let Some(image) = t.image.clone() else {
+            self.notify("Стоп-кадр: камера ще не показала кадру".into());
+            return;
+        };
+        let Some(dir) = capture::dir(capture::Kind::Picture) else {
+            self.notify("Стоп-кадр не збережено: не знайдено домашньої теки".into());
+            return;
+        };
+        let at = image
+            .frame
+            .time_ms
+            .map(|ms| RecTime::from_seconds(ms.div_euclid(1000)))
+            .unwrap_or_else(archive::local_now);
+        let name = capture::file_name(self.current_name.as_deref(), &t.spec.label, at, "jpg");
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let saved = hikview_stream::jpeg::encode(&image.frame).and_then(|jpeg| {
+                std::fs::create_dir_all(&dir)
+                    .map_err(|e| format!("тека {}: {e}", dir.display()))?;
+                let (path, mut file) = capture::create_free(&dir, &name)
+                    .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+                if let Err(e) = std::io::Write::write_all(&mut file, &jpeg) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("{}: {e}", path.display()));
+                }
+                Ok(path)
+            });
+            let text = match saved {
+                Ok(p) => format!("Стоп-кадр збережено: {}", p.display()),
+                Err(e) => format!("Стоп-кадр не збережено: {e}"),
+            };
+            eprintln!("{text}");
+            let _ = proxy.send_event(UserEvent::Notice(text));
+        });
+    }
+
+    /// Зберегти фрагмент архіву навколо позиції (до 3 хв) у MP4: файл запису реєстратора
+    /// завантажується у фоні (ISAPI download) і перепаковується без перекодування.
+    fn save_clip(&mut self) {
+        if self.clip.is_some() {
+            return;
+        }
+        let Some(a) = &self.archive else {
+            return;
+        };
+        if a.relay {
+            self.notify("Через Hik-Connect збереження відео поки немає".into());
+            return;
+        }
+        let Some(pos) = a.position() else {
+            self.notify("Відео не збережено: позиція відтворення ще невідома".into());
+            return;
+        };
+        let Search::Done(found) = &a.search else {
+            self.notify("Відео не збережено: список записів ще не отримано".into());
+            return;
+        };
+        let Some((file, from, to)) = capture::clip_range(&found.files, pos) else {
+            self.notify("Відео не збережено: у цій точці немає файла запису".into());
+            return;
+        };
+        let (uri, file_start) = (file.uri.clone(), file.start);
+        let label = self.tiles[a.tile].spec.label.clone();
+        let Some(cfg) = self.isapi_config() else {
+            self.notify("Відео не збережено: немає доступу до ISAPI реєстратора".into());
+            return;
+        };
+        let Some(dir) = capture::dir(capture::Kind::Video) else {
+            self.notify("Відео не збережено: не знайдено домашньої теки".into());
+            return;
+        };
+        let name = capture::file_name(
+            self.current_name.as_deref(),
+            &label,
+            RecTime::from_seconds((file_start + from).div_euclid(1000)),
+            "mp4",
+        );
+        let job = ClipJob {
+            cancel: Arc::new(AtomicBool::new(false)),
+            bytes: Arc::new(AtomicU64::new(0)),
+            remuxing: Arc::new(AtomicBool::new(false)),
+        };
+        let (cancel, bytes, remuxing) = (
+            Arc::clone(&job.cancel),
+            Arc::clone(&job.bytes),
+            Arc::clone(&job.remuxing),
+        );
+        let proxy = self.proxy.clone();
+        eprintln!(
+            "відео: {} — {} з файла {}",
+            clock(file_start + from),
+            clock(file_start + to),
+            uri
+        );
+        let spawned = std::thread::Builder::new()
+            .name("hikview-clip".into())
+            .spawn(move || {
+                use std::sync::atomic::Ordering::Relaxed;
+                let part = dir.join(format!(".{name}.download"));
+                let tmp = dir.join(format!(".{name}.part.mp4"));
+                capture::remove_stale_parts(&dir);
+                let saved =
+                    (|| -> Result<(std::path::PathBuf, hikview_stream::clip::ClipInfo), String> {
+                        std::fs::create_dir_all(&dir)
+                            .map_err(|e| format!("тека {}: {e}", dir.display()))?;
+                        let client = hikview_isapi::Client::new(cfg).map_err(|e| e.to_string())?;
+                        let file = std::fs::File::create(&part)
+                            .map_err(|e| format!("{}: {e}", part.display()))?;
+                        let mut out = std::io::BufWriter::new(file);
+                        let mut next = 0;
+                        client
+                            .download(&uri, &mut out, Duration::from_secs(600), |b| {
+                                bytes.store(b, Relaxed);
+                                if b >= next {
+                                    next = b + (1 << 20);
+                                    let _ = proxy.send_event(UserEvent::ClipProgress);
+                                }
+                                !cancel.load(Relaxed)
+                            })
+                            .map_err(|e| format!("завантаження: {e}"))?;
+                        std::io::Write::flush(&mut out)
+                            .map_err(|e| format!("{}: {e}", part.display()))?;
+                        drop(out);
+                        if cancel.load(Relaxed) {
+                            return Err("скасовано".into());
+                        }
+                        remuxing.store(true, Relaxed);
+                        let _ = proxy.send_event(UserEvent::ClipProgress);
+                        let info = hikview_stream::clip::remux(&part, &tmp, from, to, &cancel)?;
+                        // Назва займається атомарно, потім файл ставиться на її місце.
+                        let (path, _) = capture::create_free(&dir, &name)
+                            .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+                        std::fs::rename(&tmp, &path).map_err(|e| {
+                            let _ = std::fs::remove_file(&path);
+                            format!("{}: {e}", path.display())
+                        })?;
+                        Ok((path, info))
+                    })();
+                let _ = std::fs::remove_file(&part);
+                let text = match saved {
+                    Ok((path, info)) => format!(
+                        "Відео збережено ({} с): {}",
+                        info.duration_ms / 1000,
+                        path.display()
+                    ),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&tmp);
+                        format!("Відео не збережено: {e}")
+                    }
+                };
+                eprintln!("{text}");
+                let _ = proxy.send_event(UserEvent::ClipDone(text));
+            });
+        match spawned {
+            Ok(_) => {
+                self.clip = Some(job);
+                self.redraw_window();
+            }
+            Err(e) => self.notify(format!("Відео не збережено: {e}")),
+        }
+    }
+
+    /// Крок архіву на паузі; під час відтворення спершу ставить паузу.
+    fn archive_step(&mut self, step: Step) {
+        let Some(a) = self.archive.as_mut() else {
+            return;
+        };
+        if a.relay {
+            self.notify("Через Hik-Connect покрокового перегляду немає".into());
+            return;
+        }
+        let Some(source) = a.feed.source() else {
+            return;
+        };
+        if a.feed.state != State::Running || a.seek.is_some() {
+            return;
+        }
+        if !a.paused {
+            a.paused = true;
+            source.send(Control::Pause);
+        }
+        source.send(Control::Step(step));
+        self.redraw_window();
+    }
+
     fn archive_toggle_pause(&mut self) {
         let Some(a) = self.archive.as_mut() else {
             return;
@@ -2106,6 +2384,18 @@ impl App {
             KeyCode::PageDown => self.archive_shift_day(1),
             KeyCode::Home => self.archive_today(),
             KeyCode::KeyZ if plain => self.archive_zoom(),
+            KeyCode::KeyS if self.modifiers.is_empty() => self.snapshot(),
+            // `,` `.` — кадр назад і вперед; з Shift — ключовий кадр.
+            KeyCode::Comma if plain => self.archive_step(if shift {
+                Step::KeyBack
+            } else {
+                Step::FrameBack
+            }),
+            KeyCode::Period if plain => self.archive_step(if shift {
+                Step::KeyForward
+            } else {
+                Step::FrameForward
+            }),
             _ => {}
         }
         // Escape без розпізнаної фізичної клавіші (рідкісні розкладки) — за логічною.
@@ -2259,6 +2549,13 @@ impl App {
                                 .clicked()
                             {
                                 actions.push(UiAction::Archive(target));
+                            }
+                            if ui
+                                .button("Знімок")
+                                .on_hover_text("Стоп-кадр вибраної камери в JPEG (S)")
+                                .clicked()
+                            {
+                                actions.push(UiAction::Snapshot);
                             }
                             if ui
                                 .selectable_label(self.info_overlay, "Інфо")
@@ -2472,6 +2769,15 @@ impl App {
             UiAction::Day(days) => self.archive_shift_day(days),
             UiAction::Today => self.archive_today(),
             UiAction::Zoom => self.archive_zoom(),
+            UiAction::Snapshot => self.snapshot(),
+            UiAction::ArchivePause => self.archive_toggle_pause(),
+            UiAction::ArchiveStep(s) => self.archive_step(s),
+            UiAction::SaveClip => self.save_clip(),
+            UiAction::CancelClip => {
+                if let Some(c) = &self.clip {
+                    c.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             UiAction::Seek(t) => self.archive_seek(t, true),
             UiAction::ToggleList => self.list_open = !self.list_open,
             UiAction::SetLayout(layout) => self.set_layout(layout),
@@ -2707,6 +3013,80 @@ impl App {
                 if button(l.zoom, &zoom, "Масштаб смуги: доба чи година (Z)", true) {
                     actions.push(UiAction::Zoom);
                 }
+                // Другий рядок: відтворення, покроковий перегляд, стоп-кадр.
+                let playing = a.feed.state == State::Running && a.seek.is_none();
+                let steps = playing && !a.relay;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(at(l.controls)), |ui| {
+                    ui.horizontal_centered(|ui| {
+                        let paused = a.paused || a.pending_pause;
+                        if ui
+                            .button(if paused { "Відтворити" } else { "Пауза" })
+                            .on_hover_text("Пауза і продовження (пробіл)")
+                            .clicked()
+                        {
+                            actions.push(UiAction::ArchivePause);
+                        }
+                        ui.add_space(8.0);
+                        for (text, hint, step) in [
+                            ("‹ ключовий", "Попередній ключовий кадр (Shift+,)", Step::KeyBack),
+                            ("‹ кадр", "Кадр назад (,)", Step::FrameBack),
+                            ("кадр ›", "Кадр вперед (.)", Step::FrameForward),
+                            ("ключовий ›", "Наступний ключовий кадр (Shift+.)", Step::KeyForward),
+                        ] {
+                            if ui
+                                .add_enabled(steps, egui::Button::new(text))
+                                .on_hover_text(hint)
+                                .on_disabled_hover_text(if a.relay {
+                                    "Через Hik-Connect покрокового перегляду немає"
+                                } else {
+                                    "Доступно, коли йде відтворення чи пауза"
+                                })
+                                .clicked()
+                            {
+                                actions.push(UiAction::ArchiveStep(step));
+                            }
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .button("Знімок")
+                            .on_hover_text("Стоп-кадр у JPEG (S)")
+                            .clicked()
+                        {
+                            actions.push(UiAction::Snapshot);
+                        }
+                        match &self.clip {
+                            Some(job) => {
+                                use std::sync::atomic::Ordering::Relaxed;
+                                let text = if job.remuxing.load(Relaxed) {
+                                    "Відео: запис MP4…".to_string()
+                                } else {
+                                    format!(
+                                        "Відео: завантаження {:.1} МБ",
+                                        job.bytes.load(Relaxed) as f64 / 1_048_576.0
+                                    )
+                                };
+                                ui.label(egui::RichText::new(text).color(STATE_TEXT));
+                                if ui.button("Скасувати").clicked() {
+                                    actions.push(UiAction::CancelClip);
+                                }
+                            }
+                            None => {
+                                if ui
+                                    .add_enabled(!a.relay, egui::Button::new("Зберегти відео"))
+                                    .on_hover_text(
+                                        "MP4 до 3 хв навколо позиції: ±1,5 хв у межах файла запису",
+                                    )
+                                    .on_disabled_hover_text(
+                                        "Через Hik-Connect збереження відео поки немає",
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SaveClip);
+                                }
+                            }
+                        }
+                    });
+                });
                 painter.text(
                     at(l.date).center(),
                     egui::Align2::CENTER_CENTER,
@@ -2815,7 +3195,7 @@ impl App {
                 }
                 let hint = at(l.hint);
                 let mut job = egui::text::LayoutJob::simple_singleline(
-                    "Пробіл — пауза · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · PageUp/PageDown — доба · Z — масштаб · Esc — живе відео".into(),
+                    "Пробіл — пауза · , . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · S — знімок · PageUp/PageDown — доба · Z — масштаб · Esc — живе відео".into(),
                     small,
                     egui::Color32::from_gray(190),
                 );
@@ -3591,6 +3971,7 @@ impl App {
                 self.start_view(*args, Some(password), saved, None);
                 self.ui_state.last_device = Some(id.clone());
                 self.current_device = Some(id);
+                self.current_name = Some(name.clone());
                 self.save_ui_state();
             }
             DevEvent::NeedPassword { id, reason } => {
@@ -3690,6 +4071,7 @@ impl App {
                 self.start_view(args, None, saved, Some(*view));
                 self.ui_state.last_device = Some(id.clone());
                 self.current_device = Some(id);
+                self.current_name = Some(name.clone());
                 self.save_ui_state();
             }
             DevEvent::RelayFailed {
@@ -3849,6 +4231,7 @@ impl App {
         self.remember_view();
         // Наступний запуск відкриває те, що було відкрито під час виходу: тут — список.
         self.current_device = None;
+        self.current_name = None;
         self.ui_state.last_device = None;
         self.save_ui_state();
         self.stop_view();
@@ -4087,6 +4470,12 @@ impl ApplicationHandler<UserEvent> for App {
             // Події плиток попереднього пристрою після переходу до списку.
             UserEvent::Frame(i, _) | UserEvent::Source(i, ..) if i >= self.tiles.len() => {}
             UserEvent::Devices(e) => self.device_event(e),
+            UserEvent::Notice(text) => self.notify(text),
+            UserEvent::ClipProgress => self.redraw_window(),
+            UserEvent::ClipDone(text) => {
+                self.clip = None;
+                self.notify(text);
+            }
             UserEvent::Frame(i, kind) => {
                 let in_archive = self.archive.as_ref().is_some_and(|a| a.tile == i);
                 let wanted = !in_archive
@@ -4220,6 +4609,14 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if self.egui_wake.is_some_and(|at| now >= at) {
             self.egui_wake = None;
+            self.redraw_window();
+        }
+        if self
+            .notice
+            .as_ref()
+            .is_some_and(|(_, since)| now >= *since + NOTICE)
+        {
+            self.notice = None;
             self.redraw_window();
         }
         // Панель намальована, а показувати її вже не треба: перемалювати без неї.
@@ -4465,6 +4862,9 @@ fn run(
         ui_state,
         ui_state_path,
         current_device: None,
+        current_name: None,
+        notice: None,
+        clip: None,
         auto_open: None,
     };
     // Останній пристрій відкривається одразу; якщо його видалено — показується список.
