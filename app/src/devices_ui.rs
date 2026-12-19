@@ -421,15 +421,27 @@ impl Screen {
                 self.device_table(ui, busy, &mut actions);
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(self.writable() && !busy, egui::Button::new("Додати пристрій"))
-                        .clicked()
+                    if crate::icons::button_enabled(
+                        ui,
+                        self.writable() && !busy,
+                        crate::icons::ph::PLUS_CIRCLE,
+                        crate::icons::Tone::Go,
+                        "Додати пристрій: адреса, логін і пароль",
+                        "Зараз недоступно: файл пристроїв не записується або йде підключення",
+                    )
+                    .clicked()
                     {
                         self.open_editor(None);
                     }
-                    if ui
-                        .add_enabled(!busy, egui::Button::new("Додати з Hik-Connect"))
-                        .clicked()
+                    if crate::icons::button_enabled(
+                        ui,
+                        !busy,
+                        crate::icons::ph::CLOUD_ARROW_DOWN,
+                        crate::icons::Tone::Accent,
+                        "Додати пристрої з Hik-Connect",
+                        "Зачекайте: йде підключення",
+                    )
+                    .clicked()
                         && self.hikconnect.is_none()
                     {
                         self.hikconnect = Some(HcWindow::new(&self.list, &self.hc_feature_code));
@@ -488,22 +500,40 @@ impl Screen {
                             ui.label(&d.user);
                             ui.label(self.info.get(&d.id).map_or("—", String::as_str));
                             ui.horizontal(|ui| {
-                                if ui
-                                    .add_enabled(!busy, egui::Button::new("Відкрити"))
-                                    .clicked()
+                                if crate::icons::button_enabled(
+                                    ui,
+                                    !busy,
+                                    crate::icons::ph::PLAY,
+                                    crate::icons::Tone::Go,
+                                    "Відкрити: камери пристрою (подвійний клік по назві)",
+                                    "Зачекайте: йде підключення",
+                                )
+                                .clicked()
                                 {
                                     actions.push(Action::Open(d.id.clone()));
                                 }
                                 let writable = self.broken.is_none() && self.path.is_some();
-                                if ui
-                                    .add_enabled(writable && !busy, egui::Button::new("Змінити"))
-                                    .clicked()
+                                if crate::icons::button_enabled(
+                                    ui,
+                                    writable && !busy,
+                                    crate::icons::ph::PENCIL_SIMPLE,
+                                    crate::icons::Tone::Nav,
+                                    "Змінити пристрій",
+                                    "Зараз недоступно: файл пристроїв не записується або йде підключення",
+                                )
+                                .clicked()
                                 {
                                     edit = Some(d.id.clone());
                                 }
-                                if ui
-                                    .add_enabled(writable && !busy, egui::Button::new("Видалити"))
-                                    .clicked()
+                                if crate::icons::button_enabled(
+                                    ui,
+                                    writable && !busy,
+                                    crate::icons::ph::TRASH,
+                                    crate::icons::Tone::Danger,
+                                    "Видалити пристрій",
+                                    "Зараз недоступно: файл пристроїв не записується або йде підключення",
+                                )
+                                .clicked()
                                 {
                                     self.confirm_delete = Some(d.id.clone());
                                 }
@@ -719,9 +749,15 @@ impl Screen {
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     let running = e.running();
-                    if ui
-                        .add_enabled(!running, egui::Button::new("Перевірити підключення"))
-                        .clicked()
+                    if crate::icons::button_enabled(
+                        ui,
+                        !running,
+                        crate::icons::ph::PLUGS_CONNECTED,
+                        crate::icons::Tone::Media,
+                        "Перевірити підключення",
+                        "Перевірка вже йде",
+                    )
+                    .clicked()
                     {
                         match e.device() {
                             Ok(device) => {
@@ -762,7 +798,14 @@ impl Screen {
                             Err(errors) => e.errors = errors,
                         }
                     }
-                    if ui.button("Зберегти").clicked() {
+                    if crate::icons::button(
+                        ui,
+                        crate::icons::ph::FLOPPY_DISK,
+                        crate::icons::Tone::Go,
+                        "Зберегти",
+                    )
+                    .clicked()
+                    {
                         match e.device() {
                             Ok(device) => {
                                 e.errors.clear();
@@ -776,7 +819,14 @@ impl Screen {
                             Err(errors) => e.errors = errors,
                         }
                     }
-                    if ui.button("Скасувати").clicked() {
+                    if crate::icons::button(
+                        ui,
+                        crate::icons::ph::X,
+                        crate::icons::Tone::Nav,
+                        "Скасувати",
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -803,11 +853,25 @@ impl Screen {
                 ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    if ui.button("Видалити").clicked() {
+                    if crate::icons::button(
+                        ui,
+                        crate::icons::ph::TRASH,
+                        crate::icons::Tone::Danger,
+                        "Видалити",
+                    )
+                    .clicked()
+                    {
                         actions.push(Action::Delete(id.clone()));
                         close = true;
                     }
-                    if ui.button("Скасувати").clicked() {
+                    if crate::icons::button(
+                        ui,
+                        crate::icons::ph::X,
+                        crate::icons::Tone::Nav,
+                        "Скасувати",
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -841,9 +905,15 @@ impl Screen {
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
-                    let ok = ui
-                        .add_enabled(!p.password.is_empty(), egui::Button::new("Підключитися"))
-                        .clicked();
+                    let ok = crate::icons::button_enabled(
+                        ui,
+                        !p.password.is_empty(),
+                        crate::icons::ph::SIGN_IN,
+                        crate::icons::Tone::Go,
+                        "Підключитися (Enter)",
+                        "Введіть пароль",
+                    )
+                    .clicked();
                     if (ok || enter) && !p.password.is_empty() {
                         actions.push(Action::Password {
                             id: p.id.clone(),
@@ -852,7 +922,14 @@ impl Screen {
                         });
                         close = true;
                     }
-                    if ui.button("Скасувати").clicked() {
+                    if crate::icons::button(
+                        ui,
+                        crate::icons::ph::X,
+                        crate::icons::Tone::Nav,
+                        "Скасувати",
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });

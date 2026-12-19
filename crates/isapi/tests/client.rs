@@ -651,14 +651,73 @@ fn search_keeps_segments_when_a_later_page_fails() {
 }
 
 #[test]
-fn search_device_error_means_no_records() {
+fn search_device_error_everywhere_means_no_records() {
     let server = search_server(|_, _| device_error());
     let (from, to) = day();
     let r = server.client(PASS).search(5, from, to).unwrap();
     assert!(r.segments.is_empty());
-    assert!(r.without_metadata);
-    // Перша сторінка з metadataList, потім без нього; deviceError не повторюється.
-    assert_eq!(authed(&server).len(), 2);
+    // По годинах — з metadataList, як і до пошуку.
+    assert!(!r.without_metadata);
+    assert!(r.incomplete.is_none());
+    // Доба з metadataList, без нього, потім 24 години (лише з metadataList).
+    assert_eq!(authed(&server).len(), 2 + 24);
+    // Жодна година не відповіла: порожній чи вимкнений канал, записів немає.
+    assert!(r.unavailable.is_empty());
+}
+
+/// Година запиту `hh` з тіла пошуку.
+fn hour_of(body: &str) -> u32 {
+    let t = body.split("<startTime>").nth(1).unwrap();
+    t[11..13].parse().unwrap()
+}
+
+#[test]
+fn search_by_hours_after_device_error() {
+    // Як DS-7216HUHI-K2 V4.25: доба — deviceError, по годинах: 07–09 і 11–20 — deviceError,
+    // о 10 — записи, решта — NO MATCHES.
+    let server = search_server(|n, body| {
+        if n < 2 {
+            return device_error();
+        }
+        match hour_of(body) {
+            7 | 8 | 11..=20 => device_error(),
+            // Запис через межу 10:00 приходить за обидві години (дублікат відкидається).
+            9 | 10 => page("OK", &[item(1, "VMD")]),
+            _ => page("NO MATCHES", &[]),
+        }
+    });
+    let (from, to) = day();
+    let c = server.client(PASS);
+    let r = c.search(1, from, to).unwrap();
+    assert_eq!(r.segments.len(), 1);
+    let at = |h: &str| RecTime::parse(&format!("2026-12-14T{h}:00:00")).unwrap();
+    assert_eq!(
+        r.unavailable,
+        vec![(at("07"), at("09")), (at("11"), at("21"))]
+    );
+    assert!(r.incomplete.is_none() && !r.without_metadata);
+    let reqs = authed(&server);
+    assert_eq!(reqs.len(), 2 + 24);
+    assert!(reqs[2..].iter().all(|r| r.body.contains("metadataList")));
+    // Порожня відповідь без metadataList не вмикає режим «без metadataList» назавжди.
+    let before = reqs.len();
+    c.search(1, from, to).unwrap();
+    assert!(authed(&server)[before].body.contains("metadataList"));
+}
+
+#[test]
+fn search_by_hours_stops_on_other_errors() {
+    let server = search_server(|n, body| {
+        if n < 2 || hour_of(body) < 3 {
+            device_error()
+        } else {
+            Reply::status(401, "")
+        }
+    });
+    let (from, to) = day();
+    let r = server.client(PASS).search(1, from, to).unwrap();
+    assert!(r.incomplete.is_some());
+    assert_eq!(r.unavailable, vec![(from, to)]);
 }
 
 #[test]

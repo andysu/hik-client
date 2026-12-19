@@ -267,6 +267,14 @@ fn steps_by_frame_and_key_frame_on_pause() {
     let p = *run.times.lock().unwrap().last().unwrap();
     assert!(p > ms(5000) && p % 1000 != 0, "позиція {p}");
     assert_eq!(step(&run, Step::FrameForward), p + 100);
+    // Завершений крок видно застосунку (кнопки кроку знову доступні).
+    assert_eq!(
+        run.source
+            .stats()
+            .steps
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
     assert_eq!(step(&run, Step::FrameBack), p);
     assert_eq!(step(&run, Step::FrameBack), p - 100);
     // Ключовий кадр щосекунди: назад — початок поточної секунди, вперед — наступна.

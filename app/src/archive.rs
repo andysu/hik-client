@@ -10,6 +10,8 @@ use hikview_stream::Speed;
 use crate::tile::{Feed, State};
 use crate::timeline::{self, Span, Zoom};
 
+/// Найдовше очікування кадру кроку: далі кнопки знову доступні (watchdog джерела — 10 с).
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(12);
 /// Розриви між відрізками до цієї тривалості на шкалі не показуються (реєстратор їх
 /// перескакує сам).
 const JOIN_MS: i64 = 2_000;
@@ -31,6 +33,13 @@ pub struct Found {
     pub took: Duration,
     /// Список неповний (помилка на пізнішій сторінці, забагато відрізків).
     pub incomplete: Option<String>,
+    /// Періоди, за які реєстратор не віддав список (`deviceError`): записи там можуть
+    /// бути, відтворення звідти дозволене.
+    pub unavailable: Vec<Span>,
+    /// Сьогодні: від останнього знайденого запису до поточного часу реєстратор нічого не
+    /// перелічив (DS-7216HUHI-K2 V4.25 не віддає записи відкритого файлу); записи там
+    /// можуть бути, відтворення звідти дозволене.
+    pub pending: Option<Span>,
     /// Файли запису основного потоку (ISAPI) для збереження фрагмента; через Hik-Connect
     /// порожньо.
     pub files: Vec<RecFile>,
@@ -75,10 +84,18 @@ pub struct ArchiveView {
     /// Початок доби, мс.
     pub day: i64,
     pub feed: Feed,
+    /// Куди можна перейти: відрізки запису разом із періодами без списку.
     pub records: Vec<Span>,
+    /// Періоди без списку (`deviceError`, сьогодні — ще не перелічене) — на шкалі штриховані.
+    pub unavailable: Vec<Span>,
     pub search: Search,
     pub search_generation: u64,
     pub zoom: Zoom,
+    /// Відкритий список записів за добу (кнопка «Записи», `L`).
+    pub list_open: bool,
+    /// Крок на паузі надіслано, кадру ще немає: лічильники джерела (`frames`, `steps`)
+    /// на момент надсилання і час.
+    pub stepping: Option<(u64, u64, Instant)>,
     pub speed: Speed,
     pub paused: bool,
     /// Пауза, задана під час буферизації чи перед згортанням вікна: ставиться з першим кадром.
@@ -107,9 +124,12 @@ impl ArchiveView {
             feed,
             relay: false,
             records: Vec::new(),
+            unavailable: Vec::new(),
             search: Search::Running,
             search_generation: 0,
             zoom: Zoom::Day,
+            list_open: false,
+            stepping: None,
             speed: Speed::Normal,
             paused: false,
             pending_pause: false,
@@ -119,6 +139,29 @@ impl ArchiveView {
             resume_at: None,
             fallback: Vec::new(),
         }
+    }
+
+    /// Крок ще виконується: після надсилання джерело не показало кадру і не завершило
+    /// крок, і минуло менше [`STEP_TIMEOUT`]. Сеанс, що зупинився чи впав, кроку не
+    /// завершить.
+    pub fn stepping_now(&self) -> bool {
+        let Some((frames, steps, since)) = self.stepping else {
+            return false;
+        };
+        if since.elapsed() > STEP_TIMEOUT
+            || matches!(
+                self.feed.state,
+                State::Failed(_) | State::Ended | State::Idle
+            )
+        {
+            return false;
+        }
+        let Some(s) = self.feed.source() else {
+            return false;
+        };
+        let stats = s.stats();
+        stats.frames.load(std::sync::atomic::Ordering::Relaxed) == frames
+            && stats.steps.load(std::sync::atomic::Ordering::Relaxed) == steps
     }
 
     /// Поточна позиція: ціль перемотки до першого кадру, інакше час останнього кадру.
@@ -197,14 +240,35 @@ impl ArchiveView {
     pub fn search_text(&self) -> String {
         match &self.search {
             Search::Running => "пошук записів…".into(),
-            Search::Done(f) if f.records.is_empty() => "записів за добу немає".into(),
+            Search::Done(f)
+                if f.records.is_empty() && f.unavailable.is_empty() && f.pending.is_none() =>
+            {
+                "записів за добу немає".into()
+            }
             Search::Done(f) => {
-                let total: i64 = f.records.iter().map(Span::len).sum();
-                let mut s = format!(
-                    "записано {} год {:02} хв",
-                    total / 3_600_000,
-                    total / 60_000 % 60
-                );
+                let mut parts = Vec::new();
+                if !f.records.is_empty() {
+                    let total: i64 = f.records.iter().map(Span::len).sum();
+                    parts.push(format!(
+                        "записано {} год {:02} хв",
+                        total / 3_600_000,
+                        total / 60_000 % 60
+                    ));
+                }
+                if !f.unavailable.is_empty() {
+                    let missing: i64 = f.unavailable.iter().map(Span::len).sum();
+                    parts.push(format!(
+                        "реєстратор не віддав список записів за {} (Device Error), записи можуть бути — клікніть по смузі",
+                        hours_text(missing)
+                    ));
+                }
+                if let Some(p) = f.pending {
+                    parts.push(format!(
+                        "після {} реєстратор ще не перелічив записів — якщо вони є, клікніть по смузі",
+                        clock(p.start)
+                    ));
+                }
+                let mut s = parts.join("; ");
                 if let Some(note) = &f.incomplete {
                     s += &format!(" (неповно: {note})");
                 }
@@ -213,6 +277,106 @@ impl ArchiveView {
             Search::Failed(e) => format!("пошук не вдався: {e}"),
             Search::Unavailable => "список записів недоступний (без ISAPI)".into(),
         }
+    }
+}
+
+/// Рядок списку записів за добу.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Row {
+    pub span: Span,
+    pub kind: RowKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    /// Відрізок запису зі списку реєстратора.
+    Record,
+    /// Реєстратор не віддав список (`deviceError`).
+    Unavailable,
+    /// Сьогодні після останнього запису реєстратор ще нічого не перелічив.
+    Pending,
+}
+
+impl Row {
+    /// Текст рядка: `07:22:42–07:23:10 · 28 с`; без списку — `07:00–10:00 · список недоступний`.
+    pub fn text(&self) -> String {
+        let (a, b) = (self.span.start, self.span.end);
+        match self.kind {
+            RowKind::Record => format!("{}–{} · {}", clock_s(a), clock_s(b), duration_text(b - a)),
+            RowKind::Unavailable => format!("{}–{} · список недоступний", clock(a), clock(b)),
+            RowKind::Pending => format!("{}–{} · ще не перелічено", clock(a), clock(b)),
+        }
+    }
+}
+
+/// Рядки списку записів: відрізки і проміжки без списку, за часом.
+pub fn day_rows(f: &Found) -> Vec<Row> {
+    let mut rows: Vec<Row> = f
+        .records
+        .iter()
+        .map(|&span| Row {
+            span,
+            kind: RowKind::Record,
+        })
+        .chain(f.unavailable.iter().map(|&span| Row {
+            span,
+            kind: RowKind::Unavailable,
+        }))
+        .chain(f.pending.map(|span| Row {
+            span,
+            kind: RowKind::Pending,
+        }))
+        .collect();
+    rows.sort_by_key(|r| (r.span.start, r.span.end));
+    rows
+}
+
+/// Рядок, що відповідає позиції `p`: той, у якому `p`, інакше останній, що почався до `p`.
+pub fn current_row(rows: &[Row], p: i64) -> Option<usize> {
+    rows.iter()
+        .position(|r| r.span.contains(p))
+        .or_else(|| rows.iter().rposition(|r| r.span.start <= p))
+}
+
+/// Час доби `HH:MM:SS`.
+fn clock_s(ms: i64) -> String {
+    let t = RecTime::from_seconds(ms.div_euclid(1000));
+    format!("{:02}:{:02}:{:02}", t.hour, t.minute, t.second)
+}
+
+/// Тривалість запису: «28 с», «2 хв 05 с», «1 год 02 хв».
+fn duration_text(ms: i64) -> String {
+    let s = ms / 1000;
+    match (s / 3600, s / 60 % 60, s % 60) {
+        (0, 0, s) => format!("{s} с"),
+        (0, m, s) => format!("{m} хв {s:02} с"),
+        (h, m, _) => format!("{h} год {m:02} хв"),
+    }
+}
+
+/// Сьогодні реєстратор міг не перелічити записи після цього часу.
+const PENDING_MIN_MS: i64 = 10 * 60_000;
+
+/// Проміжок «сьогодні» без списку: від кінця останнього відомого запису (або початку доби)
+/// до `now`, якщо він довший за 10 хв.
+pub fn today_pending(known: &[Span], day: i64, now: i64) -> Option<Span> {
+    let start = known.iter().map(|s| s.end).max().unwrap_or(day).max(day);
+    (now - start >= PENDING_MIN_MS).then_some(Span { start, end: now })
+}
+
+/// Час доби `HH:MM` з мс від початку епохи (час реєстратора).
+fn clock(ms: i64) -> String {
+    let t = RecTime::from_seconds(ms.div_euclid(1000));
+    format!("{:02}:{:02}", t.hour, t.minute)
+}
+
+/// Тривалість для рядка стану: «5 год», «1 год 30 хв», «45 хв».
+fn hours_text(ms: i64) -> String {
+    let (h, m) = (ms / 3_600_000, ms / 60_000 % 60);
+    match (h, m) {
+        (0, m) => format!("{m} хв"),
+        (h, 0) => format!("{h} год"),
+        (h, m) => format!("{h} год {m} хв"),
     }
 }
 
@@ -261,6 +425,15 @@ pub fn spawn_search(
                     ),
                     took: started.elapsed(),
                     incomplete: found.incomplete.map(|e| e.to_string()),
+                    pending: None,
+                    unavailable: found
+                        .unavailable
+                        .iter()
+                        .map(|(a, b)| Span {
+                            start: a.seconds() * 1000,
+                            end: b.seconds() * 1000,
+                        })
+                        .collect(),
                     files: found
                         .segments
                         .iter()
@@ -302,6 +475,8 @@ pub fn spawn_relay_search(
                     records: relay_spans(&found.records),
                     took: started.elapsed(),
                     incomplete: found.incomplete,
+                    unavailable: Vec::new(),
+                    pending: None,
                     files: Vec::new(),
                 })
                 .map_err(|e| e.to_string());
@@ -420,6 +595,8 @@ mod relay_tests {
             segments: 2,
             took: Duration::ZERO,
             incomplete: None,
+            unavailable: Vec::new(),
+            pending: None,
             files: Vec::new(),
         });
         // Продовження: запис подовжився — з `t`; з'явився наступний — з його початку.
@@ -503,6 +680,8 @@ mod tests {
             segments: 2,
             took: Duration::ZERO,
             incomplete: None,
+            unavailable: Vec::new(),
+            pending: None,
             files: Vec::new(),
         });
         assert_eq!(v.start_time(Start::First), Some(v.day + 3_600_000));
@@ -532,6 +711,8 @@ mod tests {
             segments: 0,
             took: Duration::ZERO,
             incomplete: None,
+            unavailable: Vec::new(),
+            pending: None,
             files: Vec::new(),
         });
         v.records.clear();
@@ -577,9 +758,109 @@ mod tests {
             segments: 3,
             took: Duration::ZERO,
             incomplete: None,
+            unavailable: Vec::new(),
+            pending: None,
             files: Vec::new(),
         });
         assert_eq!(v.search_text(), "записано 1 год 16 хв");
+    }
+
+    #[test]
+    fn unavailable_hours_are_reported_and_playable() {
+        let mut v = view();
+        let h = 3_600_000;
+        let gap = Span {
+            start: v.day + 7 * h,
+            end: v.day + 10 * h,
+        };
+        v.records = vec![gap];
+        v.unavailable = vec![gap];
+        v.search = Search::Done(Found {
+            records: Vec::new(),
+            segments: 0,
+            took: Duration::ZERO,
+            incomplete: None,
+            unavailable: vec![gap],
+            pending: None,
+            files: Vec::new(),
+        });
+        assert_eq!(
+            v.search_text(),
+            "реєстратор не віддав список записів за 3 год (Device Error), записи можуть бути — клікніть по смузі"
+        );
+        // Клік у період без списку — з того самого часу; доба — з його початку.
+        assert_eq!(v.start_time(Start::At(gap.start + h)), Some(gap.start + h));
+        assert_eq!(v.start_time(Start::First), Some(gap.start));
+        assert_eq!(hours_text(90 * 60_000), "1 год 30 хв");
+        assert_eq!(hours_text(45 * 60_000), "45 хв");
+    }
+
+    #[test]
+    fn day_rows_and_current_row() {
+        let day = RecTime::parse("2026-12-17").unwrap().seconds() * 1000;
+        let at = |h: i64, m: i64, s: i64| day + (h * 3600 + m * 60 + s) * 1000;
+        let found = Found {
+            records: vec![
+                Span {
+                    start: at(7, 22, 42),
+                    end: at(7, 23, 10),
+                },
+                Span {
+                    start: at(10, 16, 52),
+                    end: at(10, 19, 4),
+                },
+            ],
+            segments: 2,
+            took: Duration::ZERO,
+            incomplete: None,
+            unavailable: vec![Span {
+                start: at(8, 0, 0),
+                end: at(10, 0, 0),
+            }],
+            pending: Some(Span {
+                start: at(10, 19, 4),
+                end: at(14, 0, 0),
+            }),
+            files: Vec::new(),
+        };
+        let rows = day_rows(&found);
+        let texts: Vec<String> = rows.iter().map(Row::text).collect();
+        assert_eq!(
+            texts,
+            [
+                "07:22:42–07:23:10 · 28 с",
+                "08:00–10:00 · список недоступний",
+                "10:16:52–10:19:04 · 2 хв 12 с",
+                "10:19–14:00 · ще не перелічено",
+            ]
+        );
+        assert_eq!(current_row(&rows, at(7, 23, 0)), Some(0));
+        // У прогалині — останній рядок, що почався раніше.
+        assert_eq!(current_row(&rows, at(7, 40, 0)), Some(0));
+        assert_eq!(current_row(&rows, at(9, 0, 0)), Some(1));
+        assert_eq!(current_row(&rows, at(6, 0, 0)), None);
+        assert_eq!(duration_text(3_720_000), "1 год 02 хв");
+    }
+
+    #[test]
+    fn today_pending_after_last_known_record() {
+        let day = RecTime::parse("2026-12-18").unwrap().seconds() * 1000;
+        let h = 3_600_000;
+        let rec = [Span {
+            start: day + 7 * h,
+            end: day + 8 * h,
+        }];
+        assert_eq!(
+            today_pending(&rec, day, day + 14 * h),
+            Some(Span {
+                start: day + 8 * h,
+                end: day + 14 * h
+            })
+        );
+        assert_eq!(today_pending(&[], day, day + h).map(|s| s.start), Some(day));
+        // Свіжий запис — список повний.
+        assert_eq!(today_pending(&rec, day, day + 8 * h + 60_000), None);
+        assert_eq!(clock(day + 8 * h + 5 * 60_000), "08:05");
     }
 
     #[test]

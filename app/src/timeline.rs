@@ -21,13 +21,6 @@ impl Zoom {
             Self::Hour => Self::Day,
         }
     }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Day => "Доба",
-            Self::Hour => "Година",
-        }
-    }
 }
 
 /// Проміжок часу, мс від 1970-01-01 у часі реєстратора; `end` не входить.
@@ -169,7 +162,7 @@ pub struct Layout {
 }
 
 const PAD: f32 = 8.0;
-const ROW: f32 = 24.0;
+const ROW: f32 = 28.0;
 const BAR: f32 = 22.0;
 const LABELS: f32 = 16.0;
 const HINT: f32 = 16.0;
@@ -190,11 +183,12 @@ pub fn layout(width: f32, height: f32) -> Layout {
         w,
         h: ROW,
     };
+    // Кнопки — значки 28×28 (Фаза 8.9).
     let prev = button(PAD, 28.0);
     let date = button(prev.x + prev.w + 4.0, 92.0);
     let next = button(date.x + date.w + 4.0, 28.0);
-    let today = button(next.x + next.w + 8.0, 84.0);
-    let zoom = button((width - PAD - 76.0).max(today.x + today.w + 8.0), 76.0);
+    let today = button(next.x + next.w + 8.0, 28.0);
+    let zoom = button((width - PAD - 28.0).max(today.x + today.w + 8.0), 28.0);
     let status_x = today.x + today.w + 12.0;
     let status = button(status_x, (zoom.x - 12.0 - status_x).max(0.0));
     let controls = Area {

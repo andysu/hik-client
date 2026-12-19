@@ -205,7 +205,14 @@ impl HcWindow {
                     if self.busy {
                         ui.spinner();
                     }
-                    if ui.button("Закрити").clicked() {
+                    if crate::icons::button(
+                        ui,
+                        crate::icons::ph::X,
+                        crate::icons::Tone::Nav,
+                        "Закрити",
+                    )
+                    .clicked()
+                    {
                         close = true;
                     }
                 });
@@ -265,13 +272,25 @@ impl HcWindow {
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
-            submit |= ui
-                .add_enabled(!self.busy, egui::Button::new("Увійти"))
-                .clicked();
+            submit |= crate::icons::button_enabled(
+                ui,
+                !self.busy,
+                crate::icons::ph::SIGN_IN,
+                crate::icons::Tone::Go,
+                "Увійти в Hik-Connect (Enter)",
+                "Зачекайте: йде вхід",
+            )
+            .clicked();
             if self.saved
-                && ui
-                    .add_enabled(!self.busy, egui::Button::new("Забути акаунт"))
-                    .clicked()
+                && crate::icons::button_enabled(
+                    ui,
+                    !self.busy,
+                    crate::icons::ph::TRASH,
+                    crate::icons::Tone::Danger,
+                    "Забути акаунт: видалити збережений пароль і сесію",
+                    "Зачекайте: йде вхід",
+                )
+                .clicked()
             {
                 actions.push(HcAction::Forget);
             }
@@ -372,25 +391,47 @@ impl HcWindow {
         ui.add_space(6.0);
         ui.horizontal(|ui| {
             let n = self.selected.len();
-            if ui
-                .add_enabled(
-                    writable && !self.busy && n > 0,
-                    egui::Button::new(format!("Додати вибрані ({n})")),
-                )
-                .clicked()
+            if crate::icons::button_enabled(
+                ui,
+                writable && !self.busy && n > 0,
+                crate::icons::ph::PLUS_CIRCLE,
+                crate::icons::Tone::Go,
+                &format!("Додати вибрані пристрої: {n}"),
+                if !writable {
+                    "Файл пристроїв не записується"
+                } else if self.busy {
+                    "Зачекайте: йде запит"
+                } else {
+                    "Виберіть пристрої в списку"
+                },
+            )
+            .clicked()
             {
                 actions.push(HcAction::Add(self.add_list()));
             }
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Оновити список"))
-                .clicked()
+            ui.label(format!("вибрано {n}"));
+            if crate::icons::button_enabled(
+                ui,
+                !self.busy,
+                crate::icons::ph::ARROWS_CLOCKWISE,
+                crate::icons::Tone::Nav,
+                "Оновити список пристроїв",
+                "Зачекайте: йде запит",
+            )
+            .clicked()
                 && let Some(a) = self.sync_action()
             {
                 actions.push(a);
             }
-            if ui
-                .add_enabled(!self.busy, egui::Button::new("Вийти з акаунта"))
-                .clicked()
+            if crate::icons::button_enabled(
+                ui,
+                !self.busy,
+                crate::icons::ph::SIGN_OUT,
+                crate::icons::Tone::Hold,
+                "Вийти з акаунта Hik-Connect",
+                "Зачекайте: йде запит",
+            )
+            .clicked()
             {
                 actions.push(HcAction::Forget);
             }

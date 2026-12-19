@@ -17,6 +17,9 @@ pub const PAGE_SIZE: u32 = 40;
 pub const MAX_PAGES: u32 = 50;
 /// Пауза перед повтором тимчасової помилки 500.
 const RETRY_PAUSE: Duration = Duration::from_millis(250);
+/// Пошук по годинах після `deviceError` — для періодів до стількох годин; довший період
+/// позначається недоступним цілком.
+const SPLIT_MAX_HOURS: i64 = 48;
 /// Найкоротший таймаут запиту пошуку: на DVR пошук за довгий період буває повільним
 /// (у `main` — 15 с).
 const SEARCH_TIMEOUT: Duration = Duration::from_secs(15);
@@ -95,6 +98,10 @@ pub struct Search {
     /// Реєстратор не прийняв `metadataList` і пошук повторено без нього
     /// (тип запису тоді невідомий).
     pub without_metadata: bool,
+    /// Періоди `[від, до)`, за які реєстратор не віддав список (`500 deviceError` і на
+    /// пошук по годинах): записи там можуть бути. DS-7216HUHI-K2 V4.25 так відповідає
+    /// саме за години з записами.
+    pub unavailable: Vec<(RecTime, RecTime)>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -226,8 +233,17 @@ fn search_body(
     )
 }
 
-/// `500` з `deviceError`: так реєстратор відповідає на порожній чи вимкнений канал,
+/// `500` з `deviceError`: так реєстратор відповідає на порожній чи вимкнений канал, DS-7216HUHI-K2
+/// V4.25 — на період із записами, які не може перелічити,
 /// а частина прошивок — і на `metadataList`.
+/// Додати `[a, b)` до недоступних періодів, злити з попереднім, якщо вони суміжні.
+fn mark_unavailable(list: &mut Vec<(RecTime, RecTime)>, a: RecTime, b: RecTime) {
+    match list.last_mut() {
+        Some(last) if last.1 == a => last.1 = b,
+        _ => list.push((a, b)),
+    }
+}
+
 fn device_error(e: &IsapiError) -> bool {
     matches!(e, IsapiError::Http { status: 500, message } if message.contains("deviceError"))
 }
@@ -257,7 +273,8 @@ impl Client {
     /// Відрізки запису каналу за період `[from, to)`, у часі реєстратора.
     ///
     /// - `500 deviceError` на першій сторінці: повтор без `metadataList`; знову
-    ///   `deviceError` — записів немає (порожній результат).
+    ///   `deviceError` — пошук по годинах (період до 48 год), години з `deviceError` — у
+    ///   [`Search::unavailable`]. Порожній канал так дає всі години недоступними.
     /// - Помилка на наступних сторінках: уже отримані відрізки зберігаються, причина —
     ///   у [`Search::incomplete`].
     pub fn search(&self, channel: u32, from: RecTime, to: RecTime) -> Result<Search, IsapiError> {
@@ -287,35 +304,93 @@ impl Client {
             ));
         }
         let track = channel * 100 + 1;
-        let id = search_id();
         let mut out = Search::default();
+        if !self.search_span(track, from, to, kind, true, &mut out)? {
+            return Ok(out);
+        }
+        // `deviceError` з `metadataList` і без нього. Частина прошивок так відповідає на
+        // порожній канал, а DS-7216HUHI-K2 V4.25 — на період із записами, який не може
+        // перелічити; по годинах вона віддає те, що може.
+        let hours = (to.seconds() - from.seconds() + 3_599) / 3_600;
+        if hours <= 1 || hours > SPLIT_MAX_HOURS {
+            out.unavailable.push((from, to));
+            return Ok(out);
+        }
+        // По годинах — у тому ж режимі metadataList, що й до цього пошуку.
+        out.without_metadata = self.search_without_metadata.load(Ordering::Relaxed);
+        let mut answered = false;
+        let mut a = from;
+        while a < to {
+            let b = RecTime::from_seconds((a.seconds() + 3_600).min(to.seconds()));
+            match self.search_span(track, a, b, kind, false, &mut out) {
+                Ok(false) => answered = true,
+                Ok(true) => mark_unavailable(&mut out.unavailable, a, b),
+                Err(e) => {
+                    // Решта періоду лишається невідомою.
+                    mark_unavailable(&mut out.unavailable, a, to);
+                    out.incomplete = Some(e);
+                    break;
+                }
+            }
+            a = b;
+        }
+        if !answered && out.incomplete.is_none() {
+            // Жодна година не відповіла: порожній чи вимкнений канал — записів немає.
+            out.unavailable.clear();
+        }
+        // Запис через межу години приходить за обидві години.
+        let mut seen = std::collections::HashSet::new();
+        out.segments
+            .retain(|s| seen.insert((s.start, s.end, s.playback_uri.clone())));
+        Ok(out)
+    }
+
+    /// Пошук за один період, з усіма сторінками; відрізки додаються в `out`. `Ok(true)` —
+    /// перша сторінка відповіла `deviceError` (з `fallback` — і без `metadataList` теж).
+    fn search_span(
+        &self,
+        track: u32,
+        from: RecTime,
+        to: RecTime,
+        kind: Option<&str>,
+        fallback: bool,
+        out: &mut Search,
+    ) -> Result<bool, IsapiError> {
+        let id = search_id();
         let mut metadata = !self.search_without_metadata.load(Ordering::Relaxed);
         let mut position = 0;
-        while out.pages < MAX_PAGES {
-            let first = out.pages == 0;
+        let mut pages = 0;
+        while pages < MAX_PAGES {
+            let first = pages == 0;
             let body = search_body(&id, track, &from, &to, position, metadata, kind);
             let page = match self.search_page(&body, first) {
                 Ok(p) => p,
-                Err(e) if first && device_error(&e) && metadata => {
+                Err(e) if first && device_error(&e) && metadata && fallback => {
                     metadata = false;
                     out.without_metadata = true;
                     let body = search_body(&id, track, &from, &to, position, false, None);
                     match self.search_page(&body, false) {
                         Ok(p) => {
-                            // Без metadataList працює, з ним — ні: запам'ятати.
-                            self.search_without_metadata.store(true, Ordering::Relaxed);
+                            // Без metadataList реєстратор віддав записи, з ним — ні:
+                            // запам'ятати. Порожня відповідь нічого не доводить: такі
+                            // прошивки відповідають `deviceError` і без нього.
+                            if !p.match_list.items.is_empty() {
+                                self.search_without_metadata.store(true, Ordering::Relaxed);
+                            }
                             p
                         }
-                        Err(e) if device_error(&e) => return Ok(out),
+                        Err(e) if device_error(&e) => return Ok(true),
                         Err(e) => return Err(e),
                     }
                 }
+                Err(e) if first && device_error(&e) => return Ok(true),
                 Err(e) if first => return Err(e),
                 Err(e) => {
                     out.incomplete = Some(e);
-                    return Ok(out);
+                    return Ok(false);
                 }
             };
+            pages += 1;
             out.pages += 1;
             let count = page.match_list.items.len() as u32;
             for item in page.match_list.items {
@@ -349,13 +424,13 @@ impl Client {
                 .as_deref()
                 .is_some_and(|s| s.trim().eq_ignore_ascii_case("MORE"));
             if !more || count == 0 {
-                return Ok(out);
+                return Ok(false);
             }
             position += count;
         }
         // Вийшли за ліміт сторінок, а реєстратор має ще.
         out.incomplete = Some(IsapiError::Truncated(out.segments.len()));
-        Ok(out)
+        Ok(false)
     }
 
     /// Завантажити запис за `playbackURI` у `out`. `progress` отримує кількість

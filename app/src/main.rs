@@ -13,6 +13,7 @@ mod gpu;
 mod grid;
 mod hc_check;
 mod hikconnect_ui;
+mod icons;
 mod menu;
 mod recorder;
 mod relay_source;
@@ -130,6 +131,8 @@ enum UiAction {
     Zoom,
     /// Архів: перемотка на час (мс).
     Seek(i64),
+    /// Архів: показати чи сховати список записів за добу.
+    ToggleRecords,
     /// Показати чи сховати список камер.
     ToggleList,
     /// Розкладка сітки («Розмістити» — `Layout::Auto`).
@@ -1979,6 +1982,7 @@ impl App {
         a.day = day.seconds() * 1000;
         a.today = day == today;
         a.records.clear();
+        a.unavailable.clear();
         a.seek = None;
         a.resume_at = None;
         a.paused = false;
@@ -2314,6 +2318,13 @@ impl App {
 
     /// Крок архіву на паузі; під час відтворення спершу ставить паузу.
     fn archive_step(&mut self, step: Step) {
+        // Назад — перемотка на 1 с чи 10 с з паузою на першому кадрі (рішення користувача:
+        // крок назад через RTSP ненадійний); вперед — точний крок.
+        match step {
+            Step::FrameBack => return self.archive_back(1_000),
+            Step::KeyBack => return self.archive_back(10_000),
+            Step::FrameForward | Step::KeyForward => {}
+        }
         let Some(a) = self.archive.as_mut() else {
             return;
         };
@@ -2327,18 +2338,51 @@ impl App {
         if a.feed.state != State::Running || a.seek.is_some() {
             return;
         }
+        // Попередній крок ще йде: нові команди не накопичуються.
+        if a.stepping_now() {
+            return;
+        }
         if !a.paused {
             a.paused = true;
             source.send(Control::Pause);
         }
+        let stats = source.stats();
+        a.stepping = Some((
+            stats.frames.load(std::sync::atomic::Ordering::Relaxed),
+            stats.steps.load(std::sync::atomic::Ordering::Relaxed),
+            Instant::now(),
+        ));
         source.send(Control::Step(step));
         self.redraw_window();
+    }
+
+    /// Перемотка назад на `ms` від показаного кадру з паузою на першому кадрі.
+    fn archive_back(&mut self, ms: i64) {
+        let Some(a) = self.archive.as_ref() else {
+            return;
+        };
+        if a.feed.state != State::Running || a.seek.is_some() || a.stepping_now() {
+            return;
+        }
+        let Some(p) = a.position() else {
+            return;
+        };
+        self.archive_seek(p - ms, false);
+        if let Some(a) = self.archive.as_mut()
+            && a.seek.is_some()
+        {
+            a.pending_pause = true;
+        }
     }
 
     fn archive_toggle_pause(&mut self) {
         let Some(a) = self.archive.as_mut() else {
             return;
         };
+        // Поки крок виконується, пауза й продовження не накопичуються.
+        if a.stepping_now() {
+            return;
+        }
         match (&a.feed.state, a.feed.source()) {
             (State::Running, Some(s)) if a.seek.is_none() => {
                 a.paused = !a.paused;
@@ -2363,6 +2407,14 @@ impl App {
                     self.archive_play(t);
                 }
                 return;
+            }
+            // Перевідкриття джерелом (крок назад за кеш, продовження після кроку): воно
+            // стане на паузу після першого кадру, тож пробіл тут — продовження.
+            (_, Some(s)) if a.paused => {
+                a.paused = false;
+                a.pending_pause = false;
+                eprintln!("архів: продовження під час перевідкриття");
+                s.send(Control::Resume);
             }
             // Буферизація: пауза поставиться з першим кадром.
             _ => a.pending_pause = !a.pending_pause,
@@ -2409,8 +2461,9 @@ impl App {
             KeyCode::PageDown => self.archive_shift_day(1),
             KeyCode::Home => self.archive_today(),
             KeyCode::KeyZ if plain => self.archive_zoom(),
+            KeyCode::KeyL if plain => self.archive_toggle_records(),
             KeyCode::KeyS if self.modifiers.is_empty() => self.snapshot(),
-            // `,` `.` — кадр назад і вперед; з Shift — ключовий кадр.
+            // `,` — назад на 1 с (з Shift — на 10 с); `.` — кадр вперед (з Shift — ключовий).
             KeyCode::Comma if plain => self.archive_step(if shift {
                 Step::KeyBack
             } else {
@@ -2441,6 +2494,13 @@ impl App {
         self.archive_open_day(archive::local_now().day_start(), None);
     }
 
+    fn archive_toggle_records(&mut self) {
+        if let Some(a) = self.archive.as_mut() {
+            a.list_open = !a.list_open;
+        }
+        self.redraw_window();
+    }
+
     fn archive_zoom(&mut self) {
         if let Some(a) = self.archive.as_mut() {
             a.zoom = a.zoom.toggle();
@@ -2462,10 +2522,9 @@ impl App {
     /// Вибір розкладки і кнопка «Розмістити» (верхня панель).
     fn layout_menu(&self, ui: &mut egui::Ui, actions: &mut Vec<UiAction>) {
         let (cols, rows) = self.dims();
-        let current = match self.layout {
-            Layout::Auto => format!("Авто {cols}×{rows}"),
-            Layout::Grid { cols, rows } => format!("{} ({cols}×{rows})", cols * rows),
-        };
+        // Значок і поточна сітка (стан, тому текстом).
+        let current = egui::RichText::new(format!("{} {cols}×{rows}", icons::ph::GRID_NINE))
+            .color(icons::Tone::Nav.color(ui.visuals().dark_mode));
         egui::ComboBox::from_id_salt("layout")
             .selected_text(current)
             .show_ui(ui, |ui| {
@@ -2487,10 +2546,13 @@ impl App {
             })
             .response
             .on_hover_text("Розкладка сітки; камер більше, ніж клітинок, — сторінки");
-        if ui
-            .button("Розмістити")
-            .on_hover_text("Усі відмічені камери на одному екрані з найбільшою площею відео")
-            .clicked()
+        if icons::button(
+            ui,
+            icons::ph::SQUARES_FOUR,
+            icons::Tone::Go,
+            "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
+        )
+        .clicked()
         {
             actions.push(UiAction::SetLayout(Layout::Auto));
         }
@@ -2521,81 +2583,113 @@ impl App {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             if self.devices_mode
-                                && ui
-                                    .button("Пристрої")
-                                    .on_hover_text("Список пристроїв")
-                                    .clicked()
+                                && icons::button(
+                                    ui,
+                                    icons::ph::HARD_DRIVES,
+                                    icons::Tone::Accent,
+                                    "Пристрої: назад до списку",
+                                )
+                                .clicked()
                             {
                                 actions.push(UiAction::Devices);
                             }
-                            if ui
-                                .selectable_label(self.list_open, "Камери")
-                                .on_hover_text("Список камер (C)")
-                                .clicked()
+                            if icons::toggle(
+                                ui,
+                                self.list_open,
+                                icons::ph::VIDEO_CAMERA,
+                                icons::Tone::Accent,
+                                "Список камер (C)",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::ToggleList);
                             }
                             ui.separator();
                             self.layout_menu(ui, actions);
                             if pages > 1 && self.maximized.is_none() {
-                                if ui
-                                    .add_enabled(self.page > 0, egui::Button::new("‹"))
-                                    .on_hover_text("Попередня сторінка (PageUp)")
-                                    .clicked()
+                                if icons::button_enabled(
+                                    ui,
+                                    self.page > 0,
+                                    icons::ph::CARET_LEFT,
+                                    icons::Tone::Nav,
+                                    "Попередня сторінка (PageUp)",
+                                    "Це перша сторінка",
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::Page(-1));
                                 }
                                 ui.label(format!("{}/{}", self.page + 1, pages));
-                                if ui
-                                    .add_enabled(self.page + 1 < pages, egui::Button::new("›"))
-                                    .on_hover_text("Наступна сторінка (PageDown)")
-                                    .clicked()
+                                if icons::button_enabled(
+                                    ui,
+                                    self.page + 1 < pages,
+                                    icons::ph::CARET_RIGHT,
+                                    icons::Tone::Nav,
+                                    "Наступна сторінка (PageDown)",
+                                    "Це остання сторінка",
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::Page(1));
                                 }
                             }
                             ui.separator();
                             if self.tiles.len() > 1
-                                && ui
-                                    .selectable_label(self.maximized.is_some(), "Розгорнути")
-                                    .on_hover_text(
-                                        "Вибрана камера на все вікно (Enter, подвійний клік)",
-                                    )
-                                    .clicked()
-                            {
-                                actions.push(UiAction::ToggleMaximize);
-                            }
-                            if ui
-                                .add_enabled(can_archive, egui::Button::new("Архів"))
-                                .on_hover_text("Запис вибраної камери (A)")
-                                .on_disabled_hover_text(
-                                    "Архів є лише для камер реєстратора чи Hik-Connect",
+                                && icons::toggle(
+                                    ui,
+                                    self.maximized.is_some(),
+                                    icons::ph::CORNERS_OUT,
+                                    icons::Tone::Nav,
+                                    "Розгорнути вибрану камеру на все вікно (Enter, подвійний клік)",
                                 )
                                 .clicked()
                             {
+                                actions.push(UiAction::ToggleMaximize);
+                            }
+                            if icons::button_enabled(
+                                ui,
+                                can_archive,
+                                icons::ph::CLOCK_COUNTER_CLOCKWISE,
+                                icons::Tone::Media,
+                                "Архів: запис вибраної камери (A)",
+                                "Архів є лише для камер реєстратора чи Hik-Connect",
+                            )
+                            .clicked()
+                            {
                                 actions.push(UiAction::Archive(target));
                             }
-                            if ui
-                                .button("Знімок")
-                                .on_hover_text("Стоп-кадр вибраної камери в JPEG (S)")
-                                .clicked()
+                            if icons::button(
+                                ui,
+                                icons::ph::CAMERA,
+                                icons::Tone::Media,
+                                "Знімок: стоп-кадр вибраної камери в JPEG (S)",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::Snapshot);
                             }
                             if let Some(a) = menu::menu_button(ui, self.ui_state.theme) {
                                 actions.push(UiAction::Menu(a));
                             }
-                            if ui
-                                .selectable_label(self.info_overlay, "Інфо")
-                                .on_hover_text("Технічна інформація на плитках (I)")
-                                .clicked()
+                            if icons::toggle(
+                                ui,
+                                self.info_overlay,
+                                icons::ph::INFO,
+                                icons::Tone::Nav,
+                                "Технічна інформація на плитках (I)",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::ToggleInfo);
                             }
-                            if ui
-                                .selectable_label(fullscreen, "Повний екран")
-                                .on_hover_text("F, F11")
-                                .clicked()
+                            if icons::toggle(
+                                ui,
+                                fullscreen,
+                                icons::ph::MONITOR,
+                                icons::Tone::Nav,
+                                "Повний екран (F, F11)",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::Fullscreen);
                             }
@@ -2637,47 +2731,70 @@ impl App {
                                 let pos = shown.iter().position(|&t| t == i);
                                 let has_prev = pos.is_some_and(|p| p > 0);
                                 let has_next = pos.is_some_and(|p| p + 1 < shown.len());
-                                if ui
-                                    .add_enabled(has_prev, egui::Button::new("‹"))
-                                    .on_hover_text("Попередня камера (←)")
-                                    .clicked()
+                                if icons::button_enabled(
+                                    ui,
+                                    has_prev,
+                                    icons::ph::CARET_LEFT,
+                                    icons::Tone::Nav,
+                                    "Попередня камера (←)",
+                                    "Це перша камера",
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::Step(-1));
                                 }
-                                if ui
-                                    .add_enabled(has_next, egui::Button::new("›"))
-                                    .on_hover_text("Наступна камера (→)")
-                                    .clicked()
+                                if icons::button_enabled(
+                                    ui,
+                                    has_next,
+                                    icons::ph::CARET_RIGHT,
+                                    icons::Tone::Nav,
+                                    "Наступна камера (→)",
+                                    "Це остання камера",
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::Step(1));
                                 }
-                                if ui
-                                    .button("До сітки")
-                                    .on_hover_text("Назад до сітки (Esc)")
-                                    .clicked()
+                                if icons::button(
+                                    ui,
+                                    icons::ph::CORNERS_IN,
+                                    icons::Tone::Hold,
+                                    "До сітки (Esc)",
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::ToggleMaximize);
                                 }
                             } else if many
-                                && ui
-                                    .button("Розгорнути")
-                                    .on_hover_text("На все вікно (Enter, подвійний клік)")
-                                    .clicked()
+                                && icons::button(
+                                    ui,
+                                    icons::ph::CORNERS_OUT,
+                                    icons::Tone::Nav,
+                                    "Розгорнути на все вікно (Enter, подвійний клік)",
+                                )
+                                .clicked()
                             {
                                 actions.push(UiAction::Maximize(i));
                             }
                             if can_archive
-                                && ui
-                                    .button("Архів")
-                                    .on_hover_text("Запис цієї камери (A)")
-                                    .clicked()
+                                && icons::button(
+                                    ui,
+                                    icons::ph::CLOCK_COUNTER_CLOCKWISE,
+                                    icons::Tone::Media,
+                                    "Архів: запис цієї камери (A)",
+                                )
+                                .clicked()
                             {
                                 actions.push(UiAction::Archive(i));
                             }
-                            if ui
-                                .selectable_label(self.info_overlay, "Інфо")
-                                .on_hover_text("Технічна інформація (I)")
-                                .clicked()
+                            if icons::toggle(
+                                ui,
+                                self.info_overlay,
+                                icons::ph::INFO,
+                                icons::Tone::Nav,
+                                "Технічна інформація (I)",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::ToggleInfo);
                             }
@@ -2713,12 +2830,13 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(280.0);
                         ui.horizontal(|ui| {
-                            if ui
-                                .button("Розмістити")
-                                .on_hover_text(
-                                    "Усі відмічені камери на одному екрані з найбільшою площею відео",
-                                )
-                                .clicked()
+                            if icons::button(
+                                ui,
+                                icons::ph::SQUARES_FOUR,
+                                icons::Tone::Go,
+                                "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::SetLayout(Layout::Auto));
                             }
@@ -2775,10 +2893,13 @@ impl App {
                                         if can_archive
                                             && t.spec.channel.is_some()
                                             && self.view.is_on(i)
-                                            && ui
-                                                .small_button("Архів")
-                                                .on_hover_text("Запис цієї камери")
-                                                .clicked()
+                                            && icons::button(
+                                                ui,
+                                                icons::ph::CLOCK_COUNTER_CLOCKWISE,
+                                                icons::Tone::Media,
+                                                "Архів: запис цієї камери",
+                                            )
+                                            .clicked()
                                         {
                                             actions.push(UiAction::Archive(i));
                                         }
@@ -2789,6 +2910,88 @@ impl App {
             })
             .response
             .rect
+    }
+
+    /// Список записів за добу праворуч над панеллю архіву (до `bottom`).
+    fn records_list(
+        ctx: &egui::Context,
+        a: &ArchiveView,
+        r: egui::Rect,
+        bottom: f32,
+        actions: &mut Vec<UiAction>,
+    ) {
+        const WIDTH: f32 = 290.0;
+        let rows = match &a.search {
+            Search::Done(f) => archive::day_rows(f),
+            _ => Vec::new(),
+        };
+        let current = a.position().and_then(|p| archive::current_row(&rows, p));
+        // Прокрутити до поточного рядка лише тоді, коли він змінився: інакше список не
+        // прокрутити вручну.
+        let scrolled_id = egui::Id::unique("records_list_scrolled");
+        let scrolled: Option<(u64, Option<usize>)> = ctx.data(|d| d.get_temp(scrolled_id));
+        let scroll_to = scrolled != Some((a.search_generation, current));
+        let top = r.top() + 8.0;
+        egui::Area::new(egui::Id::unique("records_list"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2((r.right() - 8.0 - WIDTH).max(r.left()), top))
+            .constrain(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(PLATE)
+                    .corner_radius(4.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(WIDTH - 12.0);
+                        let records: Vec<_> = rows
+                            .iter()
+                            .filter(|r| r.kind == archive::RowKind::Record)
+                            .collect();
+                        let header = match &a.search {
+                            Search::Running => "Пошук записів…".to_string(),
+                            Search::Done(_) if rows.is_empty() => "Записів за добу немає".into(),
+                            Search::Done(_) => {
+                                let total: i64 = records.iter().map(|r| r.span.len()).sum();
+                                format!(
+                                    "Записів: {} · {} год {:02} хв",
+                                    records.len(),
+                                    total / 3_600_000,
+                                    total / 60_000 % 60
+                                )
+                            }
+                            Search::Failed(_) => "Пошук не вдався".into(),
+                            Search::Unavailable => "Список недоступний (без ISAPI)".into(),
+                        };
+                        ui.label(
+                            egui::RichText::new(header)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.add_space(2.0);
+                        egui::ScrollArea::vertical()
+                            .max_height((bottom - top - 40.0).max(60.0))
+                            .show(ui, |ui| {
+                                for (i, row) in rows.iter().enumerate() {
+                                    let mut text = egui::RichText::new(row.text()).monospace();
+                                    if row.kind != archive::RowKind::Record {
+                                        text = text.color(STATE_TEXT);
+                                    }
+                                    let resp = ui
+                                        .selectable_label(current == Some(i), text)
+                                        .on_hover_text("Відтворити з початку");
+                                    if resp.clicked() {
+                                        actions.push(UiAction::Seek(row.span.start));
+                                    }
+                                    if scroll_to && current == Some(i) {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                }
+                            });
+                    });
+            });
+        if scroll_to {
+            ctx.data_mut(|d| d.insert_temp(scrolled_id, (a.search_generation, current)));
+        }
     }
 
     /// Виконати дію з накладки.
@@ -2809,6 +3012,7 @@ impl App {
                 }
             }
             UiAction::Seek(t) => self.archive_seek(t, true),
+            UiAction::ToggleRecords => self.archive_toggle_records(),
             UiAction::ToggleList => self.list_open = !self.list_open,
             UiAction::SetLayout(layout) => self.set_layout(layout),
             UiAction::SetOn(i, on) => self.set_on(i, on),
@@ -2946,7 +3150,26 @@ impl App {
             return;
         }
         match result {
-            Ok(found) => {
+            Ok(mut found) => {
+                if a.today && !a.relay {
+                    // Пошук іде до кінця доби: без майбутнього.
+                    let now = (archive::local_now().seconds() * 1000).min(a.day + timeline::DAY_MS);
+                    found.unavailable.retain(|s| s.start < now);
+                    for s in &mut found.unavailable {
+                        s.end = s.end.min(now);
+                    }
+                    // Неповний список — причина вже в рядку стану, «ще не перелічено» не
+                    // додавати.
+                    if found.incomplete.is_none() {
+                        let known: Vec<timeline::Span> = found
+                            .records
+                            .iter()
+                            .chain(&found.unavailable)
+                            .copied()
+                            .collect();
+                        found.pending = archive::today_pending(&known, a.day, now);
+                    }
+                }
                 eprintln!(
                     "архів: пошук: відрізків {}, проміжків запису {}, за {} мс{}",
                     found.segments,
@@ -2958,7 +3181,28 @@ impl App {
                         .map(|n| format!("; неповно: {n}"))
                         .unwrap_or_default()
                 );
-                a.records = found.records.clone();
+                if !found.unavailable.is_empty() {
+                    eprintln!(
+                        "архів: реєстратор не віддав список за {} періоди(ів) (deviceError)",
+                        found.unavailable.len()
+                    );
+                }
+                a.records = timeline::merge(
+                    found
+                        .records
+                        .iter()
+                        .chain(&found.unavailable)
+                        .chain(&found.pending)
+                        .copied()
+                        .collect(),
+                    0,
+                );
+                a.unavailable = found
+                    .unavailable
+                    .iter()
+                    .chain(&found.pending)
+                    .copied()
+                    .collect();
                 a.search = Search::Done(found);
             }
             Err(e) => {
@@ -3008,6 +3252,9 @@ impl App {
         actions: &mut Vec<UiAction>,
     ) {
         let l = timeline::layout(r.width(), r.height());
+        if a.list_open {
+            Self::records_list(ctx, a, r, r.top() + l.panel.y, actions);
+        }
         let at = |b: timeline::Area| {
             egui::Rect::from_min_size(r.min + egui::vec2(b.x, b.y), egui::vec2(b.w, b.h))
         };
@@ -3024,62 +3271,100 @@ impl App {
                 let small = egui::FontId::proportional(11.0);
                 let white = egui::Color32::WHITE;
                 painter.rect_filled(panel, 0.0, PLATE);
-                let mut button = |area: timeline::Area, text: &str, hint: &str, enabled: bool| {
-                    ui.add_enabled_ui(enabled, |ui| {
-                        ui.put(at(area), egui::Button::new(text)).on_hover_text(hint).clicked()
-                    })
-                    .inner
-                };
-                if button(l.prev, "<", "Доба назад (PageUp)", true) {
+                use icons::{Tone, ph};
+                let mut button =
+                    |area: timeline::Area, icon: &str, tone: Tone, hint: &str, enabled: bool| {
+                        icons::put(ui, at(area), enabled, icon, tone, hint).clicked()
+                    };
+                if button(l.prev, ph::CARET_LEFT, Tone::Nav, "Доба назад (PageUp)", true) {
                     actions.push(UiAction::Day(-1));
                 }
-                if button(l.next, ">", "Доба вперед (PageDown)", !a.today) {
+                if button(l.next, ph::CARET_RIGHT, Tone::Nav, "Доба вперед (PageDown)", !a.today) {
                     actions.push(UiAction::Day(1));
                 }
-                if button(l.today, "Сьогодні", "Сьогоднішня доба (Home)", !a.today) {
+                if button(
+                    l.today,
+                    ph::CALENDAR_DOT,
+                    Tone::Accent,
+                    "Сьогодні (Home)",
+                    !a.today,
+                ) {
                     actions.push(UiAction::Today);
                 }
-                let zoom = a.zoom.label().to_string();
-                if button(l.zoom, &zoom, "Масштаб смуги: доба чи година (Z)", true) {
+                let (zoom_icon, zoom_hint) = match a.zoom {
+                    timeline::Zoom::Day => (ph::MAGNIFYING_GLASS_PLUS, "Масштаб: година (Z); зараз — доба"),
+                    timeline::Zoom::Hour => (ph::MAGNIFYING_GLASS_MINUS, "Масштаб: доба (Z); зараз — година"),
+                };
+                if button(l.zoom, zoom_icon, Tone::Nav, zoom_hint, true) {
                     actions.push(UiAction::Zoom);
                 }
                 // Другий рядок: відтворення, покроковий перегляд, стоп-кадр.
                 let playing = a.feed.state == State::Running && a.seek.is_none();
-                let steps = playing && !a.relay;
+                // Поки крок виконується, кнопки кроку й паузи вимкнені, час затінений.
+                let stepping = a.stepping_now();
+                if stepping {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                let steps = playing && !a.relay && !stepping;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(at(l.controls)), |ui| {
                     ui.horizontal_centered(|ui| {
                         let paused = a.paused || a.pending_pause;
-                        if ui
-                            .button(if paused { "Відтворити" } else { "Пауза" })
-                            .on_hover_text("Пауза і продовження (пробіл)")
-                            .clicked()
+                        let (icon, tone, hint) = if paused {
+                            (ph::PLAY, Tone::Go, "Відтворити (пробіл)")
+                        } else {
+                            (ph::PAUSE, Tone::Hold, "Пауза (пробіл)")
+                        };
+                        if icons::button_enabled(
+                            ui,
+                            !stepping,
+                            icon,
+                            tone,
+                            hint,
+                            "Зачекайте: виконується крок",
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::ArchivePause);
                         }
                         ui.add_space(8.0);
-                        for (text, hint, step) in [
-                            ("‹ ключовий", "Попередній ключовий кадр (Shift+,)", Step::KeyBack),
-                            ("‹ кадр", "Кадр назад (,)", Step::FrameBack),
-                            ("кадр ›", "Кадр вперед (.)", Step::FrameForward),
-                            ("ключовий ›", "Наступний ключовий кадр (Shift+.)", Step::KeyForward),
+                        for (icon, hint, step) in [
+                            (ph::REWIND, "Назад на 10 с, пауза (Shift+,)", Step::KeyBack),
+                            (ph::CARET_LEFT, "Назад на 1 с, пауза (,)", Step::FrameBack),
+                            (ph::CARET_RIGHT, "Кадр вперед (.)", Step::FrameForward),
+                            (ph::SKIP_FORWARD, "Наступний ключовий кадр (Shift+.)", Step::KeyForward),
                         ] {
-                            if ui
-                                .add_enabled(steps, egui::Button::new(text))
-                                .on_hover_text(hint)
-                                .on_disabled_hover_text(if a.relay {
+                            if icons::button_enabled(
+                                ui,
+                                steps,
+                                icon,
+                                Tone::Nav,
+                                hint,
+                                if a.relay {
                                     "Через Hik-Connect покрокового перегляду немає"
+                                } else if stepping {
+                                    "Зачекайте: виконується крок"
                                 } else {
                                     "Доступно, коли йде відтворення чи пауза"
-                                })
-                                .clicked()
+                                },
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::ArchiveStep(step));
                             }
                         }
                         ui.add_space(8.0);
-                        if ui
-                            .button("Знімок")
-                            .on_hover_text("Стоп-кадр у JPEG (S)")
+                        if icons::toggle(
+                            ui,
+                            a.list_open,
+                            ph::LIST_BULLETS,
+                            Tone::Media,
+                            "Записи за добу (L)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleRecords);
+                        }
+                        if icons::button(ui, ph::CAMERA, Tone::Media, "Знімок: стоп-кадр у JPEG (S)")
                             .clicked()
                         {
                             actions.push(UiAction::Snapshot);
@@ -3096,20 +3381,27 @@ impl App {
                                     )
                                 };
                                 ui.label(egui::RichText::new(text).color(STATE_TEXT));
-                                if ui.button("Скасувати").clicked() {
+                                if icons::button(
+                                    ui,
+                                    ph::X,
+                                    Tone::Danger,
+                                    "Скасувати збереження відео",
+                                )
+                                .clicked()
+                                {
                                     actions.push(UiAction::CancelClip);
                                 }
                             }
                             None => {
-                                if ui
-                                    .add_enabled(!a.relay, egui::Button::new("Зберегти відео"))
-                                    .on_hover_text(
-                                        "MP4 до 3 хв навколо позиції: ±1,5 хв у межах файла запису",
-                                    )
-                                    .on_disabled_hover_text(
-                                        "Через Hik-Connect збереження відео поки немає",
-                                    )
-                                    .clicked()
+                                if icons::button_enabled(
+                                    ui,
+                                    !a.relay,
+                                    ph::FILM_STRIP,
+                                    Tone::Media,
+                                    "Зберегти відео: MP4 до 3 хв навколо позиції (±1,5 хв у межах файла запису)",
+                                    "Через Hik-Connect збереження відео поки немає",
+                                )
+                                .clicked()
                                 {
                                     actions.push(UiAction::SaveClip);
                                 }
@@ -3125,8 +3417,14 @@ impl App {
                     white,
                 );
                 // Рядок стану: камера, позиція, швидкість, пауза, пошук.
-                let mut parts = vec![self.tiles[a.tile].spec.label.clone()];
-                parts.push(a.position().map(clock).unwrap_or_else(|| "—".into()));
+                // На паузі — з мілісекундами: крок по кадрах видно в часі; поки крок
+                // виконується, час затінений.
+                let precise = a.paused || a.pending_pause;
+                let time = a
+                    .position()
+                    .map(|p| if precise { clock_ms(p) } else { clock(p) })
+                    .unwrap_or_else(|| "—".into());
+                let mut parts = Vec::new();
                 if a.speed == Speed::Half {
                     parts.push("x0.5".into());
                 }
@@ -3138,11 +3436,27 @@ impl App {
                 }
                 parts.push(a.search_text());
                 let status = at(l.status);
-                let mut job = egui::text::LayoutJob::simple_singleline(
-                    parts.join(" · "),
-                    egui::FontId::proportional(13.0),
-                    white,
+                let font = egui::FontId::proportional(13.0);
+                let format = |color| egui::TextFormat::simple(font.clone(), color);
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &format!("{} · ", self.tiles[a.tile].spec.label),
+                    0.0,
+                    format(white),
                 );
+                job.append(
+                    &time,
+                    0.0,
+                    if stepping {
+                        format(egui::Color32::from_gray(110))
+                    } else {
+                        format(white)
+                    },
+                );
+                if stepping {
+                    job.append(" (крок…)", 0.0, format(egui::Color32::from_gray(150)));
+                }
+                job.append(&format!(" · {}", parts.join(" · ")), 0.0, format(white));
                 job.wrap = egui::text::TextWrapping::truncate_at_width(status.width().max(1.0));
                 let galley = painter.layout_job(job);
                 painter.galley(
@@ -3187,6 +3501,31 @@ impl App {
                         SELECTED,
                     );
                 }
+                // Без списку (`deviceError`): штрихування — записи там можуть бути.
+                for s in a
+                    .unavailable
+                    .iter()
+                    .filter(|s| s.end > win.start && s.start < win.end)
+                {
+                    let (x0, x1) = (x(s.start.max(win.start)), x(s.end.min(win.end)));
+                    let r = egui::Rect::from_min_max(
+                        egui::pos2(x0, bar.top() + 3.0),
+                        egui::pos2(x1.max(x0 + 1.0), bar.bottom() - 3.0),
+                    );
+                    bar_painter.rect_filled(r, 0.0, egui::Color32::from_gray(90));
+                    let hatch = bar_painter.with_clip_rect(r.intersect(bar));
+                    let mut hx = r.left() - r.height();
+                    while hx < r.right() {
+                        hatch.line_segment(
+                            [
+                                egui::pos2(hx, r.bottom()),
+                                egui::pos2(hx + r.height(), r.top()),
+                            ],
+                            egui::Stroke::new(1.5, SELECTED),
+                        );
+                        hx += 6.0;
+                    }
+                }
                 if let Some(p) = a.position().filter(|&p| win.contains(p)) {
                     let px = x(p);
                     bar_painter.rect_filled(
@@ -3225,7 +3564,7 @@ impl App {
                 }
                 let hint = at(l.hint);
                 let mut job = egui::text::LayoutJob::simple_singleline(
-                    "Пробіл — пауза · , . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · S — знімок · PageUp/PageDown — доба · Z — масштаб · Esc — живе відео".into(),
+                    "Пробіл — пауза · , . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · S — знімок · PageUp/PageDown — доба · Z — масштаб · L — записи · Esc — живе відео".into(),
                     small,
                     egui::Color32::from_gray(190),
                 );
@@ -3240,6 +3579,11 @@ impl App {
 fn clock(ms: i64) -> String {
     let t = RecTime::from_seconds(ms.div_euclid(1000)).isapi();
     t.get(11..19).unwrap_or(&t).to_string()
+}
+
+/// Час доби `HH:MM:SS.mmm` для мс від 1970-01-01.
+fn clock_ms(ms: i64) -> String {
+    format!("{}.{:03}", clock(ms), ms.rem_euclid(1000))
 }
 
 /// Технічна інформація про показуваний потік плитки (клавіша I).
@@ -4507,6 +4851,7 @@ impl ApplicationHandler<UserEvent> for App {
                 ));
                 self.gpu = Some(gpu);
                 menu::install_visuals(&self.egui);
+                icons::install(&self.egui);
                 self.apply_theme_icons();
                 // Linux: winit системної теми не знає — береться з GNOME.
                 if self
@@ -5021,6 +5366,14 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clock_with_milliseconds() {
+        let t = RecTime::parse("2026-12-18T06:48:46").unwrap().seconds() * 1000 + 120;
+        assert_eq!(clock(t), "06:48:46");
+        assert_eq!(clock_ms(t), "06:48:46.120");
+        assert_eq!(clock_ms(t + 880), "06:48:47.000");
+    }
 
     /// Видалення пристрою (Фаза 8.6): файл без пристрою і без пароля, пароль прибрано
     /// зі сховища; дії зі сховищем виконуються в порядку надходження.

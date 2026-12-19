@@ -13,8 +13,11 @@ pub enum MenuAction {
 /// Кнопка меню: тема і «Про HikView».
 pub fn menu_button(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
     let mut out = None;
-    // Текстом: у вбудованих шрифтах egui немає «☰».
-    ui.menu_button("Меню", |ui| {
+    // Значок зі шрифту Phosphor (8.9); пункти меню — текстом.
+    let icon = egui::RichText::new(crate::icons::ph::LIST)
+        .size(crate::icons::SIZE)
+        .color(crate::icons::Tone::Accent.color(ui.visuals().dark_mode));
+    ui.menu_button(icon, |ui| {
         ui.label(egui::RichText::new("Тема").strong());
         for t in Theme::ALL {
             if ui.radio(theme == t, t.label()).clicked() {
@@ -272,10 +275,13 @@ pub fn about_window(ctx: &egui::Context, icon: &egui::TextureHandle) -> bool {
                 });
             }
             ui.add_space(8.0);
-            if ui
-                .button("Копіювати")
-                .on_hover_text("Усі ці дані одним текстом — наприклад, для звіту про помилку")
-                .clicked()
+            if crate::icons::button(
+                ui,
+                crate::icons::ph::COPY,
+                crate::icons::Tone::Media,
+                "Копіювати: усі ці дані одним текстом — наприклад, для звіту про помилку",
+            )
+            .clicked()
             {
                 ui.ctx().copy_text(about_text());
             }

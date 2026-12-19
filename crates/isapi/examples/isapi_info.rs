@@ -265,6 +265,9 @@ fn main() -> ExitCode {
     if let Some(e) = &found.incomplete {
         println!("  увага: пошук обірвався, список неповний: {e}");
     }
+    for (a, b) in &found.unavailable {
+        println!("  список недоступний (deviceError): {a} … {b}");
+    }
     for (i, s) in found.segments.iter().enumerate() {
         println!(
             "  {:>4}  {} … {}  {:>6} с  {:<10} трек {}",

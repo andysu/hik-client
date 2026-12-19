@@ -211,6 +211,9 @@ pub struct SourceStats {
     pub position_ms: AtomicI64,
     /// Архів на паузі.
     pub paused: AtomicBool,
+    /// Кроків на паузі оброблено без перевідкриття (кадр показано або його немає); крок
+    /// з перевідкриттям завершується першим кадром нового сеансу (`frames`).
+    pub steps: AtomicU64,
 }
 
 impl Default for SourceStats {
@@ -224,6 +227,7 @@ impl Default for SourceStats {
             reconnects: AtomicU64::new(0),
             position_ms: AtomicI64::new(i64::MIN),
             paused: AtomicBool::new(false),
+            steps: AtomicU64::new(0),
         }
     }
 }
@@ -832,6 +836,7 @@ impl Run<'_> {
             .then(|| step::Cache::new(ms_to_units(step::CACHE_SPAN_MS, time_base)));
         let mut shown: Option<(i64, i64)> = None;
         let mut detached = false;
+        let mut join = PtsJoin::new(ms_to_units(1_000, time_base));
         let resync = archive.is_some();
         let mut pacer = Pacer::new(resync);
         let mut seen_key = false;
@@ -962,6 +967,8 @@ impl Run<'_> {
                                     break;
                                 }
                                 Paused::Step(s) => {
+                                    let step_from = shown.map(|(_, t)| t);
+                                    let step_started = Instant::now();
                                     let end = self.step(
                                         s,
                                         &mut Stepping {
@@ -978,8 +985,24 @@ impl Run<'_> {
                                             clock: &mut clock,
                                             rtsp,
                                             deadline: &deadline,
+                                            join: &mut join,
                                         },
                                     )?;
+                                    eprintln!(
+                                        "архів: крок {s:?} з {} → {} за {} мс",
+                                        step_from.map_or("—".into(), log_clock),
+                                        match end {
+                                            StepEnd::Shown => format!(
+                                                "кадр {}",
+                                                shown.map_or("—".into(), |(_, t)| log_clock(t))
+                                            ),
+                                            StepEnd::Nothing => "кадру немає".into(),
+                                            StepEnd::Reopen(at) =>
+                                                format!("перевідкриття з {}", log_clock(at)),
+                                            StepEnd::Stopped => "зупинено".into(),
+                                        },
+                                        step_started.elapsed().as_millis()
+                                    );
                                     match end {
                                         StepEnd::Stopped => return Ok(End::Stopped),
                                         StepEnd::Reopen(at) => {
@@ -998,7 +1021,9 @@ impl Run<'_> {
                                                 &a.archive,
                                             )));
                                         }
-                                        StepEnd::Shown | StepEnd::Nothing => {}
+                                        StepEnd::Shown | StepEnd::Nothing => {
+                                            self.stats.steps.fetch_add(1, Ordering::Relaxed);
+                                        }
                                     }
                                 }
                             }
@@ -1022,7 +1047,12 @@ impl Run<'_> {
             // буфер переданого пакета в av_read_frame).
             let mut packet = ffmpeg::Packet::empty();
             let eof = match packet.read(&mut ictx) {
-                Ok(()) => false,
+                Ok(()) => {
+                    if rtsp && packet.stream() == video_index {
+                        join.fix(&mut packet);
+                    }
+                    false
+                }
                 Err(ffmpeg::Error::Eof) => true,
                 Err(ffmpeg::Error::InvalidData) => continue,
                 Err(_) if self.stopped() => return Ok(End::Stopped),
@@ -1123,10 +1153,15 @@ impl Run<'_> {
                                 on_delivered(&mut running);
                                 if let Some(a) = archive.as_deref_mut() {
                                     a.delivered += 1;
-                                    shown = frame.timestamp().map(|p| {
+                                    // Перший кадр після RTSP-перевідкриття може не мати
+                                    // best_effort_timestamp: тоді PTS самого кадру.
+                                    shown = frame.timestamp().or(frame.pts()).map(|p| {
                                         (p, self.stats.position_ms.load(Ordering::Relaxed))
                                     });
-                                    if std::mem::take(&mut a.pause_after_frame) {
+                                    // Пауза — на першому кадрі з часом: перший кадр
+                                    // RTSP-сеансу буває без PTS, і кроку з нього не
+                                    // було б від чого рахувати.
+                                    if shown.is_some() && std::mem::take(&mut a.pause_after_frame) {
                                         a.deferred_pause = Some(true);
                                     }
                                 }
@@ -1437,11 +1472,31 @@ impl Run<'_> {
     /// Крок на паузі (див. [`crate::step`]). Кадр показується одразу, без темпу; час —
     /// від показаного кадру за різницею PTS, для кадрів з потоку — за годинником сеансу.
     fn step(&self, s: Step, x: &mut Stepping<'_>) -> Result<StepEnd, StreamError> {
-        let (Some(cache), Some((shown_pts, shown_ms))) = (x.cache.as_deref_mut(), *x.shown) else {
+        let Some(cache) = x.cache.as_deref_mut() else {
             return Ok(StepEnd::Nothing);
         };
+        // Показаний кадр без PTS (перший після перевідкриття): назад — перевідкриття від
+        // позиції, вперед — перший кадр потоку.
+        let (shown_pts, shown_ms) = match *x.shown {
+            Some(s) => s,
+            None => {
+                let Some(pos) = self.stats.position() else {
+                    return Ok(StepEnd::Nothing);
+                };
+                if s.back() {
+                    return Ok(StepEnd::Reopen(pos - 4_000));
+                }
+                (i64::MIN, pos)
+            }
+        };
         let tb = x.time_base;
-        let to_ms = |pts: i64| shown_ms + units_to_ms(pts - shown_pts, tb);
+        let to_ms = |pts: i64| {
+            if shown_pts == i64::MIN {
+                shown_ms
+            } else {
+                shown_ms + units_to_ms(pts - shown_pts, tb)
+            }
+        };
         // Чи підходить кадр для кроку вперед чи ключового кадру назад.
         let fits = |pts: i64, key: bool| match s {
             Step::FrameForward => pts > shown_pts,
@@ -1482,13 +1537,13 @@ impl Run<'_> {
                     };
                     if s == Step::FrameBack {
                         if pts < shown_pts {
-                            best = Some(frame.clone());
+                            best = Some(frame_ref(&frame));
                         } else {
                             done = true;
                             break;
                         }
                     } else if fits(pts, frame.is_key()) {
-                        best = Some(frame.clone());
+                        best = Some(frame_ref(&frame));
                         done = true;
                         break;
                     }
@@ -1504,6 +1559,11 @@ impl Run<'_> {
                 return Ok(StepEnd::Shown);
             }
             if s.back() {
+                eprintln!(
+                    "архів: крок назад з кешу: ключовий #{start} з {}, пакетів {}, кадру раніше показаного немає",
+                    cache.len(),
+                    next - start
+                );
                 return Ok(StepEnd::Nothing);
             }
             // Вперед: кеш пройдено весь — декодер знову в такт із потоком.
@@ -1538,6 +1598,9 @@ impl Run<'_> {
             if packet.stream() != x.video_index {
                 continue;
             }
+            if x.rtsp {
+                x.join.fix(&mut packet);
+            }
             self.stats
                 .bytes
                 .fetch_add(packet.size() as u64, Ordering::Relaxed);
@@ -1559,7 +1622,7 @@ impl Run<'_> {
                     .and_then(|c| c.time(crate::convert::to_duration(pts, tb)));
                 if fits(pts, frame.is_key()) {
                     let t = clocked.unwrap_or_else(|| to_ms(pts));
-                    let found = frame.clone();
+                    let found = frame_ref(&frame);
                     self.publish(&found, x, t);
                     *x.shown = Some((pts, t));
                     return Ok(StepEnd::Shown);
@@ -1674,8 +1737,76 @@ impl Run<'_> {
     }
 }
 
+/// Час запису `HH:MM:SS.mmm` для журналу.
+fn log_clock(ms: i64) -> String {
+    let t = RecTime::from_seconds(ms.div_euclid(1000));
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        t.hour,
+        t.minute,
+        t.second,
+        ms.rem_euclid(1000)
+    )
+}
+
+/// RTSP: PLAY після PAUSE у FFmpeg 9.1 скидає час RTP (`rtsp_read_play`), і PTS пакетів
+/// починаються майже з нуля. Тут час продовжується від попереднього пакета, щоб крок,
+/// кеш кроку і годинник бачили один ряд: інакше крок уперед після паузи чекав кадр
+/// «пізніше показаного» до watchdog (10 с), не читаючи команд.
+struct PtsJoin {
+    /// Стрибок назад, більший за цей (одиниці потоку), — скидання, а не перестановка
+    /// B-кадрів.
+    jump: i64,
+    last: Option<i64>,
+    offset: i64,
+}
+
+impl PtsJoin {
+    fn new(jump: i64) -> Self {
+        Self {
+            jump: jump.max(1),
+            last: None,
+            offset: 0,
+        }
+    }
+
+    fn fix(&mut self, packet: &mut ffmpeg::Packet) {
+        let Some(pts) = packet.pts() else { return };
+        let (pts, dts) = self.shift(pts, packet.dts());
+        packet.set_pts(Some(pts));
+        packet.set_dts(dts);
+    }
+
+    /// Новий PTS і DTS пакета з урахуванням скидань.
+    fn shift(&mut self, pts: i64, dts: Option<i64>) -> (i64, Option<i64>) {
+        let mut p = pts + self.offset;
+        if let Some(last) = self.last
+            && p < last - self.jump
+        {
+            let step = last + 1 - p;
+            self.offset += step;
+            p += step;
+        }
+        self.last = Some(self.last.map_or(p, |l| l.max(p)));
+        (p, dts.map(|d| d + self.offset))
+    }
+}
+
+/// Нове посилання на той самий кадр (`av_frame_ref`). `Video::clone` з ffmpeg-next копіює
+/// дані в новий буфер і для апаратного кадру (VA-API, VideoToolbox) дає порожній кадр без
+/// поверхні: крок тоді нічого не показував.
+fn frame_ref(frame: &ffmpeg::frame::Video) -> ffmpeg::frame::Video {
+    let mut out = ffmpeg::frame::Video::empty();
+    // SAFETY: обидва кадри живі; `av_frame_ref` додає посилання на буфери і копіює поля.
+    unsafe {
+        ffmpeg::ffi::av_frame_ref(out.as_mut_ptr(), frame.as_ptr());
+    }
+    out
+}
+
 /// Стан сеансу, потрібний для кроку на паузі.
 struct Stepping<'a> {
+    join: &'a mut PtsJoin,
     ictx: &'a mut ffmpeg::format::context::Input,
     decoder: &'a mut ffmpeg::decoder::Video,
     cache: Option<&'a mut step::Cache<ffmpeg::Packet>>,
@@ -1787,6 +1918,20 @@ fn copy_props(src: &ffmpeg::frame::Video, dst: &mut ffmpeg::frame::Video) {
 #[cfg(test)]
 mod archive_tests {
     use super::*;
+
+    #[test]
+    fn pts_join_continues_after_rtsp_play_reset() {
+        let mut j = PtsJoin::new(90_000);
+        // Перестановка B-кадрів (назад менше ніж на 1 с) — без змін.
+        assert_eq!(
+            j.shift(27_000_000, Some(26_996_400)),
+            (27_000_000, Some(26_996_400))
+        );
+        assert_eq!(j.shift(26_996_400, None), (26_996_400, None));
+        // PLAY після паузи: час RTP знову з нуля — ряд продовжується.
+        assert_eq!(j.shift(3_600, Some(0)), (27_000_001, Some(26_996_401)));
+        assert_eq!(j.shift(7_200, Some(3_600)), (27_003_601, Some(27_000_001)));
+    }
 
     fn s(ms: u64) -> Option<Duration> {
         Some(Duration::from_millis(ms))
