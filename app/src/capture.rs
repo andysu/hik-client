@@ -6,22 +6,42 @@ use std::path::{Path, PathBuf};
 use hikview_core::time::RecTime;
 
 use crate::archive::RecFile;
+use crate::timeline::Span;
 
-/// Фрагмент відео — до стількох мс до і після позиції (разом до 3 хв).
-pub const CLIP_HALF_MS: i64 = 90_000;
+/// Кліп — не довший за стільки мс (3 хв): по половині до і після позиції.
+pub const CLIP_MS: i64 = 180_000;
 
-/// Файл запису з позицією `pos` і межі фрагмента в ньому (мс від початку файла):
-/// `pos` ± [`CLIP_HALF_MS`], обрізані межами файла. `None` — у цій точці запису немає.
-/// Пошук дає і 15-хвилинні файли, і короткі відрізки подій, що їх перекривають: береться
-/// той, що найбільше покриває фрагмент, за рівності — довший.
-pub fn clip_range(files: &[RecFile], pos: i64) -> Option<(&RecFile, i64, i64)> {
-    let cover = |f: &RecFile| f.end.min(pos + CLIP_HALF_MS) - f.start.max(pos - CLIP_HALF_MS);
+/// Межі кліпу (мс, час реєстратора) у фрагменті запису `fragment` з позицією `pos`
+/// (рішення користувача 2026-12-20, 7.3): фрагмент до [`CLIP_MS`] — цілком; довший —
+/// [`CLIP_MS`] навколо позиції, а біля краю вікно зсувається всередину фрагмента. За межі
+/// фрагмента кліп не виходить.
+pub fn clip_window(fragment: Span, pos: i64) -> (i64, i64) {
+    if fragment.end - fragment.start <= CLIP_MS {
+        return (fragment.start, fragment.end);
+    }
+    let from = (pos - CLIP_MS / 2).clamp(fragment.start, fragment.end - CLIP_MS);
+    (from, from + CLIP_MS)
+}
+
+/// Що завантажити для кліпу з позицією `pos`: файл запису і межі кліпу в ньому (мс від
+/// початку файла). Фрагмент — запис на смузі (`records`), у якому стоїть позиція; межі —
+/// [`clip_window`]. Файл — той, що найбільше покриває ці межі (пошук дає і довгі файли, і
+/// короткі відрізки подій поверх них), за рівності — довший; межа файла посеред вікна
+/// обрізає кліп (файли не склеюються). `None` — у цій точці запису немає.
+pub fn clip_range<'a>(
+    records: &[Span],
+    files: &'a [RecFile],
+    pos: i64,
+) -> Option<(&'a RecFile, i64, i64)> {
+    let fragment = *records.iter().find(|r| r.start <= pos && pos < r.end)?;
+    let (from, to) = clip_window(fragment, pos);
+    let cover = |f: &RecFile| f.end.min(to) - f.start.max(from);
     let f = files
         .iter()
-        .filter(|f| f.start <= pos && pos < f.end)
-        .max_by_key(|f| (cover(f), f.end - f.start))?;
-    let from = (pos - CLIP_HALF_MS).max(f.start);
-    let to = (pos + CLIP_HALF_MS).min(f.end);
+        .filter(|f| cover(f) > 0)
+        // Позиція може бути в розриві до 2 с між відрізками, злитими в один фрагмент.
+        .max_by_key(|f| (f.start <= pos && pos < f.end, cover(f), f.end - f.start))?;
+    let (from, to) = (from.max(f.start), to.min(f.end));
     Some((f, from - f.start, to - f.start))
 }
 
@@ -174,33 +194,60 @@ mod tests {
         }
     }
 
+    fn span(start: i64, end: i64) -> Span {
+        Span { start, end }
+    }
+
+    const MIN: i64 = 60_000;
+
     #[test]
-    fn clip_is_three_minutes_inside_one_file() {
+    fn clip_window_stays_in_fragment() {
+        // Фрагмент до 3 хв — цілком, де б не стояла позиція.
+        assert_eq!(clip_window(span(0, 2 * MIN), MIN), (0, 2 * MIN));
+        assert_eq!(clip_window(span(0, 3 * MIN), 10), (0, 3 * MIN));
+        // Довгий: ±1,5 хв від позиції посередині.
+        assert_eq!(
+            clip_window(span(0, 20 * MIN), 10 * MIN),
+            (8 * MIN + 30_000, 11 * MIN + 30_000)
+        );
+        // Біля початку і кінця — зсув усередину, усе одно 3 хв.
+        assert_eq!(clip_window(span(0, 20 * MIN), 30_000), (0, 3 * MIN));
+        assert_eq!(
+            clip_window(span(0, 20 * MIN), 20 * MIN - 1),
+            (17 * MIN, 20 * MIN)
+        );
+    }
+
+    #[test]
+    fn clip_range_from_fragment_not_file() {
         let f = |start: i64, end: i64| RecFile {
             start,
             end,
             uri: format!("rtsp://h/{start}"),
         };
-        let files = [
-            f(0, 3_600_000),
-            f(3_600_000, 3_700_000),
-            f(4_000_000, 4_100_000),
-        ];
-        let (file, from, to) = clip_range(&files, 1_000_000).unwrap();
-        assert_eq!((file.start, from, to), (0, 910_000, 1_090_000));
-        // Біля початку і кінця файла — обрізано.
+        // Два фрагменти подій у одному 15-хвилинному файлі: кліп не заходить у сусідній.
+        let records = [span(MIN, 2 * MIN), span(2 * MIN + 30_000, 10 * MIN)];
+        let files = [f(0, 15 * MIN), f(MIN, 2 * MIN)];
+        let (file, from, to) = clip_range(&records, &files, MIN + 30_000).unwrap();
+        assert_eq!((file.start, from, to), (0, MIN, 2 * MIN));
+        // Позиція біля початку довгого фрагмента — вікно зсунуто вправо.
+        let (file, from, to) = clip_range(&records, &files, 2 * MIN + 40_000).unwrap();
         assert_eq!(
-            clip_range(&files, 30_000).map(|c| (c.1, c.2)),
-            Some((0, 120_000))
+            (file.start, from, to),
+            (0, 2 * MIN + 30_000, 5 * MIN + 30_000)
         );
-        let (file, from, to) = clip_range(&files, 3_650_000).unwrap();
-        assert_eq!((file.start, from, to), (3_600_000, 0, 100_000));
-        // Прогалина між файлами.
-        assert!(clip_range(&files, 3_800_000).is_none());
-        // Відрізок події всередині файла (йде в списку першим) не обрізає фрагмент.
-        let files = [f(1_000_000, 1_060_000), f(0, 3_600_000)];
-        let (file, from, to) = clip_range(&files, 1_030_000).unwrap();
-        assert_eq!((file.start, from, to), (0, 940_000, 1_120_000));
+        // Межа файла посеред вікна обрізає кліп.
+        let records = [span(0, 30 * MIN)];
+        let files = [f(0, 15 * MIN), f(15 * MIN, 30 * MIN)];
+        let (file, from, to) = clip_range(&records, &files, 15 * MIN - 10_000).unwrap();
+        assert_eq!((file.start, from, to), (0, 13 * MIN + 20_000, 15 * MIN));
+        // Позиція в розриві між злитими відрізками — файл поруч.
+        let records = [span(0, 4 * MIN + 1_000)];
+        let files = [f(0, 2 * MIN), f(2 * MIN + 1_000, 4 * MIN + 1_000)];
+        let (_, from, to) = clip_range(&records, &files, 2 * MIN + 500).unwrap();
+        assert_eq!(to - from, 89_500);
+        // Поза фрагментами — нічого.
+        assert!(clip_range(&records, &files, 31 * MIN).is_none());
     }
 
     #[test]

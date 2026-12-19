@@ -2211,7 +2211,7 @@ impl App {
             self.notify("Відео не збережено: список записів ще не отримано".into());
             return;
         };
-        let Some((file, from, to)) = capture::clip_range(&found.files, pos) else {
+        let Some((file, from, to)) = capture::clip_range(&found.records, &found.files, pos) else {
             self.notify("Відео не збережено: у цій точці немає файла запису".into());
             return;
         };
@@ -3398,7 +3398,7 @@ impl App {
                                     !a.relay,
                                     ph::FILM_STRIP,
                                     Tone::Media,
-                                    "Зберегти відео: MP4 до 3 хв навколо позиції (±1,5 хв у межах файла запису)",
+                                    "Зберегти відео: фрагмент до 3 хв — цілком, довший — 3 хв навколо позиції",
                                     "Через Hik-Connect збереження відео поки немає",
                                 )
                                 .clicked()
