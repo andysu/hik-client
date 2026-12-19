@@ -437,7 +437,7 @@ impl Screen {
                         ui,
                         !busy,
                         crate::icons::ph::CLOUD_ARROW_DOWN,
-                        crate::icons::Tone::Accent,
+                        crate::icons::Tone::Go,
                         "Додати пристрої з Hik-Connect",
                         "Зачекайте: йде підключення",
                     )
@@ -753,7 +753,7 @@ impl Screen {
                         ui,
                         !running,
                         crate::icons::ph::PLUGS_CONNECTED,
-                        crate::icons::Tone::Media,
+                        crate::icons::Tone::Nav,
                         "Перевірити підключення",
                         "Перевірка вже йде",
                     )

@@ -16,7 +16,7 @@ pub fn menu_button(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
     // Значок зі шрифту Phosphor (8.9); пункти меню — текстом.
     let icon = egui::RichText::new(crate::icons::ph::LIST)
         .size(crate::icons::SIZE)
-        .color(crate::icons::Tone::Accent.color(ui.visuals().dark_mode));
+        .color(crate::icons::Tone::Nav.color(ui.visuals().dark_mode));
     ui.menu_button(icon, |ui| {
         ui.label(egui::RichText::new("Тема").strong());
         for t in Theme::ALL {
@@ -278,7 +278,7 @@ pub fn about_window(ctx: &egui::Context, icon: &egui::TextureHandle) -> bool {
             if crate::icons::button(
                 ui,
                 crate::icons::ph::COPY,
-                crate::icons::Tone::Media,
+                crate::icons::Tone::Nav,
                 "Копіювати: усі ці дані одним текстом — наприклад, для звіту про помилку",
             )
             .clicked()

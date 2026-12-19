@@ -2548,8 +2548,8 @@ impl App {
             .on_hover_text("Розкладка сітки; камер більше, ніж клітинок, — сторінки");
         if icons::button(
             ui,
-            icons::ph::SQUARES_FOUR,
-            icons::Tone::Go,
+            icons::ph::MAGIC_WAND,
+            icons::Tone::Nav,
             "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
         )
         .clicked()
@@ -2586,7 +2586,7 @@ impl App {
                                 && icons::button(
                                     ui,
                                     icons::ph::HARD_DRIVES,
-                                    icons::Tone::Accent,
+                                    icons::Tone::Nav,
                                     "Пристрої: назад до списку",
                                 )
                                 .clicked()
@@ -2597,7 +2597,7 @@ impl App {
                                 ui,
                                 self.list_open,
                                 icons::ph::VIDEO_CAMERA,
-                                icons::Tone::Accent,
+                                icons::Tone::Nav,
                                 "Список камер (C)",
                             )
                             .clicked()
@@ -2685,7 +2685,7 @@ impl App {
                             if icons::toggle(
                                 ui,
                                 fullscreen,
-                                icons::ph::MONITOR,
+                                icons::ph::ARROWS_OUT,
                                 icons::Tone::Nav,
                                 "Повний екран (F, F11)",
                             )
@@ -2758,7 +2758,7 @@ impl App {
                                 if icons::button(
                                     ui,
                                     icons::ph::CORNERS_IN,
-                                    icons::Tone::Hold,
+                                    icons::Tone::Nav,
                                     "До сітки (Esc)",
                                 )
                                 .clicked()
@@ -2832,8 +2832,8 @@ impl App {
                         ui.horizontal(|ui| {
                             if icons::button(
                                 ui,
-                                icons::ph::SQUARES_FOUR,
-                                icons::Tone::Go,
+                                icons::ph::MAGIC_WAND,
+                                icons::Tone::Nav,
                                 "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
                             )
                             .clicked()
@@ -3285,7 +3285,7 @@ impl App {
                 if button(
                     l.today,
                     ph::CALENDAR_DOT,
-                    Tone::Accent,
+                    Tone::Nav,
                     "Сьогодні (Home)",
                     !a.today,
                 ) {
@@ -3329,8 +3329,8 @@ impl App {
                         ui.add_space(8.0);
                         for (icon, hint, step) in [
                             (ph::REWIND, "Назад на 10 с, пауза (Shift+,)", Step::KeyBack),
-                            (ph::CARET_LEFT, "Назад на 1 с, пауза (,)", Step::FrameBack),
-                            (ph::CARET_RIGHT, "Кадр вперед (.)", Step::FrameForward),
+                            (ph::CARET_LINE_LEFT, "Назад на 1 с, пауза (,)", Step::FrameBack),
+                            (ph::CARET_LINE_RIGHT, "Кадр вперед (.)", Step::FrameForward),
                             (ph::SKIP_FORWARD, "Наступний ключовий кадр (Shift+.)", Step::KeyForward),
                         ] {
                             if icons::button_enabled(
@@ -3384,7 +3384,7 @@ impl App {
                                 if icons::button(
                                     ui,
                                     ph::X,
-                                    Tone::Danger,
+                                    Tone::Nav,
                                     "Скасувати збереження відео",
                                 )
                                 .clicked()

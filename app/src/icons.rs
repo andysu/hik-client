@@ -7,33 +7,25 @@ pub use egui_phosphor::fill as ph;
 pub const SIZE: f32 = 18.0;
 pub const BUTTON: f32 = 28.0;
 
-/// Зміст дії — від нього колір значка.
+/// Зміст дії — від нього колір значка. Кожен колір має одне значення (аудит 8.9.1):
+/// решта дій — нейтральні.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tone {
-    /// Навігація і перемикачі вигляду.
+    /// Нейтральний: навігація, перемикачі вигляду, скасування, меню.
     Nav,
-    /// Відтворення, підтвердження, підключення.
+    /// Зелений: почати чи підтвердити (відтворити, відкрити, зберегти, увійти, додати).
     Go,
-    /// Пауза, повернення до сітки.
+    /// Бурштиновий: лише пауза.
     Hold,
-    /// Знімок, відео, записи, архів.
+    /// Блакитний: архів і медіа (знімок, відео, записи).
     Media,
-    /// Видалення, скасування.
+    /// Червоний: лише видалення.
     Danger,
-    /// Пристрої, камери, меню.
-    Accent,
 }
 
 impl Tone {
     #[cfg(test)]
-    pub const ALL: [Tone; 6] = [
-        Tone::Nav,
-        Tone::Go,
-        Tone::Hold,
-        Tone::Media,
-        Tone::Danger,
-        Tone::Accent,
-    ];
+    pub const ALL: [Tone; 5] = [Tone::Nav, Tone::Go, Tone::Hold, Tone::Media, Tone::Danger];
 
     /// Колір на темному (`dark`) чи світлому тлі.
     pub fn color(self, dark: bool) -> egui::Color32 {
@@ -44,8 +36,8 @@ impl Tone {
                 Tone::Go => C::from_rgb(0x4a, 0xde, 0x80),
                 Tone::Hold => C::from_rgb(0xfb, 0xbf, 0x24),
                 Tone::Media => C::from_rgb(0x38, 0xbd, 0xf8),
-                Tone::Danger => C::from_rgb(0xf8, 0x71, 0x71),
-                Tone::Accent => C::from_rgb(0xc4, 0xb5, 0xfd),
+                // Світліший за 0xf87171 (3,75:1 на наведеній кнопці): тепер ≥ 5,4:1.
+                Tone::Danger => C::from_rgb(0xfc, 0xa5, 0xa5),
             }
         } else {
             match self {
@@ -54,7 +46,6 @@ impl Tone {
                 Tone::Hold => C::from_rgb(0xa1, 0x4a, 0x07),
                 Tone::Media => C::from_rgb(0x03, 0x69, 0xa1),
                 Tone::Danger => C::from_rgb(0xb9, 0x1c, 0x1c),
-                Tone::Accent => C::from_rgb(0x6d, 0x28, 0xd9),
             }
         }
     }
@@ -141,6 +132,11 @@ mod tests {
         0.2126 * f(c.r()) + 0.7152 * f(c.g()) + 0.0722 * f(c.b())
     }
 
+    /// Колір `fg` (передмножений на альфу `a`) поверх непрозорого `bg`.
+    fn blend(fg: u8, bg: u8, a: u8) -> u8 {
+        (u16::from(fg) + u16::from(bg) * u16::from(255 - a) / 255).min(255) as u8
+    }
+
     fn contrast(a: egui::Color32, b: egui::Color32) -> f64 {
         let (x, y) = (luminance(a), luminance(b));
         (x.max(y) + 0.05) / (x.min(y) + 0.05)
@@ -160,6 +156,25 @@ mod tests {
                 for tone in Tone::ALL {
                     let c = contrast(tone.color(dark), bg);
                     assert!(c >= 3.0, "темна={dark} {tone:?} на {bg:?}: {c:.2}");
+                }
+            }
+            // Червоний на темній кнопці не тьмяніший за вимкнений нейтральний значок.
+            if dark {
+                let bg = v.widgets.inactive.weak_bg_fill;
+                let off = Tone::Nav.color(true).gamma_multiply(v.disabled_alpha());
+                let off = contrast(
+                    egui::Color32::from_rgb(
+                        blend(off.r(), bg.r(), off.a()),
+                        blend(off.g(), bg.g(), off.a()),
+                        blend(off.b(), bg.b(), off.a()),
+                    ),
+                    bg,
+                );
+                assert!(contrast(Tone::Danger.color(true), bg) > off);
+                // Аудит 8.9.1: червоний ≈5:1 і на звичайній, і на наведеній кнопці.
+                for bg in [bg, v.widgets.hovered.weak_bg_fill] {
+                    let c = contrast(Tone::Danger.color(true), bg);
+                    assert!(c >= 5.0, "червоний на {bg:?}: {c:.2}");
                 }
             }
             let c = contrast(v.selection.stroke.color, v.selection.bg_fill);

@@ -61,6 +61,8 @@ pub struct HcWindow {
     /// Коди перевірки, введені для вибраних пристроїв, за серійним номером.
     codes: HashMap<String, String>,
     note: Option<String>,
+    /// Чекає підтвердження «Вийти» чи «Забути акаунт»: видаляє збережений пароль і сесію.
+    confirm_forget: bool,
 }
 
 impl HcWindow {
@@ -88,11 +90,14 @@ impl HcWindow {
             selected: HashSet::new(),
             codes: HashMap::new(),
             note: None,
+            confirm_forget: false,
         }
     }
 
     /// Дія входу з даними форми, або `None`, якщо форма неповна (тоді показано помилку).
     fn sync_action(&mut self) -> Option<HcAction> {
+        // Новий запит змінює вигляд (вхід ↔ список): запит підтвердження не переноситься.
+        self.confirm_forget = false;
         let account = self.account.trim().to_owned();
         if account.is_empty() {
             self.error = Some("введіть логін акаунта (e-mail або телефон)".into());
@@ -292,9 +297,10 @@ impl HcWindow {
                 )
                 .clicked()
             {
-                actions.push(HcAction::Forget);
+                self.confirm_forget = true;
             }
         });
+        self.forget_confirmation(ui, actions);
         if submit
             && !self.busy
             && let Some(a) = self.sync_action()
@@ -427,15 +433,16 @@ impl HcWindow {
                 ui,
                 !self.busy,
                 crate::icons::ph::SIGN_OUT,
-                crate::icons::Tone::Hold,
+                crate::icons::Tone::Nav,
                 "Вийти з акаунта Hik-Connect",
                 "Зачекайте: йде запит",
             )
             .clicked()
             {
-                actions.push(HcAction::Forget);
+                self.confirm_forget = true;
             }
         });
+        self.forget_confirmation(ui, actions);
         if !writable {
             ui.colored_label(
                 ui.visuals().error_fg_color,
@@ -461,6 +468,44 @@ impl HcWindow {
             .collect();
         v.sort();
         v
+    }
+
+    /// Підтвердження перед «Вийти» і «Забути акаунт» (аудит 8.9.1): пароль і сесію буде
+    /// видалено зі сховища паролів, повернути їх можна лише новим входом.
+    fn forget_confirmation(&mut self, ui: &mut egui::Ui, actions: &mut Vec<HcAction>) {
+        if !self.confirm_forget {
+            return;
+        }
+        ui.add_space(6.0);
+        ui.label(
+            "Вийти й забути акаунт? Збережений пароль і сесію Hik-Connect буде видалено \
+             зі сховища паролів; додані пристрої лишаться в списку.",
+        );
+        ui.horizontal(|ui| {
+            if crate::icons::button_enabled(
+                ui,
+                !self.busy,
+                crate::icons::ph::TRASH,
+                crate::icons::Tone::Danger,
+                "Так, видалити пароль і сесію",
+                "Зачекайте: йде запит",
+            )
+            .clicked()
+            {
+                self.confirm_forget = false;
+                actions.push(HcAction::Forget);
+            }
+            if crate::icons::button(
+                ui,
+                crate::icons::ph::X,
+                crate::icons::Tone::Nav,
+                "Скасувати",
+            )
+            .clicked()
+            {
+                self.confirm_forget = false;
+            }
+        });
     }
 
     /// Акаунт забуто: порожня форма входу; запит, що ще виконується, відкидається.
