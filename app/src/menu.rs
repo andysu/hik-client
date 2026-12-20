@@ -36,15 +36,6 @@ pub fn menu_button(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
     out
 }
 
-/// Налаштування теми для `egui`.
-pub fn preference(theme: Theme) -> egui::ThemePreference {
-    match theme {
-        Theme::System => egui::ThemePreference::System,
-        Theme::Light => egui::ThemePreference::Light,
-        Theme::Dark => egui::ThemePreference::Dark,
-    }
-}
-
 /// Кольори теми: як у `egui`, але другорядний текст, помилки й посилання — не нижче
 /// 4,5:1 на фоні панелей і вікон (у типових `egui` вони 2,3–3,8:1).
 pub fn visuals(dark: bool) -> egui::Visuals {

@@ -80,6 +80,11 @@ impl Gpu {
         self.renderer.upload(&self.device, &self.queue, tile, frame)
     }
 
+    /// Колір проміжків між плитками (sRGB), 8.7.7.
+    pub fn set_gap(&mut self, rgb: [u8; 3]) {
+        self.renderer.set_gap(rgb);
+    }
+
     /// Прибрати кадр плитки (показувати порожньою).
     pub fn clear(&mut self, tile: usize) {
         self.renderer.clear(tile);

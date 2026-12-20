@@ -21,8 +21,7 @@ struct Tile {
     textures: Option<Textures>,
 }
 
-/// Колір проміжків між плитками (лінійний, для цілі sRGB і без неї однаковий на вигляд
-/// з точністю до гами; оформлення — окремим етапом).
+/// Колір проміжків між плитками, поки застосунок не задав свій ([`VideoRenderer::set_gap`]).
 const GAP_COLOR: wgpu::Color = wgpu::Color {
     r: 0.02,
     g: 0.02,
@@ -40,6 +39,7 @@ pub struct VideoRenderer {
     dummy: wgpu::Texture,
     target_srgb: bool,
     tiles: Vec<Tile>,
+    gap: wgpu::Color,
 }
 
 impl VideoRenderer {
@@ -160,6 +160,7 @@ impl VideoRenderer {
             sampler,
             dummy,
             target_srgb: target.is_srgb(),
+            gap: GAP_COLOR,
             tiles: Vec::new(),
         }
     }
@@ -318,6 +319,27 @@ impl VideoRenderer {
         }
     }
 
+    /// Колір проміжків між плитками в sRGB (0–255), як його задає тема застосунку. Для
+    /// цілі sRGB колір очищення лінійний, тож переводиться; для іншої — як є.
+    pub fn set_gap(&mut self, rgb: [u8; 3]) {
+        let f = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if !self.target_srgb {
+                v
+            } else if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        self.gap = wgpu::Color {
+            r: f(rgb[0]),
+            g: f(rgb[1]),
+            b: f(rgb[2]),
+            a: 1.0,
+        };
+    }
+
     /// Очистити ціль кольором проміжків і намалювати плитки за один прохід: комірка
     /// `cells[i]` заливається чорним, у неї вписується останній кадр плитки `i` (якщо є).
     /// Повертає прямокутник кадру кожної комірки.
@@ -334,7 +356,7 @@ impl VideoRenderer {
                 resolve_target: None,
                 depth_slice: None,
                 ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Clear(GAP_COLOR),
+                    load: wgpu::LoadOp::Clear(self.gap),
                     store: wgpu::StoreOp::Store,
                 },
             })],

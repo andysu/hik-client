@@ -15,6 +15,7 @@ mod hc_check;
 mod hikconnect_ui;
 mod icons;
 mod menu;
+mod palette;
 mod recorder;
 mod relay_source;
 mod secrets;
@@ -49,22 +50,12 @@ use tile::{Feed, Kind, MainAction, State, Tile};
 
 /// Відступ підпису і стану від країв плитки, логічні пікселі.
 const LABEL_MARGIN: f32 = 4.0;
-/// Підкладка під текстом (≈69 %). Навіть на білому кадрі білий текст на ній має контраст
-/// 8,2:1, текст кнопок egui (сірий 215) — 5,7:1, [`STATE_TEXT`] — 4,9:1.
-const PLATE: egui::Color32 = egui::Color32::from_black_alpha(176);
-/// Стан камери в списку і лічильник показаних камер: не нижче 4,9:1 на [`PLATE`].
-const STATE_TEXT: egui::Color32 = egui::Color32::from_gray(200);
-/// Стан, що потребує уваги («помилка», «немає сигналу»): не нижче 4,98:1 на [`PLATE`].
-const STATE_WARN: egui::Color32 = egui::Color32::from_rgb(255, 190, 90);
 /// Розмір тексту стану в списку камер (точки): не менше мінімуму macOS у 10 pt.
 const STATE_SIZE: f32 = 11.0;
-/// Затемнення застиглого кадру (≈55 %), поки плитка не показує живе відео.
-const STALE_DIM: egui::Color32 = egui::Color32::from_black_alpha(140);
-/// Колір рамки вибраної плитки.
-const SELECTED: egui::Color32 = egui::Color32::from_rgb(90, 160, 255);
 
 /// Повідомлення угорі посередині вікна на підкладці, поверх панелей.
 fn draw_notice(ctx: &egui::Context, text: &str) {
+    let pal = palette::of_ctx(ctx);
     let screen = ctx.viewport_rect();
     let painter = ctx.layer_painter(egui::LayerId::new(
         egui::Order::Tooltip,
@@ -73,7 +64,7 @@ fn draw_notice(ctx: &egui::Context, text: &str) {
     let galley = painter.layout(
         text.to_string(),
         egui::FontId::proportional(13.0),
-        egui::Color32::WHITE,
+        pal.text,
         (screen.width() - 48.0).clamp(1.0, 720.0),
     );
     let pad = egui::vec2(10.0, 6.0);
@@ -85,8 +76,8 @@ fn draw_notice(ctx: &egui::Context, text: &str) {
         ),
         size,
     );
-    painter.rect_filled(plate, 4.0, PLATE);
-    painter.galley(plate.min + pad, galley, egui::Color32::WHITE);
+    painter.rect_filled(plate, 4.0, pal.plate);
+    painter.galley(plate.min + pad, galley, pal.text);
 }
 
 /// Лише основний модифікатор: Command на macOS, Control на інших ОС.
@@ -488,6 +479,8 @@ struct App {
     about_icon: Option<egui::TextureHandle>,
     /// Тема, за якою вже поставлено іконку вікна і Dock (`true` — темна).
     icon_dark: Option<bool>,
+    /// Тема, вже задана рамці вікна (`Some(None)` — як у системі), 8.7.7.
+    window_theme: Option<Option<winit::window::Theme>>,
     /// Системна тема Linux з GNOME (`true` — темна); на інших ОС її дає winit.
     linux_dark: Option<bool>,
     /// Пристрій, що відкривається автоматично після створення вікна.
@@ -1182,9 +1175,10 @@ impl App {
             .and_then(|_| grid::hit(cells, self.tiles.len(), self.cursor.0, self.cursor.1))
             .filter(|&t| Some(t) != self.drag);
         let mut actions = Vec::new();
-        // Над відео — завжди темна тема: панелі лежать на темній підкладці.
-        self.egui.set_theme(egui::Theme::Dark);
+        // Над відео — та сама тема, що й скрізь (8.7.7); кольори панелей — `palette`.
+        self.egui.set_theme(self.egui_theme());
         let mut output = self.egui.run_ui(input, |ui| {
+            let pal = palette::of_ctx(ui.ctx());
             if self.about_open
                 && let Some(icon) = &self.about_icon
                 && !menu::about_window(ui.ctx(), icon)
@@ -1205,20 +1199,20 @@ impl App {
                 let painter = painter.with_clip_rect(r);
                 if let Some(a) = self.archive.as_ref().filter(|a| a.tile == i) {
                     if let Some(text) = a.status_text() {
-                        painter.rect_filled(r, 0.0, STALE_DIM);
+                        painter.rect_filled(r, 0.0, pal.veil);
                         let pad = egui::vec2(6.0, 3.0);
                         let mut job = egui::text::LayoutJob::simple(
                             text,
                             font,
-                            egui::Color32::WHITE,
+                            pal.text,
                             (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
                         );
                         job.halign = egui::Align::Center;
                         let galley = painter.layout_job(job);
                         let pos = r.center() - galley.rect.center().to_vec2();
                         let plate = galley.rect.translate(pos.to_vec2()).expand2(pad);
-                        painter.rect_filled(plate, 3.0, PLATE);
-                        painter.galley(pos, galley, egui::Color32::WHITE);
+                        painter.rect_filled(plate, 3.0, pal.plate);
+                        painter.galley(pos, galley, pal.text);
                     }
                     self.archive_panel(ui.ctx(), a, r, &mut actions);
                     continue;
@@ -1226,14 +1220,14 @@ impl App {
                 let status = tile.status_text(now);
                 if status.is_some() {
                     // Застиглий або порожній кадр затемнено, щоб його не сприйняли за живе відео.
-                    painter.rect_filled(r, 0.0, STALE_DIM);
+                    painter.rect_filled(r, 0.0, pal.veil);
                 }
                 // Підпис у лівому нижньому куті; довгий обрізається з «…».
                 let pad = egui::vec2(6.0, 3.0);
                 let mut job = egui::text::LayoutJob::simple_singleline(
                     tile.spec.label.clone(),
                     font.clone(),
-                    egui::Color32::WHITE,
+                    pal.text,
                 );
                 job.wrap = egui::text::TextWrapping::truncate_at_width(
                     (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
@@ -1246,8 +1240,8 @@ impl App {
                     ),
                     galley.size() + 2.0 * pad,
                 );
-                painter.rect_filled(label, 3.0, PLATE);
-                painter.galley(label.min + pad, galley, egui::Color32::WHITE);
+                painter.rect_filled(label, 3.0, pal.plate);
+                painter.galley(label.min + pad, galley, pal.text);
                 // Угорі ліворуч: стан основного потоку і технічна інформація.
                 let mut corner = Vec::new();
                 if self.maximized == Some(i)
@@ -1262,7 +1256,7 @@ impl App {
                     let job = egui::text::LayoutJob::simple(
                         corner.join("\n"),
                         font.clone(),
-                        egui::Color32::WHITE,
+                        pal.text,
                         (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
                     );
                     let galley = painter.layout_job(job);
@@ -1270,38 +1264,38 @@ impl App {
                         r.min + egui::vec2(LABEL_MARGIN, LABEL_MARGIN),
                         galley.size() + 2.0 * pad,
                     );
-                    painter.rect_filled(plate, 3.0, PLATE);
-                    painter.galley(plate.min + pad, galley, egui::Color32::WHITE);
+                    painter.rect_filled(plate, 3.0, pal.plate);
+                    painter.galley(plate.min + pad, galley, pal.text);
                 }
                 // Стан по центру на тій самій підкладці; довгий текст переноситься.
                 if let Some(text) = status {
                     let mut job = egui::text::LayoutJob::simple(
                         text,
                         font,
-                        egui::Color32::WHITE,
+                        pal.text,
                         (r.width() - 2.0 * (LABEL_MARGIN + pad.x)).max(1.0),
                     );
                     job.halign = egui::Align::Center;
                     let galley = painter.layout_job(job);
                     let pos = r.center() - galley.rect.center().to_vec2();
                     let plate = galley.rect.translate(pos.to_vec2()).expand2(pad);
-                    painter.rect_filled(plate, 3.0, PLATE);
-                    painter.galley(pos, galley, egui::Color32::WHITE);
+                    painter.rect_filled(plate, 3.0, pal.plate);
+                    painter.galley(pos, galley, pal.text);
                 }
                 if self.drag == Some(i) {
-                    painter.rect_filled(r, 0.0, egui::Color32::from_black_alpha(140));
+                    painter.rect_filled(r, 0.0, pal.veil);
                 }
                 if drop_on == Some(i) {
                     painter.rect_stroke(
                         r,
                         0.0,
-                        egui::Stroke::new(6.0, egui::Color32::from_black_alpha(200)),
+                        egui::Stroke::new(6.0, pal.under),
                         egui::StrokeKind::Inside,
                     );
                     painter.rect_stroke(
                         r,
                         0.0,
-                        egui::Stroke::new(4.0, SELECTED),
+                        egui::Stroke::new(4.0, pal.accent),
                         egui::StrokeKind::Inside,
                     );
                 } else if many && i == self.selected && self.maximized.is_none() {
@@ -1309,13 +1303,13 @@ impl App {
                     painter.rect_stroke(
                         r,
                         0.0,
-                        egui::Stroke::new(4.0, egui::Color32::from_black_alpha(200)),
+                        egui::Stroke::new(4.0, pal.under),
                         egui::StrokeKind::Inside,
                     );
                     painter.rect_stroke(
                         r,
                         0.0,
-                        egui::Stroke::new(2.0, SELECTED),
+                        egui::Stroke::new(2.0, pal.accent),
                         egui::StrokeKind::Inside,
                     );
                 }
@@ -1333,20 +1327,20 @@ impl App {
                 let galley = painter.layout_no_wrap(
                     t.spec.label.clone(),
                     egui::FontId::proportional(13.0),
-                    egui::Color32::WHITE,
+                    pal.text,
                 );
                 let at = egui::pos2(self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp)
                     + egui::vec2(12.0, 12.0);
                 let pad = egui::vec2(6.0, 3.0);
                 let plate = egui::Rect::from_min_size(at, galley.size() + 2.0 * pad);
-                painter.rect_filled(plate, 3.0, PLATE);
+                painter.rect_filled(plate, 3.0, pal.plate);
                 painter.rect_stroke(
                     plate,
                     3.0,
-                    egui::Stroke::new(1.0, SELECTED),
+                    egui::Stroke::new(1.0, pal.accent),
                     egui::StrokeKind::Inside,
                 );
-                painter.galley(plate.min + pad, galley, egui::Color32::WHITE);
+                painter.galley(plate.min + pad, galley, pal.text);
             }
             // Верхня панель і список камер — у живому перегляді; в архіві своя панель.
             if self.archive.is_none() {
@@ -1490,7 +1484,9 @@ impl App {
         {
             self.egui.memory_mut(|m| m.surrender_focus(id));
         }
+        let gap = palette::of(self.theme_dark()).gap;
         let gpu = self.gpu.as_mut().expect("перевірено вище");
+        gpu.set_gap([gap.r(), gap.g(), gap.b()]);
         if let Some(waited) = gpu.draw(&cells, overlay) {
             self.surface_wait.add(waited);
             self.redraw_time.add(started.elapsed());
@@ -2561,6 +2557,7 @@ impl App {
     /// Верхня панель: список камер, сітка, сторінки, розгортання, архів, інформація,
     /// повний екран.
     fn toolbar(&self, ctx: &egui::Context, actions: &mut Vec<UiAction>) -> egui::Rect {
+        let pal = palette::of_ctx(ctx);
         let fullscreen = self
             .gpu
             .as_ref()
@@ -2577,7 +2574,7 @@ impl App {
             .fixed_pos(egui::pos2(8.0, 8.0))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(PLATE)
+                    .fill(pal.plate)
                     .corner_radius(4.0)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
@@ -2709,6 +2706,7 @@ impl App {
         r: egui::Rect,
         actions: &mut Vec<UiAction>,
     ) -> egui::Rect {
+        let pal = palette::of_ctx(ctx);
         let maximized = self.maximized == Some(i);
         let can_archive = self.has_archive() && self.tiles[i].spec.channel.is_some();
         let many = self.tiles.len() > 1;
@@ -2721,7 +2719,7 @@ impl App {
             .constrain(true)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(PLATE)
+                    .fill(pal.plate)
                     .corner_radius(3.0)
                     .inner_margin(3.0)
                     .show(ui, |ui| {
@@ -2818,13 +2816,14 @@ impl App {
         now: Instant,
         actions: &mut Vec<UiAction>,
     ) -> egui::Rect {
+        let pal = palette::of_ctx(ctx);
         let can_archive = self.has_archive();
         egui::Area::new(egui::Id::unique("camera_list"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(8.0, TOOLBAR_ZONE))
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(PLATE)
+                    .fill(pal.plate)
                     .corner_radius(4.0)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
@@ -2846,7 +2845,7 @@ impl App {
                                     self.view.shown().len(),
                                     self.tiles.len()
                                 ))
-                                .color(STATE_TEXT),
+                                .color(pal.muted),
                             );
                         });
                         ui.add_space(2.0);
@@ -2885,9 +2884,9 @@ impl App {
                                             egui::RichText::new(state)
                                                 .size(STATE_SIZE)
                                                 .color(if warn {
-                                                    STATE_WARN
+                                                    pal.warn
                                                 } else {
-                                                    STATE_TEXT
+                                                    pal.muted
                                                 }),
                                         );
                                         if can_archive
@@ -2921,6 +2920,7 @@ impl App {
         actions: &mut Vec<UiAction>,
     ) {
         const WIDTH: f32 = 290.0;
+        let pal = palette::of_ctx(ctx);
         let rows = match &a.search {
             Search::Done(f) => archive::day_rows(f),
             _ => Vec::new(),
@@ -2938,7 +2938,7 @@ impl App {
             .constrain(false)
             .show(ctx, |ui| {
                 egui::Frame::new()
-                    .fill(PLATE)
+                    .fill(pal.plate)
                     .corner_radius(4.0)
                     .inner_margin(6.0)
                     .show(ui, |ui| {
@@ -2962,11 +2962,7 @@ impl App {
                             Search::Failed(_) => "Пошук не вдався".into(),
                             Search::Unavailable => "Список недоступний (без ISAPI)".into(),
                         };
-                        ui.label(
-                            egui::RichText::new(header)
-                                .strong()
-                                .color(egui::Color32::WHITE),
-                        );
+                        ui.label(egui::RichText::new(header).strong().color(pal.text));
                         ui.add_space(2.0);
                         egui::ScrollArea::vertical()
                             .max_height((bottom - top - 40.0).max(60.0))
@@ -2974,7 +2970,7 @@ impl App {
                                 for (i, row) in rows.iter().enumerate() {
                                     let mut text = egui::RichText::new(row.text()).monospace();
                                     if row.kind != archive::RowKind::Record {
-                                        text = text.color(STATE_TEXT);
+                                        text = text.color(pal.muted);
                                     }
                                     let resp = ui
                                         .selectable_label(current == Some(i), text)
@@ -3251,6 +3247,7 @@ impl App {
         r: egui::Rect,
         actions: &mut Vec<UiAction>,
     ) {
+        let pal = palette::of_ctx(ctx);
         let l = timeline::layout(r.width(), r.height());
         if a.list_open {
             Self::records_list(ctx, a, r, r.top() + l.panel.y, actions);
@@ -3269,8 +3266,9 @@ impl App {
                 ui.set_clip_rect(panel);
                 let painter = ui.painter().clone();
                 let small = egui::FontId::proportional(11.0);
-                let white = egui::Color32::WHITE;
-                painter.rect_filled(panel, 0.0, PLATE);
+                let white = pal.text;
+                let playhead = pal.playhead;
+                painter.rect_filled(panel, 0.0, pal.plate);
                 use icons::{Tone, ph};
                 let mut button =
                     |area: timeline::Area, icon: &str, tone: Tone, hint: &str, enabled: bool| {
@@ -3380,7 +3378,7 @@ impl App {
                                         job.bytes.load(Relaxed) as f64 / 1_048_576.0
                                     )
                                 };
-                                ui.label(egui::RichText::new(text).color(STATE_TEXT));
+                                ui.label(egui::RichText::new(text).color(pal.muted));
                                 if icons::button(
                                     ui,
                                     ph::X,
@@ -3448,13 +3446,13 @@ impl App {
                     &time,
                     0.0,
                     if stepping {
-                        format(egui::Color32::from_gray(110))
+                        format(pal.dim)
                     } else {
                         format(white)
                     },
                 );
                 if stepping {
-                    job.append(" (крок…)", 0.0, format(egui::Color32::from_gray(150)));
+                    job.append(" (крок…)", 0.0, format(pal.muted));
                 }
                 job.append(&format!(" · {}", parts.join(" · ")), 0.0, format(white));
                 job.wrap = egui::text::TextWrapping::truncate_at_width(status.width().max(1.0));
@@ -3484,7 +3482,7 @@ impl App {
                         win,
                     )));
                 }
-                painter.rect_filled(bar, 2.0, egui::Color32::from_gray(55));
+                painter.rect_filled(bar, 2.0, pal.bar);
                 let bar_painter = painter.with_clip_rect(bar);
                 for s in a
                     .records
@@ -3498,7 +3496,7 @@ impl App {
                             egui::pos2(x1.max(x0 + 1.0), bar.bottom() - 3.0),
                         ),
                         0.0,
-                        SELECTED,
+                        pal.accent,
                     );
                 }
                 // Без списку (`deviceError`): штрихування — записи там можуть бути.
@@ -3512,7 +3510,7 @@ impl App {
                         egui::pos2(x0, bar.top() + 3.0),
                         egui::pos2(x1.max(x0 + 1.0), bar.bottom() - 3.0),
                     );
-                    bar_painter.rect_filled(r, 0.0, egui::Color32::from_gray(90));
+                    bar_painter.rect_filled(r, 0.0, pal.unlisted);
                     let hatch = bar_painter.with_clip_rect(r.intersect(bar));
                     let mut hx = r.left() - r.height();
                     while hx < r.right() {
@@ -3521,7 +3519,7 @@ impl App {
                                 egui::pos2(hx, r.bottom()),
                                 egui::pos2(hx + r.height(), r.top()),
                             ],
-                            egui::Stroke::new(1.5, SELECTED),
+                            egui::Stroke::new(1.5, pal.accent),
                         );
                         hx += 6.0;
                     }
@@ -3534,7 +3532,7 @@ impl App {
                             egui::pos2(px + 1.0, bar.bottom()),
                         ),
                         0.0,
-                        white,
+                        playhead,
                     );
                 }
                 // Позначки і підписи під смугою.
@@ -3545,7 +3543,7 @@ impl App {
                             egui::pos2(tx, bar.bottom()),
                             egui::pos2(tx, bar.bottom() + 3.0),
                         ],
-                        egui::Stroke::new(1.0, egui::Color32::from_gray(170)),
+                        egui::Stroke::new(1.0, pal.muted),
                     );
                     let align = if tx <= bar.left() + 1.0 {
                         egui::Align2::LEFT_TOP
@@ -3559,14 +3557,14 @@ impl App {
                         align,
                         label,
                         small.clone(),
-                        egui::Color32::from_gray(210),
+                        pal.muted,
                     );
                 }
                 let hint = at(l.hint);
                 let mut job = egui::text::LayoutJob::simple_singleline(
-                    "Пробіл — пауза · , . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · S — знімок · PageUp/PageDown — доба · Z — масштаб · L — записи · Esc — живе відео".into(),
+                    "Пробіл — пауза · , — назад 1 с (Shift — 10 с) · . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · S — знімок · PageUp/PageDown — доба · Z — масштаб · L — записи · Esc — живе відео".into(),
                     small,
-                    egui::Color32::from_gray(190),
+                    pal.muted,
                 );
                 job.wrap = egui::text::TextWrapping::truncate_at_width(hint.width().max(1.0));
                 let galley = painter.layout_job(job);
@@ -3664,7 +3662,7 @@ impl App {
     ) -> (Overlay, egui::FullOutput, Vec<devices_ui::Action>) {
         let mut screen = self.devices.take().expect("перевірено викликачем");
         screen.theme = self.ui_state.theme;
-        self.egui.set_theme(menu::preference(self.ui_state.theme));
+        self.egui.set_theme(self.egui_theme());
         let mut actions = Vec::new();
         let mut closed = false;
         let mut output = self.egui.run_ui(input, |ui| {
@@ -4713,19 +4711,51 @@ impl App {
         self.redraw_window();
     }
 
+    /// Чи темна тема зараз: вибрана, а для «Як у системі» — системна. На Linux системну
+    /// дає GNOME (`linux_dark`): `Window::theme()` там після заданої вікну теми повертає
+    /// задану.
+    fn theme_dark(&self) -> bool {
+        let system = self
+            .linux_dark
+            .map(|d| {
+                if d {
+                    winit::window::Theme::Dark
+                } else {
+                    winit::window::Theme::Light
+                }
+            })
+            .or_else(|| self.gpu.as_ref().and_then(|g| g.window.theme()));
+        menu::is_dark(self.ui_state.theme, system)
+    }
+
+    /// Тема `egui` за [`Self::theme_dark`] (явно, а не «як у системі»: системну тему egui
+    /// бере з winit, а та на Linux її не знає).
+    fn egui_theme(&self) -> egui::Theme {
+        if self.theme_dark() {
+            egui::Theme::Dark
+        } else {
+            egui::Theme::Light
+        }
+    }
+
     /// Іконка вікна, панелі задач і Dock за вибраною темою (з системною — за системою).
     fn apply_theme_icons(&mut self) {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
         };
-        let system = gpu.window.theme().or(self.linux_dark.map(|d| {
-            if d {
-                winit::window::Theme::Dark
-            } else {
-                winit::window::Theme::Light
-            }
-        }));
-        let dark = menu::is_dark(self.ui_state.theme, system);
+        // Рамка й заголовок вікна — за вибраною темою; «Як у системі» — без примусу
+        // (8.7.7). Ставиться лише при зміні: на macOS це породжує `ThemeChanged`.
+        let wanted = match self.ui_state.theme {
+            ui_state::Theme::System => None,
+            ui_state::Theme::Light => Some(winit::window::Theme::Light),
+            ui_state::Theme::Dark => Some(winit::window::Theme::Dark),
+        };
+        if self.window_theme != Some(wanted) {
+            gpu.window.set_theme(wanted);
+            self.window_theme = Some(wanted);
+        }
+        let gpu = self.gpu.as_ref().expect("перевірено вище");
+        let dark = self.theme_dark();
         if self.icon_dark == Some(dark) {
             return;
         }
@@ -4849,16 +4879,14 @@ impl ApplicationHandler<UserEvent> for App {
                     gpu.window.theme(),
                     None,
                 ));
+                // Linux: winit системної теми не знає — береться з GNOME. Визначається до
+                // того, як вікну задано тему: потім `theme()` повертає задану.
+                let no_system_theme = gpu.window.theme().is_none();
                 self.gpu = Some(gpu);
                 menu::install_visuals(&self.egui);
                 icons::install(&self.egui);
                 self.apply_theme_icons();
-                // Linux: winit системної теми не знає — береться з GNOME.
-                if self
-                    .gpu
-                    .as_ref()
-                    .is_some_and(|g| g.window.theme().is_none())
-                {
+                if no_system_theme {
                     let proxy = self.proxy.clone();
                     menu::watch_linux_theme(move |dark| {
                         let _ = proxy.send_event(UserEvent::SystemTheme(dark));
@@ -5341,6 +5369,7 @@ fn run(
         about_open: false,
         about_icon: None,
         icon_dark: None,
+        window_theme: None,
         linux_dark: None,
         auto_open: None,
     };
