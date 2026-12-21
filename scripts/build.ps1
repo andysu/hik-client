@@ -65,6 +65,16 @@ function Find-VsTools {
     if ($path) { return $path } else { return $null }
 }
 
+# Visual Studio чи Build Tools, установлені будь-як (з компонентом C++ чи без): шлях і
+# ідентифікатор продукту.
+function Find-VsInstall {
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (-not (Test-Path $vswhere)) { return $null }
+    $path = & $vswhere -latest -products * -property installationPath
+    $product = & $vswhere -latest -products * -property productId
+    if ($path) { return @{ Path = "$path"; Product = "$product" } } else { return $null }
+}
+
 function Find-LibClang {
     $dirs = @()
     if ($env:LIBCLANG_PATH) { $dirs += $env:LIBCLANG_PATH }
@@ -113,6 +123,32 @@ if ($missing.Count -gt 0) {
         exit 1
     }
     foreach ($c in $missing) {
+        $vs = if ($c.Name -eq 'msvc') { Find-VsInstall } else { $null }
+        if ($vs) {
+            # Visual Studio чи Build Tools уже є, але без компонента C++: winget install такий
+            # пакет не змінює («оновлень не знайдено»), компонент додає Visual Studio Installer.
+            $workload = if ($vs.Product -eq 'Microsoft.VisualStudio.Product.BuildTools') {
+                'Microsoft.VisualStudio.Workload.VCTools'
+            } else {
+                'Microsoft.VisualStudio.Workload.NativeDesktop'
+            }
+            $setup = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\setup.exe'
+            $sargs = "modify --installPath `"$($vs.Path)`" --add $workload --includeRecommended --passive --norestart"
+            Write-Host ''
+            Write-Host "У $($vs.Path) немає компонента C++. Додати: `"$setup`" $sargs"
+            if (-not (Ask 'Додати? (Windows попросить права адміністратора)')) {
+                Write-Host 'Без цього збірка неможлива.'
+                exit 1
+            }
+            $p = Start-Process -FilePath $setup -ArgumentList $sargs -Verb RunAs -Wait -PassThru
+            # 3010 — встановлено, потрібне перезавантаження.
+            if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) {
+                Write-Host "Visual Studio Installer завершився з кодом $($p.ExitCode)"
+                exit 1
+            }
+            if ($p.ExitCode -eq 3010) { Write-Host 'Компонент додано; Windows просить перезавантаження.' }
+            continue
+        }
         # Лише джерело winget: усі пакети тут звідти, а збій іншого джерела (наприклад,
         # msstore з помилкою сертифіката 0x8a15005e) інакше зупиняє встановлення.
         $wargs = @('install', '--id', $c.Id, '-e', '--source', 'winget',
