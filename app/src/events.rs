@@ -250,7 +250,7 @@ fn run(cfg: Config, stop: &AtomicBool, send: &dyn Fn(Message) -> bool) {
             Err(e) => e.to_string(),
             Ok(()) => "реєстратор закрив з'єднання".into(),
         };
-        eprintln!("події: {reason}; повтор через {} с", wait.as_secs());
+        tracing::info!("події: {reason}; повтор через {} с", wait.as_secs());
         if !send(Message::Link(Link::Lost(reason, wait))) {
             return;
         }

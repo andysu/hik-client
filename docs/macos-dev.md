@@ -247,7 +247,7 @@ target/release/hikview 2>&1 | grep -E 'ISAPI|відкрито|пароль|не 
 ./scripts/package-macos.sh
 open dist/HikView.app
 ```
-Скрипт потребує локальної збірки FFmpeg (`./scripts/build-ffmpeg.sh`). Результат: `dist/HikView.app` і `dist/HikView-<версія>-<арх>.zip` з файлом `.sha256`. Пакет запускає `hikview` без аргументів: відкривається екран пристроїв (або пристрій, відкритий під час минулого виходу). Список — у `~/Library/Application Support/HikView/devices.toml`, паролі — у Keychain. Вивід застосунку — у `~/Library/Logs/HikView/hikview.log` (перезаписується при кожному запуску з пакета). Файл `launcher.conf` від попереднього запускача більше не потрібен, його можна видалити.
+Скрипт потребує локальної збірки FFmpeg (`./scripts/build-ffmpeg.sh`). Результат: `dist/HikView.app` і `dist/HikView-<версія>-<арх>.zip` з файлом `.sha256`. Пакет запускає `hikview` без аргументів: відкривається екран пристроїв (або пристрій, відкритий під час минулого виходу). Список — у `~/Library/Application Support/HikView/devices.toml`, паролі — у Keychain. Журнал — у `~/Library/Logs/HikView/hikview.log` (дописується; понад 5 МБ — ротація, до 5 файлів; Фаза 12.1). Файл `launcher.conf` від попереднього запускача більше не потрібен, його можна видалити.
 
 Без нотаризації. На тому самому Mac пакет відкривається звичайно. Скопійований на інший Mac zip macOS блокує як завантажений з мережі: відкрити через контекстне меню «Відкрити» або зняти позначку `xattr -dr com.apple.quarantine HikView.app`.
 

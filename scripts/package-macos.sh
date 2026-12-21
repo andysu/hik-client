@@ -17,7 +17,7 @@
 #   HIKVIEW_SIGN_IDENTITY=-            — ad-hoc, без сертифіката.
 #
 # Пакет запускає hikview без аргументів: відкривається екран пристроїв (Фаза 8).
-# Паролі — у Keychain, журнал — ~/Library/Logs/HikView/hikview.log.
+# Паролі — у Keychain, журнал — ~/Library/Logs/HikView/hikview.log (з ротацією).
 #
 # Сумісно з bash 3.2 (стандартний на macOS).
 set -euo pipefail

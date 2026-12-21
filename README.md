@@ -336,7 +336,7 @@ cargo run --release -p hikview-stream --example ffmpeg_info -- <файл або 
 ```bash
 cargo run -p hikview-render --example window -- --seconds 5
 ```
-Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md). Тестовий пакет `HikView.app` для Mac збирає `./scripts/package-macos.sh` (на Mac, після збірки FFmpeg): застосунок запускається подвійним кліком і відкриває екран пристроїв; журнал — у `~/Library/Logs/HikView/hikview.log`.
+Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md). Тестовий пакет `HikView.app` для Mac збирає `./scripts/package-macos.sh` (на Mac, після збірки FFmpeg): застосунок запускається подвійним кліком і відкриває екран пристроїв; журнал — у `~/Library/Logs/HikView/hikview.log` (див. «Журнал і діагностика»).
 
 Утиліта замірів `hikview-probe` (Фаза 1): підключення, декодування, лічильники кадрів, бітрейт, GOP, час декодування.
 ```bash
@@ -423,6 +423,10 @@ source third_party/ffmpeg/env.sh
 На macOS потрібні Xcode Command Line Tools, на Linux gcc і make. `nasm` скрипт за потреби збирає сам. Для компіляції `ffmpeg-next` (bindgen) потрібен libclang: на macOS він у Command Line Tools, на Fedora — пакет `clang-libs`.
 
 Рішення про спосіб поширення (динамічна чи статична збірка) приймається у Фазі 13 з огляду на ліцензію FFmpeg (LGPL).
+
+### Журнал і діагностика
+
+Журнал (Фаза 12.1) пишеться в термінал і у файл `hikview.log`: `~/Library/Logs/HikView` (macOS), `~/.local/state/hikview` (Linux, з урахуванням `XDG_STATE_HOME`), `%LOCALAPPDATA%\HikView\logs` (Windows); шлях — другим рядком журналу. У файлі кожен рядок має місцевий час з мілісекундами і рівень; файл дописується, а коли перевищує 5 МБ, стає `hikview.1.log` (зберігається до 5 файлів). Рівень задає `HIKVIEW_LOG`: `error`, `warn`, `info` (типово), `debug`, `trace`. Пароль в адресі (`rtsp://user:пароль@…`) замінюється на `***` і в терміналі, і у файлі.
 
 ## 11. Цілі продуктивності (мають бути виміряні)
 

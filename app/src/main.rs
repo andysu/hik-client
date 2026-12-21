@@ -15,6 +15,7 @@ mod grid;
 mod hc_check;
 mod hikconnect_ui;
 mod icons;
+mod log;
 mod menu;
 mod palette;
 mod recorder;
@@ -913,7 +914,7 @@ impl App {
             let _ = main.slot.take();
         }
         self.start_feed(i, Kind::Main);
-        eprintln!("{}: запит основного потоку", self.tiles[i].spec.label);
+        tracing::info!("{}: запит основного потоку", self.tiles[i].spec.label);
         // Потік воркера не запустився: подій від нього не буде.
         if let Some(State::Failed(e)) = self.tiles[i].main.as_ref().map(|m| m.state.clone()) {
             self.tiles[i].main_notice = Some(format!("Основний потік недоступний: {e}"));
@@ -960,7 +961,7 @@ impl App {
                 // Субпотік, що ще чекає в черзі запуску, теж не запускаємо.
                 self.start_queue.retain(|&q| q != i);
                 let t = &mut self.tiles[i];
-                eprintln!(
+                tracing::info!(
                     "{}: немає вільних сесій для основного потоку, субпотік зупинено",
                     t.spec.label
                 );
@@ -972,7 +973,7 @@ impl App {
             MainAction::RestoreSub => {
                 let t = &mut self.tiles[i];
                 t.sub_released = false;
-                eprintln!(
+                tracing::info!(
                     "{}: основний потік перепідключається, субпотік знову запущено",
                     t.spec.label
                 );
@@ -992,7 +993,7 @@ impl App {
                     self.start_feed(i, Kind::Sub);
                 }
                 if let Some(n) = notice {
-                    eprintln!("{}: {n}", self.tiles[i].spec.label);
+                    tracing::info!("{}: {n}", self.tiles[i].spec.label);
                 }
             }
         }
@@ -1002,7 +1003,7 @@ impl App {
         if self.paused {
             return;
         }
-        eprintln!(
+        tracing::info!(
             "вікно приховане довше {} с: потоки зупинено",
             HIDE_PAUSE.as_secs()
         );
@@ -1052,7 +1053,7 @@ impl App {
         if !self.paused {
             return;
         }
-        eprintln!("вікно знову видно: потоки запускаються");
+        tracing::info!("вікно знову видно: потоки запускаються");
         self.paused = false;
         self.queue_all();
         if let Some(at) = self.archive.as_mut().and_then(|a| a.resume_at.take()) {
@@ -1476,7 +1477,7 @@ impl App {
                         self.tiles[i].last_frame = Some(started);
                         self.tiles[i].image = Some(stamped);
                     }
-                    Err(e) => eprintln!("архів: кадр відкинуто: {e}"),
+                    Err(e) => tracing::info!("архів: кадр відкинуто: {e}"),
                 }
                 continue;
             }
@@ -1503,7 +1504,7 @@ impl App {
                     if kind == Kind::Main
                         && let Some(waited) = t.main_frame_shown(started)
                     {
-                        eprintln!(
+                        tracing::info!(
                             "{}: основний потік — перший кадр через {:.2} с",
                             t.spec.label,
                             waited.as_secs_f64()
@@ -1516,7 +1517,7 @@ impl App {
                     t.last_frame = Some(started);
                     t.image = Some(stamped);
                 }
-                Err(e) => eprintln!("{}: кадр відкинуто: {e}", self.tiles[i].spec.label),
+                Err(e) => tracing::info!("{}: кадр відкинуто: {e}", self.tiles[i].spec.label),
             }
         }
         let cells = self.cells();
@@ -1948,7 +1949,7 @@ impl App {
             return;
         }
         let Some(channel) = self.tiles[i].spec.channel else {
-            eprintln!(
+            tracing::info!(
                 "{}: архів є лише для камер реєстратора чи Hik-Connect",
                 self.tiles[i].spec.label
             );
@@ -1966,7 +1967,7 @@ impl App {
                 }
             }
             (None, None) => {
-                eprintln!(
+                tracing::info!(
                     "{}: архів є лише для камер реєстратора чи Hik-Connect",
                     self.tiles[i].spec.label
                 );
@@ -1988,7 +1989,7 @@ impl App {
         let today = archive::local_now().day_start();
         let day = match date {
             Some(d) if d.seconds() > today.seconds() => {
-                eprintln!(
+                tracing::info!(
                     "архів: доба {} ще не настала, показується сьогодні",
                     &d.isapi()[..10]
                 );
@@ -2008,7 +2009,7 @@ impl App {
         t.sub.state = State::Idle;
         t.sub.set_hidden(true);
         let _ = t.sub.slot.take();
-        eprintln!("{}: архів", self.tiles[i].spec.label);
+        tracing::info!("{}: архів", self.tiles[i].spec.label);
         self.archive_open_day(day, at);
     }
 
@@ -2032,7 +2033,7 @@ impl App {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.clear(i);
         }
-        eprintln!("{}: архів закрито, живе відео", self.tiles[i].spec.label);
+        tracing::info!("{}: архів закрито, живе відео", self.tiles[i].spec.label);
         if !self.paused {
             self.start_feed(i, Kind::Sub);
             if live && self.maximized == Some(i) {
@@ -2071,7 +2072,7 @@ impl App {
         if let Some(gpu) = self.gpu.as_mut() {
             gpu.clear(tile);
         }
-        eprintln!("архів: доба {}", &day.isapi()[..10]);
+        tracing::info!("архів: доба {}", &day.isapi()[..10]);
         let start = match at {
             Some(s) => Start::At((day.seconds() + s) * 1000),
             None if day == today => Start::Recent((now.seconds() - archive::TODAY_LAG_S) * 1000),
@@ -2180,7 +2181,7 @@ impl App {
         {
             s.send(Control::Speed(a.speed));
         }
-        eprintln!("архів: відтворення з {}", clock(t));
+        tracing::info!("архів: відтворення з {}", clock(t));
         self.redraw_window();
     }
 
@@ -2190,7 +2191,7 @@ impl App {
             return;
         };
         let Some(t) = a.snap(t, forward) else {
-            eprintln!(
+            tracing::info!(
                 "архів: {} запису за цю добу немає",
                 if forward { "далі" } else { "раніше" }
             );
@@ -2208,7 +2209,7 @@ impl App {
                 a.seek = Some((t, Instant::now()));
                 a.fallback.clear();
                 a.paused = false;
-                eprintln!("архів: перемотка на {}", clock(t));
+                tracing::info!("архів: перемотка на {}", clock(t));
                 self.redraw_window();
             }
             // Воркер завершився (кінець запису, немає запису): запустити заново.
@@ -2263,7 +2264,7 @@ impl App {
                 Ok(p) => format!("Стоп-кадр збережено: {}", p.display()),
                 Err(e) => format!("Стоп-кадр не збережено: {e}"),
             };
-            eprintln!("{text}");
+            tracing::info!("{text}");
             let _ = proxy.send_event(UserEvent::Notice(text));
         });
     }
@@ -2320,7 +2321,7 @@ impl App {
             Arc::clone(&job.remuxing),
         );
         let proxy = self.proxy.clone();
-        eprintln!(
+        tracing::info!(
             "відео: {} — {} з файла {}",
             clock(file_start + from),
             clock(file_start + to),
@@ -2382,7 +2383,7 @@ impl App {
                         format!("Відео не збережено: {e}")
                     }
                 };
-                eprintln!("{text}");
+                tracing::info!("{text}");
                 let _ = proxy.send_event(UserEvent::ClipDone(text));
             });
         match spawned {
@@ -2465,7 +2466,7 @@ impl App {
             (State::Running, Some(s)) if a.seek.is_none() => {
                 a.paused = !a.paused;
                 let at = a.position().map(clock).unwrap_or_else(|| "—".into());
-                eprintln!(
+                tracing::info!(
                     "архів: {} на {at}",
                     if a.paused {
                         "пауза"
@@ -2491,7 +2492,7 @@ impl App {
             (_, Some(s)) if a.paused => {
                 a.paused = false;
                 a.pending_pause = false;
-                eprintln!("архів: продовження під час перевідкриття");
+                tracing::info!("архів: продовження під час перевідкриття");
                 s.send(Control::Resume);
             }
             // Буферизація: пауза поставиться з першим кадром.
@@ -2505,7 +2506,7 @@ impl App {
             return;
         };
         if a.relay && speed != Speed::Normal {
-            eprintln!(
+            tracing::info!(
                 "архів через Hik-Connect: лише швидкість x1 (ретранслятор віддає запис у реальному часі)"
             );
             return;
@@ -3222,7 +3223,7 @@ impl App {
             return;
         }
         match &event {
-            SourceEvent::Opened(info) => eprintln!(
+            SourceEvent::Opened(info) => tracing::info!(
                 "архів: відкрито {}x{} {}, апаратний пристрій: {}",
                 info.width,
                 info.height,
@@ -3240,7 +3241,7 @@ impl App {
                     a.pending_pause = false;
                 }
                 if let Some((t, since)) = a.seek.take() {
-                    eprintln!(
+                    tracing::info!(
                         "архів: перший кадр через {:.0} мс (ціль {})",
                         since.elapsed().as_secs_f64() * 1000.0,
                         clock(t)
@@ -3251,7 +3252,7 @@ impl App {
                 error,
                 attempt,
                 delay,
-            } => eprintln!(
+            } => tracing::warn!(
                 "архів: {error}; спроба {attempt}, наступна через {:.1} с",
                 delay.as_secs_f64()
             ),
@@ -3259,7 +3260,7 @@ impl App {
                 let next = a.fallback.remove(0);
                 let rest = std::mem::take(&mut a.fallback);
                 let pause = a.pending_pause;
-                eprintln!(
+                tracing::warn!(
                     "архів: запис з {} ще недоступний, старт з {}",
                     a.position().map(clock).unwrap_or_else(|| "—".into()),
                     clock(next)
@@ -3273,7 +3274,7 @@ impl App {
             }
             SourceEvent::Failed(e) => {
                 a.seek = None;
-                eprintln!("архів: {e}");
+                tracing::info!("архів: {e}");
             }
             SourceEvent::Ended => {
                 a.seek = None;
@@ -3284,12 +3285,12 @@ impl App {
                     .then(|| a.position())
                     .flatten()
                     .and_then(|p| archive::next_record(&a.records, p));
-                eprintln!(
+                tracing::info!(
                     "архів: кінець запису, позиція {}",
                     a.position().map(clock).unwrap_or_default()
                 );
                 if let Some(t) = next {
-                    eprintln!("архів: наступний запис з {}", clock(t));
+                    tracing::info!("архів: наступний запис з {}", clock(t));
                     self.archive_play(t);
                     return;
                 }
@@ -3300,7 +3301,7 @@ impl App {
                     && a.waiting.is_none()
                     && let Some(p) = a.position()
                 {
-                    eprintln!("архів: оновлення списку записів після {}", clock(p));
+                    tracing::info!("архів: оновлення списку записів після {}", clock(p));
                     a.waiting = Some(Start::Continue(p));
                     a.feed.apply(event);
                     self.start_search();
@@ -3345,7 +3346,7 @@ impl App {
                         found.pending = archive::today_pending(&known, a.day, now);
                     }
                 }
-                eprintln!(
+                tracing::info!(
                     "архів: пошук: відрізків {}, проміжків запису {}, за {} мс{}",
                     found.segments,
                     found.records.len(),
@@ -3357,7 +3358,7 @@ impl App {
                         .unwrap_or_default()
                 );
                 if !found.unavailable.is_empty() {
-                    eprintln!(
+                    tracing::info!(
                         "архів: реєстратор не віддав список за {} періоди(ів) (deviceError)",
                         found.unavailable.len()
                     );
@@ -3381,7 +3382,7 @@ impl App {
                 a.search = Search::Done(found);
             }
             Err(e) => {
-                eprintln!("архів: пошук не вдався: {e}");
+                tracing::info!("архів: пошук не вдався: {e}");
                 a.search = Search::Failed(e);
             }
         }
@@ -3403,7 +3404,7 @@ impl App {
         // `None` — записів за добу немає: нічого не відкривати.
         let Some(t) = a.start_time(start) else {
             if let Start::Continue(p) = start {
-                eprintln!("архів: нових записів після {} немає", clock(p));
+                tracing::info!("архів: нових записів після {} немає", clock(p));
             }
             return;
         };
@@ -4172,7 +4173,7 @@ impl App {
         };
         screen.status = None;
         screen.opening = Some(id.clone());
-        eprintln!("{}: відкриття через Hik-Connect", device.name);
+        tracing::info!("{}: відкриття через Hik-Connect", device.name);
         let timeout = self.args.timeout;
         self.secret_job(move |passwords, proxy| {
             let mut store_error = None;
@@ -4560,7 +4561,7 @@ impl App {
                 let event = match query_device(id, args, password.clone(), remember) {
                     DevEvent::Unreachable { id, message } if fallback.is_some() => {
                         let args = fallback.expect("перевірено вище");
-                        eprintln!("основна адреса не відповідає ({message}); запасна адреса");
+                        tracing::info!("основна адреса не відповідає ({message}); запасна адреса");
                         match query_device(id, args, password, remember) {
                             DevEvent::Unreachable { id, message: m2 } => DevEvent::Unreachable {
                                 id,
@@ -4628,7 +4629,7 @@ impl App {
                 match &info {
                     Ok(text) if !text.is_empty() => screen.set_info(&id, text.clone()),
                     Ok(_) => {}
-                    Err(e) => eprintln!("{name}: ISAPI: {e}; відкрито з каналом 1"),
+                    Err(e) => tracing::info!("{name}: ISAPI: {e}; відкрито з каналом 1"),
                 }
                 match remember {
                     Remember::Stored => {}
@@ -4645,7 +4646,7 @@ impl App {
                         });
                     }
                 }
-                eprintln!("{name}: відкрито");
+                tracing::info!("{name}: відкрито");
                 self.devices_hidden = self.devices.take();
                 let saved = self.ui_state.view_of(&id);
                 self.start_view(*args, Some(password), saved, None);
@@ -4670,7 +4671,7 @@ impl App {
                     .get(&id)
                     .is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect)
                 {
-                    eprintln!("за адресою не відкрито ({reason}); через Hik-Connect");
+                    tracing::warn!("за адресою не відкрито ({reason}); через Hik-Connect");
                     return self.open_relay(id, Some(reason));
                 }
                 screen.ask_password(&id, reason);
@@ -4687,7 +4688,7 @@ impl App {
                 // Пристрій з Hik-Connect, що не відповідає за адресою (за NAT), —
                 // через ретранслятор.
                 if device.is_some_and(|d| d.source == hikview_core::devices::Source::Hikconnect) {
-                    eprintln!("за адресою не відповідає ({message}); через Hik-Connect");
+                    tracing::info!("за адресою не відповідає ({message}); через Hik-Connect");
                     return self.open_relay(id, Some(message));
                 }
                 screen.opening = None;
@@ -4725,7 +4726,7 @@ impl App {
                 }
                 let mut args = args::empty();
                 if channels.len() > args::MAX_SOURCES {
-                    eprintln!(
+                    tracing::info!(
                         "{name}: каналів {}, у сітці показано перші {}",
                         channels.len(),
                         args::MAX_SOURCES
@@ -4742,7 +4743,7 @@ impl App {
                     })
                     .collect();
                 args.timeout = self.args.timeout;
-                eprintln!(
+                tracing::info!(
                     "{name}: відкрито через Hik-Connect, каналів {}",
                     channels.len()
                 );
@@ -4805,7 +4806,7 @@ impl App {
                     )),
                 };
                 if let Some(text) = text {
-                    eprintln!("{text}");
+                    tracing::info!("{text}");
                     if let Some(s) = self.devices.as_mut().or(self.devices_hidden.as_mut()) {
                         s.set_status(text, true);
                     }
@@ -5244,7 +5245,7 @@ impl App {
             return;
         };
         if let Err(e) = ui_state::save(path, &self.ui_state) {
-            eprintln!("стан вікна не збережено: {e}");
+            tracing::warn!("стан вікна не збережено: {e}");
         }
     }
 }
@@ -5337,7 +5338,7 @@ impl ApplicationHandler<UserEvent> for App {
             .and_then(|w| Gpu::new(Arc::new(w)).map_err(|e| e.to_string()));
         match gpu {
             Ok(gpu) => {
-                eprintln!("{}", gpu.describe());
+                tracing::info!("{}", gpu.describe());
                 // Масштаб накладки клавішами (Ctrl +/-) зсунув би її відносно відео:
                 // комірки плиток переводяться в точки лише за масштабом екрана.
                 self.egui.options_mut(|o| o.zoom_with_keyboard = false);
@@ -5377,7 +5378,9 @@ impl ApplicationHandler<UserEvent> for App {
                         .position(|t| t.spec.channel == Some(start.channel))
                     {
                         Some(i) => self.enter_archive(i, start.date, start.at),
-                        None => eprintln!("--archive: каналу {} немає серед плиток", start.channel),
+                        None => {
+                            tracing::info!("--archive: каналу {} немає серед плиток", start.channel)
+                        }
                     }
                 }
                 self.update_title();
@@ -5469,7 +5472,7 @@ impl ApplicationHandler<UserEvent> for App {
                     Kind::Main => format!("{} (основний потік)", self.tiles[i].spec.label),
                 };
                 match &event {
-                    SourceEvent::Opened(info) => eprintln!(
+                    SourceEvent::Opened(info) => tracing::info!(
                         "{label}: відкрито {}x{} {}, апаратний пристрій: {}",
                         info.width,
                         info.height,
@@ -5480,11 +5483,11 @@ impl ApplicationHandler<UserEvent> for App {
                         error,
                         attempt,
                         delay,
-                    } => eprintln!(
+                    } => tracing::warn!(
                         "{label}: помилка джерела: {error}; спроба {attempt}, наступна через {:.1} с",
                         delay.as_secs_f64()
                     ),
-                    SourceEvent::Failed(e) => eprintln!("{label}: помилка джерела: {e}"),
+                    SourceEvent::Failed(e) => tracing::warn!("{label}: помилка джерела: {e}"),
                     _ => {}
                 }
                 if let SourceEvent::Failed(e @ StreamError::Key(_)) = &event
@@ -5652,32 +5655,6 @@ impl ApplicationHandler<UserEvent> for App {
     }
 }
 
-/// Запуск із пакета HikView.app (Finder, Dock): виводу в термінал немає, тож журнал
-/// пишеться у `~/Library/Logs/HikView/hikview.log` (перезаписується при кожному запуску).
-#[cfg(target_os = "macos")]
-fn log_to_file_in_bundle() {
-    use std::os::fd::AsRawFd;
-    let in_bundle =
-        std::env::current_exe().is_ok_and(|p| p.to_string_lossy().contains(".app/Contents/MacOS/"));
-    let Some(home) = std::env::var_os("HOME").filter(|_| in_bundle) else {
-        return;
-    };
-    let dir = std::path::PathBuf::from(home).join("Library/Logs/HikView");
-    let file =
-        std::fs::create_dir_all(&dir).and_then(|()| std::fs::File::create(dir.join("hikview.log")));
-    if let Ok(f) = file {
-        // SAFETY: dup2 замінює дескриптори 1 і 2 копією відкритого файлу; `f` живе до
-        // кінця виклику, копії — до кінця процесу.
-        unsafe {
-            libc::dup2(f.as_raw_fd(), 1);
-            libc::dup2(f.as_raw_fd(), 2);
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-fn log_to_file_in_bundle() {}
-
 /// Рядок версії застосунку з версією FFmpeg.
 fn version_line() -> String {
     format!(
@@ -5707,11 +5684,12 @@ fn main() -> ExitCode {
         .skip(1)
         .filter(|a| !a.starts_with("-psn_"))
         .collect();
-    if argv.is_empty() {
-        log_to_file_in_bundle();
-    }
     if !argv.iter().any(|a| a == "-h" || a == "--help") {
-        eprintln!("{}", version_line());
+        let file = log::init();
+        tracing::info!("{}", version_line());
+        if let Some(f) = file {
+            tracing::info!("журнал: {}", f.display());
+        }
     }
     if let Some((path, seconds)) = args::devices_mode(&argv) {
         return run(args::empty(), None, Some(path), seconds);
@@ -5735,7 +5713,9 @@ fn main() -> ExitCode {
             .iter()
             .any(|s| hikview_stream::source::is_rtsp(&s.source) && !rtsp::has_user(&s.source))
     {
-        eprintln!("увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL)");
+        tracing::warn!(
+            "увага: HIK_PASS задано, але користувача не вказано (--user або user@ в URL)"
+        );
     }
     if password.is_none()
         && args
@@ -5743,7 +5723,7 @@ fn main() -> ExitCode {
             .iter()
             .any(|s| hikview_stream::source::is_rtsp(&s.source) && rtsp::has_user(&s.source))
     {
-        eprintln!(
+        tracing::warn!(
             "увага: HIK_PASS не задано, підключення без пароля; задайте його: read -rs HIK_PASS && export HIK_PASS"
         );
     }
@@ -5752,7 +5732,7 @@ fn main() -> ExitCode {
     // з таймаутом --timeout-ms; недоступний хост зупиняє опитування на першому запиті.
     let _ = recorder::query(&mut args, password.as_deref());
     if let Err(e) = args::check_maximized(&args) {
-        eprintln!("помилка: {e}");
+        tracing::warn!("помилка: {e}");
         return ExitCode::from(1);
     }
     let seconds = args.seconds;
@@ -5770,7 +5750,7 @@ fn run(
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
-            eprintln!("помилка: не вдалося створити цикл подій: {e}");
+            tracing::warn!("помилка: не вдалося створити цикл подій: {e}");
             return ExitCode::from(1);
         }
     };
@@ -5785,7 +5765,7 @@ fn run(
         Some(p) => {
             let (state, error) = ui_state::load(p);
             if let Some(e) = error {
-                eprintln!("стан вікна не прочитано, типові значення: {e}");
+                tracing::warn!("стан вікна не прочитано, типові значення: {e}");
             }
             state
         }
@@ -5869,12 +5849,12 @@ fn run(
             .is_some_and(|s| s.list.get(id).is_some())
     });
     if let Err(e) = event_loop.run_app(&mut app) {
-        eprintln!("помилка циклу подій: {e}");
+        tracing::warn!("помилка циклу подій: {e}");
         return ExitCode::from(1);
     }
     app.stop_all();
     if let Some(e) = &app.error {
-        eprintln!("помилка: {e}");
+        tracing::warn!("помилка: {e}");
         return ExitCode::from(1);
     }
     println!("{}", app.summary());

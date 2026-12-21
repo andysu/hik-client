@@ -307,7 +307,7 @@ pub fn take_os_commands(commands: &mut Vec<egui::OutputCommand>) {
 /// Відкрити вебадресу (лише `https://` і `http://`) у переглядачі за замовчуванням.
 fn open_url(url: &str) {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
-        eprintln!("посилання не відкрито: не вебадреса");
+        tracing::warn!("посилання не відкрито: не вебадреса");
         return;
     }
     let mut cmd = if cfg!(target_os = "macos") {
@@ -326,7 +326,7 @@ fn open_url(url: &str) {
                 let _ = child.wait();
             });
         }
-        Err(e) => eprintln!("посилання не відкрито: {e}"),
+        Err(e) => tracing::warn!("посилання не відкрито: {e}"),
     }
 }
 
@@ -388,7 +388,7 @@ fn copy_text(text: &str) {
         });
         return;
     }
-    eprintln!("буфер обміну недоступний: немає wl-copy, xclip чи xsel");
+    tracing::warn!("буфер обміну недоступний: немає wl-copy, xclip чи xsel");
 }
 
 /// Base64 (RFC 4648, з доповненням).

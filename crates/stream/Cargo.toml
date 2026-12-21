@@ -12,6 +12,7 @@ hikview-core.workspace = true
 ffmpeg-next.workspace = true
 thiserror.workspace = true
 arc-swap.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 

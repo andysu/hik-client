@@ -988,7 +988,7 @@ impl Run<'_> {
                                             join: &mut join,
                                         },
                                     )?;
-                                    eprintln!(
+                                    tracing::info!(
                                         "архів: крок {s:?} з {} → {} за {} мс",
                                         step_from.map_or("—".into(), log_clock),
                                         match end {
@@ -1559,7 +1559,7 @@ impl Run<'_> {
                 return Ok(StepEnd::Shown);
             }
             if s.back() {
-                eprintln!(
+                tracing::info!(
                     "архів: крок назад з кешу: ключовий #{start} з {}, пакетів {}, кадру раніше показаного немає",
                     cache.len(),
                     next - start

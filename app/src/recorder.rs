@@ -14,12 +14,12 @@ pub fn query(args: &mut Args, password: Option<&str>) -> Result<String, IsapiErr
         return Ok(String::new());
     };
     let Some(user) = rec.user.clone() else {
-        eprintln!("ISAPI: не вказано --user, назви і список каналів не отримано");
+        tracing::warn!("ISAPI: не вказано --user, назви і список каналів не отримано");
         return Ok(String::new());
     };
     // Без пароля вхід гарантовано невдалий, а невдалі спроби наближають блокування користувача.
     let Some(password) = password else {
-        eprintln!("ISAPI: HIK_PASS не задано, назви і список каналів не отримано");
+        tracing::warn!("ISAPI: HIK_PASS не задано, назви і список каналів не отримано");
         return Ok(String::new());
     };
     let mut cfg = Config::new(rec.host.clone(), user, password);
@@ -28,12 +28,12 @@ pub fn query(args: &mut Args, password: Option<&str>) -> Result<String, IsapiErr
     cfg.accept_invalid_certs = rec.insecure_tls;
     cfg.timeout = args.timeout;
     if rec.insecure_tls {
-        eprintln!("увага: ISAPI без перевірки сертифіката (--insecure-tls)");
+        tracing::warn!("увага: ISAPI без перевірки сертифіката (--insecure-tls)");
     }
     let client = match Client::new(cfg) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("ISAPI недоступний: {e}");
+            tracing::warn!("ISAPI недоступний: {e}");
             return Err(e);
         }
     };
@@ -41,14 +41,14 @@ pub fn query(args: &mut Args, password: Option<&str>) -> Result<String, IsapiErr
     let info = match client.device_info() {
         Ok(info) => info,
         Err(e) => {
-            eprintln!(
+            tracing::warn!(
                 "ISAPI недоступний ({}): {e}; канали — з командного рядка",
                 client.base_url()
             );
             return Err(e);
         }
     };
-    eprintln!(
+    tracing::info!(
         "ISAPI: {} {}, прошивка {}, {}",
         info.device_type.as_deref().unwrap_or("пристрій"),
         info.model.as_deref().unwrap_or("модель невідома"),
@@ -61,16 +61,18 @@ pub fn query(args: &mut Args, password: Option<&str>) -> Result<String, IsapiErr
     match client.channels() {
         Ok(found) => {
             summary.push_str(&format!(", каналів {}", found.channels.len()));
-            eprintln!(
+            tracing::info!(
                 "ISAPI: каналів {} ({})",
                 found.channels.len(),
                 found.sources.join(", ")
             );
             for line in apply_channels(args, &rec, &found.channels) {
-                eprintln!("{line}");
+                tracing::info!("{line}");
             }
         }
-        Err(e) => eprintln!("ISAPI: список каналів не отримано: {e}; канали — з командного рядка"),
+        Err(e) => {
+            tracing::warn!("ISAPI: список каналів не отримано: {e}; канали — з командного рядка")
+        }
     }
     Ok(summary)
 }

@@ -127,7 +127,7 @@ impl Gpu {
                 return None;
             }
             other => {
-                eprintln!("кадр поверхні недоступний: {other:?}");
+                tracing::warn!("кадр поверхні недоступний: {other:?}");
                 return None;
             }
         };

@@ -458,7 +458,7 @@ pub fn spawn_search(
             done(result);
         });
     if let Err(e) = &spawned {
-        eprintln!("архів: потік пошуку не запустився: {e}");
+        tracing::info!("архів: потік пошуку не запустився: {e}");
     }
     spawned.is_ok()
 }
@@ -492,7 +492,7 @@ pub fn spawn_relay_search(
             done(result);
         });
     if let Err(e) = &spawned {
-        eprintln!("архів: потік пошуку не запустився: {e}");
+        tracing::info!("архів: потік пошуку не запустився: {e}");
     }
     spawned.is_ok()
 }
@@ -548,7 +548,7 @@ pub fn local_now() -> RecTime {
 }
 
 #[cfg(unix)]
-fn utc_offset(utc: i64) -> i64 {
+pub fn utc_offset(utc: i64) -> i64 {
     let t = utc as libc::time_t;
     // SAFETY: `localtime_r` пише лише в переданий `tm` і не зберігає вказівників.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -560,7 +560,7 @@ fn utc_offset(utc: i64) -> i64 {
 }
 
 #[cfg(not(unix))]
-fn utc_offset(_utc: i64) -> i64 {
+pub fn utc_offset(_utc: i64) -> i64 {
     0
 }
 
