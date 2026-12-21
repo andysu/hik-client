@@ -6238,6 +6238,10 @@ fn main() -> ExitCode {
     if !argv.iter().any(|a| a == "-h" || a == "--help") {
         let file = log::init();
         tracing::info!("{}", version_line());
+        tracing::info!("ОС: {}", diagnose::os());
+        if let Some(w) = diagnose::untested_os_warning() {
+            tracing::warn!("{w}");
+        }
         if let Some(f) = file {
             tracing::info!("журнал: {}", f.display());
         }

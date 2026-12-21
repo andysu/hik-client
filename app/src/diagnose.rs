@@ -89,16 +89,13 @@ fn adapters() -> Vec<String> {
         .collect()
 }
 
-/// Назва і версія ОС.
-fn os() -> String {
+/// Назва й версія ОС, процесор і ядро одним рядком (для журналу й діагностики).
+pub fn os() -> String {
     let base = format!("{} {}", std::env::consts::OS, std::env::consts::ARCH);
     let pretty = if cfg!(target_os = "macos") {
-        std::process::Command::new("sw_vers")
-            .arg("-productVersion")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .map(|v| format!("macOS {}", v.trim()))
+        macos_version().map(|v| format!("macOS {v}"))
+    } else if cfg!(windows) {
+        windows_version().map(|(major, minor, build)| windows_name(major, minor, build))
     } else {
         std::fs::read_to_string("/etc/os-release")
             .ok()
@@ -110,6 +107,105 @@ fn os() -> String {
         .flatten()
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+/// Версії ОС, на яких HikView запускали й перевіряли (13.I). Нижчі за мінімальні
+/// (macOS 11, Windows 10) програму не запускають самі ОС, тож тут — лише попередження в
+/// журналі для версій між мінімальною і перевіреними.
+const TESTED_MACOS_MAJOR: &[u32] = &[15];
+
+/// Попередження для журналу, якщо на цій версії ОС HikView не перевірялася.
+pub fn untested_os_warning() -> Option<String> {
+    if cfg!(target_os = "macos") {
+        let v = macos_version()?;
+        macos_untested(&v).then(|| {
+            format!(
+                "на macOS {v} HikView не перевірялася (перевірено: macOS {}); про помилки — з «Діагностикою»",
+                TESTED_MACOS_MAJOR
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+        })
+    } else {
+        // Windows: програма запускається лише на 10 і 11, на обох її запускали.
+        // Linux: дистрибутивів забагато для списку; версія — у рядку «ОС» журналу.
+        None
+    }
+}
+
+/// Чи версія macOS («15.7.7») поза перевіреними.
+fn macos_untested(version: &str) -> bool {
+    match version
+        .split('.')
+        .next()
+        .and_then(|m| m.trim().parse::<u32>().ok())
+    {
+        Some(major) => !TESTED_MACOS_MAJOR.contains(&major),
+        None => false,
+    }
+}
+
+fn macos_version() -> Option<String> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    std::process::Command::new("sw_vers")
+        .arg("-productVersion")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+/// Назва Windows за номером: збірки від 22000 — Windows 11 (номер версії лишився 10.0).
+fn windows_name(major: u32, minor: u32, build: u32) -> String {
+    let name = match (major, minor) {
+        (10, 0) if build >= 22000 => "Windows 11",
+        (10, 0) => "Windows 10",
+        (6, 3) => "Windows 8.1",
+        (6, 2) => "Windows 8",
+        (6, 1) => "Windows 7",
+        _ => "Windows",
+    };
+    format!("{name} ({major}.{minor}.{build})")
+}
+
+/// Справжня версія Windows. `GetVersionEx` без маніфесту сумісності повідомляє 6.2,
+/// тож — `RtlGetVersion` з ntdll (вона є в усіх версіях і Rust її вже підключає).
+#[cfg(windows)]
+fn windows_version() -> Option<(u32, u32, u32)> {
+    #[repr(C)]
+    struct OsVersionInfoW {
+        size: u32,
+        major: u32,
+        minor: u32,
+        build: u32,
+        platform: u32,
+        csd: [u16; 128],
+    }
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn RtlGetVersion(info: *mut OsVersionInfoW) -> i32;
+    }
+    let mut info = OsVersionInfoW {
+        size: std::mem::size_of::<OsVersionInfoW>() as u32,
+        major: 0,
+        minor: 0,
+        build: 0,
+        platform: 0,
+        csd: [0; 128],
+    };
+    // SAFETY: структура OSVERSIONINFOW з заповненим розміром; функція лише пише в неї.
+    let status = unsafe { RtlGetVersion(&mut info) };
+    (status == 0).then_some((info.major, info.minor, info.build))
+}
+
+#[cfg(not(windows))]
+fn windows_version() -> Option<(u32, u32, u32)> {
+    None
 }
 
 /// `PRETTY_NAME` з `/etc/os-release`.
@@ -155,6 +251,24 @@ mod tests {
             Some("Fedora Linux 45 (Workstation Edition)")
         );
         assert_eq!(os_release_name("ID=x\n"), None);
+    }
+
+    #[test]
+    fn windows_names() {
+        assert_eq!(windows_name(10, 0, 19045), "Windows 10 (10.0.19045)");
+        assert_eq!(windows_name(10, 0, 22631), "Windows 11 (10.0.22631)");
+        assert_eq!(windows_name(6, 1, 7601), "Windows 7 (6.1.7601)");
+        assert_eq!(windows_name(5, 1, 2600), "Windows (5.1.2600)");
+    }
+
+    #[test]
+    fn untested_macos_versions() {
+        assert!(!macos_untested("15.7.7"));
+        assert!(!macos_untested("15"));
+        assert!(macos_untested("11.7.10"));
+        assert!(macos_untested("26.1"));
+        assert!(!macos_untested(""));
+        assert!(!macos_untested("x"));
     }
 
     #[test]
