@@ -108,6 +108,8 @@ fn work_dir(version: &str) -> Result<PathBuf, String> {
             "hikview-update-{version}-{}-{nanos}-{i}",
             std::process::id()
         ));
+        // `mut` потрібен лише для режиму доступу на Unix.
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

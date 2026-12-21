@@ -186,6 +186,8 @@ pub fn remove_stale_parts(dir: &Path) {
 mod tests {
     use super::*;
 
+    // Лише для тестів тек Linux і macOS.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn env<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<OsString> + 'a {
         move |k| {
             vars.iter()
