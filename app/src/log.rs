@@ -135,20 +135,31 @@ pub fn scrub(text: &str) -> std::borrow::Cow<'_, str> {
         let head = at + 3;
         out.push_str(&rest[..head]);
         rest = &rest[head..];
-        // Межа адреси хоста: шлях, пробіл, лапки чи кінець.
-        let end = rest
-            .find(|c: char| c == '/' || c.is_whitespace() || c == '"' || c == '\'' || c == '>')
+        // Як `rtsp::mask_url`: ім'я користувача — до першого `/?#@:`; якщо за ним `:`, то
+        // пароль — до останнього `@` у фрагменті до пробілу чи лапок (у незакодованому
+        // паролі бувають `/ ? # @ '`). Пароль із пробілом не розпізнається: адреса з
+        // пробілом недійсна і такою не формується.
+        let user_end = rest
+            .find(|c: char| matches!(c, '/' | '?' | '#' | '@' | ':') || c.is_whitespace())
             .unwrap_or(rest.len());
-        let authority = &rest[..end];
-        match (authority.rfind('@'), authority.find(':')) {
-            (Some(amp), Some(colon)) if colon < amp => {
-                out.push_str(&authority[..colon]);
+        let segment_end = rest
+            .find(|c: char| c.is_whitespace() || c == '"' || c == '>' || c == '<')
+            .unwrap_or(rest.len());
+        let amp = (rest[user_end..].starts_with(':'))
+            .then(|| rest[..segment_end].rfind('@'))
+            .flatten()
+            .filter(|&a| a > user_end);
+        match amp {
+            Some(amp) => {
+                out.push_str(&rest[..user_end]);
                 out.push_str(":***");
-                out.push_str(&authority[amp..]);
+                rest = &rest[amp..];
             }
-            _ => out.push_str(authority),
+            None => {
+                out.push_str(&rest[..user_end]);
+                rest = &rest[user_end..];
+            }
         }
-        rest = &rest[end..];
     }
     out.push_str(rest);
     out.into()
@@ -236,8 +247,11 @@ impl Rotating {
 
 impl Write for Rotating {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.size > 0 && self.size + buf.len() as u64 > self.max {
-            self.rotate()?;
+        if self.size > 0 && self.size + buf.len() as u64 > self.max && self.rotate().is_err() {
+            // Новий файл не відкрився (немає місця, прав): писати далі в старий дескриптор,
+            // а наступну спробу — лише через `max` байтів, інакше кожен запис зсував би
+            // і видаляв старі журнали.
+            self.size = 0;
         }
         self.file.write_all(buf)?;
         self.size += buf.len() as u64;
@@ -293,6 +307,21 @@ mod tests {
         // Без пароля чи без адреси — як є.
         let plain = "rtsp://admin@10.0.0.2/Streaming/Channels/101 і http://h:80/x";
         assert_eq!(scrub(plain), plain);
+        // Незакодовані `/ ? # @ '` у паролі (як у rtsp::mask_url).
+        for (raw, masked) in [
+            (
+                "rtsp://admin:pa/ss@10.0.0.1:554/Streaming/Channels/101",
+                "rtsp://admin:***@10.0.0.1:554/Streaming/Channels/101",
+            ),
+            ("x rtsp://admin:p'ss@h/x y", "x rtsp://admin:***@h/x y"),
+            ("rtsp://a:p?q#r@s@h:554/1", "rtsp://a:***@h:554/1"),
+            (
+                "\"rtsp://a:b@h/1\" і rtsp://c:d@g/2",
+                "\"rtsp://a:***@h/1\" і rtsp://c:***@g/2",
+            ),
+        ] {
+            assert_eq!(scrub(raw), masked);
+        }
         assert_eq!(scrub("просто текст: a@b"), "просто текст: a@b");
     }
 

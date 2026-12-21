@@ -43,8 +43,14 @@ impl Gpu {
             }
         });
         // Типовий обробник панікує; помилку перевірки краще записати і працювати далі.
-        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
-            tracing::error!("помилка GPU: {e}");
+        // Повторювана на кожному кадрі помилка не повинна витіснити журнал: перші 10,
+        // далі — кожна тисячна.
+        let errors = std::sync::atomic::AtomicU64::new(0);
+        device.on_uncaptured_error(Arc::new(move |e: wgpu::Error| {
+            let n = errors.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 10 || n.is_multiple_of(1000) {
+                tracing::error!("помилка GPU (№{n}): {e}");
+            }
         }));
         let size = window.inner_size();
         let mut config = surface

@@ -1645,9 +1645,14 @@ impl App {
             running: self
                 .tiles
                 .iter()
-                .filter(|t| {
+                .enumerate()
+                .filter(|(i, t)| {
                     t.sub.state == State::Running
                         || t.main.as_ref().is_some_and(|m| m.state == State::Running)
+                        || self
+                            .archive
+                            .as_ref()
+                            .is_some_and(|a| a.tile == *i && a.feed.state == State::Running)
                 })
                 .count(),
             total: self
@@ -5334,7 +5339,6 @@ impl App {
         }
     }
 
-    /// Іконка вікна, панелі задач і Dock за вибраною темою (з системною — за системою).
     fn new_gpu(&self, window: Arc<Window>) -> Result<Gpu, String> {
         let proxy = self.proxy.clone();
         Gpu::new(window, move |m| {
@@ -5383,6 +5387,17 @@ impl App {
         match self.new_gpu(window) {
             Ok(gpu) => {
                 self.attach_gpu(gpu);
+                // Останні кадри — знову в текстури: плитка на паузі, з помилкою чи архів на
+                // паузі нового кадру не отримає.
+                if let Some(gpu) = self.gpu.as_mut() {
+                    for (i, t) in self.tiles.iter().enumerate() {
+                        if let Some(image) = &t.image
+                            && let Err(e) = gpu.upload(i, &image.frame)
+                        {
+                            tracing::info!("{}: кадр не відновлено: {e}", t.spec.label);
+                        }
+                    }
+                }
                 if had_about {
                     self.about_icon = Some(menu::icon_texture(&self.egui, self.theme_dark()));
                 }
@@ -5397,6 +5412,7 @@ impl App {
         }
     }
 
+    /// Іконка вікна, панелі задач і Dock за вибраною темою (з системною — за системою).
     fn apply_theme_icons(&mut self) {
         let Some(gpu) = self.gpu.as_ref() else {
             return;

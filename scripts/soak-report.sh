@@ -29,6 +29,8 @@ fi
 cat "$@" | awk '
   / INFO HikView [0-9]/ { session++; print ""; print "== Запуск " session ": " substr($0, 1, 19); first = "" }
   /стан: пам.ять/ {
+    # Журнал почався посеред запуску (найстаріший файл із рядком версії вже видалено).
+    if (session == 0) { session = 1; print "== Запуск 1: початок у журналі не збережено"; first = "" }
     t = substr($0, 1, 19)
     line = $0
     sub(/.*стан: /, "", line)
@@ -54,5 +56,7 @@ cat "$@" | awk '
       printf "\nЗапуск %d, %s … %s: пам'"'"'ять %s → %s МБ, дескрипторів %s → %s, потоків %s → %s\n",
         s, from[s], to[s], last_m0[s], last_m1[s], last_f0[s], last_f1[s], last_t0[s], last_t1[s]
     }
-    if (session == 0) print "рядків стану немає"
+    any = 0
+    for (s in have) any = 1
+    if (!any) print "рядків стану немає"
   }'
