@@ -23,6 +23,7 @@ mod relay_source;
 mod secrets;
 mod tile;
 mod timeline;
+mod wake;
 
 use std::collections::VecDeque;
 use std::process::ExitCode;
@@ -207,6 +208,8 @@ enum UserEvent {
     SystemTheme(bool),
     /// Потік подій реєстратора з номером його запуску (Фаза 9).
     Events(u64, events::Message),
+    /// Система прокинулася після сну такої тривалості (Фаза 12.4).
+    Woke(Duration),
 }
 
 /// Фонове збереження фрагмента архіву.
@@ -1009,6 +1012,12 @@ impl App {
             "вікно приховане довше {} с: потоки зупинено",
             HIDE_PAUSE.as_secs()
         );
+        self.suspend_streams();
+    }
+
+    /// Зупинити всі потоки так, щоб [`Self::restart_streams`] відкрив їх знову (архів — з
+    /// тієї самої позиції).
+    fn suspend_streams(&mut self) {
         self.paused = true;
         self.start_queue.clear();
         // Архів продовжиться з позиції, лише якщо відтворення йшло; кінець запису, помилку
@@ -1056,6 +1065,10 @@ impl App {
             return;
         }
         tracing::info!("вікно знову видно: потоки запускаються");
+        self.restart_streams();
+    }
+
+    fn restart_streams(&mut self) {
         self.paused = false;
         self.queue_all();
         if let Some(at) = self.archive.as_mut().and_then(|a| a.resume_at.take()) {
@@ -1073,6 +1086,26 @@ impl App {
             // Архів не відтворювався (кінець, помилка, пошук): живий потік не потрібен.
         } else if let Some(i) = self.maximized {
             self.begin_main(i);
+        }
+        self.redraw_window();
+    }
+
+    /// Пробудження після сну: з'єднання, відкриті до сну, найімовірніше, мертві — відкрити
+    /// всі потоки і потік подій знову, не чекаючи таймаутів (Фаза 12.4).
+    fn woke(&mut self, gap: Duration) {
+        tracing::info!(
+            "пробудження після сну ({} хв): потоки перепідключаються",
+            gap.as_secs().div_ceil(60)
+        );
+        // Приховане вікно на паузі: потоки запустяться, коли вікно знову видно.
+        if !self.paused && !self.tiles.is_empty() {
+            self.suspend_streams();
+            self.restart_streams();
+        }
+        if self.events.take().is_some() {
+            // Журнал лишається; новий слухач запуститься в `about_to_wait`.
+            self.events_generation += 1;
+            self.event_link = None;
         }
         self.redraw_window();
     }
@@ -5471,6 +5504,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Frame(i, _) | UserEvent::Source(i, ..) if i >= self.tiles.len() => {}
             UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Notice(text) => self.notify(text),
+            UserEvent::Woke(gap) => self.woke(gap),
             UserEvent::ClipProgress => self.redraw_window(),
             UserEvent::Events(generation, m) => self.events_message(generation, m),
             UserEvent::SystemTheme(dark) => {
@@ -5798,6 +5832,10 @@ fn run(
     // Перерисовка за подіями: нові кадри, зміна розміру, таймер накладки.
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
+    {
+        let proxy = proxy.clone();
+        wake::spawn(move |gap| proxy.send_event(UserEvent::Woke(gap)).is_ok());
+    }
     let tiles = build_tiles(&args, &password, &proxy);
     let close_at = seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let devices_path = devices.clone().flatten();
