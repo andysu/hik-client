@@ -76,14 +76,7 @@ pub fn run(
     let result = (|| {
         let file = dir.join(&package.name);
         progress.total.store(package.size, Ordering::Relaxed);
-        let got = download(&http, &package.url, &file, progress, on_progress)?;
-        if got != want {
-            return Err(format!(
-                "контрольна сума {} не збігається з SHA256SUMS: файл пошкоджено під час \
-                 завантаження або підмінено; нічого не встановлено",
-                package.name
-            ));
-        }
+        download_checked(&http, &package.url, &file, &want, progress, on_progress)?;
         tracing::info!(
             "оновлення {}: завантажено й перевірено {}",
             release.version,
@@ -187,6 +180,29 @@ fn download(
             Err(e)
         }
     }
+}
+
+/// [`download`] і звірка з сумою з `SHA256SUMS`; файл із чужою сумою видаляється.
+fn download_checked(
+    http: &reqwest::blocking::Client,
+    url: &str,
+    file: &Path,
+    want: &str,
+    progress: &Progress,
+    on_progress: impl Fn(),
+) -> Result<(), String> {
+    let got = download(http, url, file, progress, on_progress)?;
+    if !got.eq_ignore_ascii_case(want) {
+        let _ = std::fs::remove_file(file);
+        let name = file
+            .file_name()
+            .map_or_else(Default::default, |n| n.to_string_lossy());
+        return Err(format!(
+            "контрольна сума {name} не збігається з SHA256SUMS: файл пошкоджено під час \
+             завантаження або підмінено; нічого не встановлено"
+        ));
+    }
+    Ok(())
 }
 
 /// Скопіювати з `src` у `dst`, рахуючи SHA-256 і прогрес; перевіряє скасування.
@@ -555,6 +571,29 @@ mod tests {
         let missing = d.join("missing.zip");
         assert!(download(&http, &url, &missing, &progress, || {}).is_err());
         assert!(!missing.exists() && !missing.with_extension("part").exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn download_checked_refuses_wrong_sum() {
+        let d = dir("checked");
+        let body = b"package bytes".to_vec();
+        let right = hex(&Sha256::digest(&body));
+        let http = reqwest::blocking::Client::new();
+        let progress = Progress::default();
+        let file = d.join("HikView-2.5.0-windows-x64.zip");
+        // Сума з SHA256SUMS може бути великими літерами.
+        let url = serve_once("200 OK", body.clone());
+        download_checked(&http, &url, &file, &right.to_uppercase(), &progress, || {}).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        std::fs::remove_file(&file).unwrap();
+        // Інша сума: помилка, файла не лишається.
+        let wrong = hex(&Sha256::digest(b"other"));
+        let url = serve_once("200 OK", body);
+        let err = download_checked(&http, &url, &file, &wrong, &progress, || {}).unwrap_err();
+        assert!(err.contains("не збігається"), "{err}");
+        assert!(err.contains("HikView-2.5.0-windows-x64.zip"), "{err}");
+        assert!(!file.exists() && !file.with_extension("part").exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

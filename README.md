@@ -343,7 +343,7 @@ cargo run -p hikview-render --example window -- --seconds 5
 ```
 Пакет для Linux x86_64 (Фаза 14.U.1): `./scripts/package-linux.sh` збирає `dist/HikView-<версія>-linux-x86_64.tar.gz` (поруч `.sha256`). У ньому програма, `hikview-probe`, бібліотеки FFmpeg у `lib/` (програма знаходить їх сама, `RUNPATH $ORIGIN/lib`), ярлик, іконки, ліцензії і `install.sh`. Встановлення для поточного користувача, без root:
 ```bash
-tar xf HikView-2.4.0-linux-x86_64.tar.gz && HikView-2.4.0-linux-x86_64/install.sh
+tar xf HikView-2.5.0-linux-x86_64.tar.gz && HikView-2.5.0-linux-x86_64/install.sh
 ```
 Програма стає в `~/.local/lib/hikview`, команда — `~/.local/bin/hikview`, ярлик і іконка — у меню програм; повторний запуск `install.sh` новішого пакета оновлює програму, `install.sh --uninstall` видаляє (налаштування, список пристроїв і паролі лишаються). Із системних потрібні лише libva і zlib — `install.sh` перевіряє їх і підказує команду встановлення. Пакет збирається в окремому каталозі `target/linux-package` без шляхів комп'ютера збирача: шляхи джерел Rust замінюються (`--remap-path-prefix`), а в рядку налаштувань FFmpeg домашній каталог замінює `scripts/scrub-paths.py`; скрипт перевіряє, що їх не лишилося.
 
