@@ -1439,7 +1439,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "hikview"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "egui",
  "egui-phosphor",
@@ -1464,7 +1464,7 @@ dependencies = [
 
 [[package]]
 name = "hikview-core"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "serde",
  "toml",
@@ -1472,7 +1472,7 @@ dependencies = [
 
 [[package]]
 name = "hikview-hikconnect"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "aes",
  "hikview-core",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "hikview-isapi"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "hikview-core",
  "md-5",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "hikview-probe"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "ffmpeg-next",
  "hikview-core",
@@ -1508,7 +1508,7 @@ dependencies = [
 
 [[package]]
 name = "hikview-render"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "hikview-stream",
  "pollster",
@@ -1518,7 +1518,7 @@ dependencies = [
 
 [[package]]
 name = "hikview-stream"
-version = "2.3.0"
+version = "2.4.0"
 dependencies = [
  "arc-swap",
  "ffmpeg-next",
