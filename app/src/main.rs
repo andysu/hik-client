@@ -123,6 +123,16 @@ enum UiAction {
     Zoom,
     /// Архів: перемотка на час (мс).
     Seek(i64),
+    /// Архів: перемотка відносно позиції (мс; від'ємне — назад).
+    Jump(i64),
+    /// Архів: швидкість.
+    ArchiveSpeed(Speed),
+    /// Архів: назад до живого відео.
+    ExitArchive,
+    /// Архів: попередня (-1) чи наступна (+1) камера з тим самим часом.
+    ArchiveCamera(i64),
+    /// Архів: перейти до часу доби (мс від початку доби).
+    GotoTime(i64),
     /// Архів: показати чи сховати список записів за добу.
     ToggleRecords,
     /// Показати чи сховати список камер.
@@ -1232,6 +1242,12 @@ impl App {
                         painter.galley(pos, galley, pal.text);
                     }
                     self.archive_panel(ui.ctx(), a, r, &mut actions);
+                    // Список камер і в архіві (`C`): вибір камери — її архів з того
+                    // самого часу.
+                    if self.list_open {
+                        let screen = ui.ctx().viewport_rect();
+                        self.camera_list(ui.ctx(), screen, now, &mut actions);
+                    }
                     continue;
                 }
                 let status = tile.status_text(now);
@@ -1998,6 +2014,12 @@ impl App {
 
     /// Назад до живого відео розгорнутої камери.
     fn exit_archive(&mut self) {
+        self.close_archive(true);
+    }
+
+    /// Закрити архів; `live` — запустити основний потік розгорнутої камери (при
+    /// перемиканні камери архіву він одразу зупинився б).
+    fn close_archive(&mut self, live: bool) {
         let Some(mut a) = self.archive.take() else {
             return;
         };
@@ -2013,7 +2035,7 @@ impl App {
         eprintln!("{}: архів закрито, живе відео", self.tiles[i].spec.label);
         if !self.paused {
             self.start_feed(i, Kind::Sub);
-            if self.maximized == Some(i) {
+            if live && self.maximized == Some(i) {
                 self.begin_main(i);
             }
         }
@@ -2518,6 +2540,15 @@ impl App {
             KeyCode::Home => self.archive_today(),
             KeyCode::KeyZ if plain => self.archive_zoom(),
             KeyCode::KeyL if plain => self.archive_toggle_records(),
+            KeyCode::KeyC if self.modifiers.is_empty() => {
+                self.list_open = !self.list_open;
+                self.redraw_window();
+            }
+            c if self.modifiers.is_empty() && digit(c).is_some() => {
+                if let Some(d) = digit(c).filter(|&d| d < self.tiles.len()) {
+                    self.archive_switch(d);
+                }
+            }
             KeyCode::KeyS if self.modifiers.is_empty() => self.snapshot(),
             // `,` — назад на 1 с (з Shift — на 10 с); `.` — кадр вперед (з Shift — ключовий).
             KeyCode::Comma if plain => self.archive_step(if shift {
@@ -2548,6 +2579,46 @@ impl App {
 
     fn archive_today(&mut self) {
         self.archive_open_day(archive::local_now().day_start(), None);
+    }
+
+    /// Перемотати на `delta` мс від поточної позиції (кнопки −1 хв … +1 хв).
+    fn archive_jump(&mut self, delta: i64) {
+        let Some(a) = self.archive.as_ref() else {
+            return;
+        };
+        let from = a.position().unwrap_or(a.day);
+        self.archive_seek(from + delta, delta > 0);
+    }
+
+    /// Архів іншої камери з того самого моменту: доба і позиція зберігаються, у
+    /// прогалині відтворення почнеться з наступного запису.
+    fn archive_switch(&mut self, i: usize) {
+        let Some(a) = self.archive.as_ref() else {
+            return;
+        };
+        if a.tile == i || !self.view.is_on(i) || self.tiles[i].spec.channel.is_none() {
+            return;
+        }
+        let day = a.day_time();
+        let at = a.target().map(|p| p.div_euclid(1000) - day.seconds());
+        self.close_archive(false);
+        self.enter_archive(i, Some(day), at);
+    }
+
+    /// Сусідня камера з архівом (по черзі показу) — її архів з того самого часу.
+    fn archive_step_camera(&mut self, d: i64) {
+        let Some(tile) = self.archive.as_ref().map(|a| a.tile) else {
+            return;
+        };
+        let order: Vec<usize> = self
+            .view
+            .shown()
+            .into_iter()
+            .filter(|&t| self.tiles[t].spec.channel.is_some())
+            .collect();
+        if let Some(next) = archive::neighbour(&order, tile, d) {
+            self.archive_switch(next);
+        }
     }
 
     fn archive_toggle_records(&mut self) {
@@ -2911,12 +2982,16 @@ impl App {
                     .inner_margin(6.0)
                     .show(ui, |ui| {
                         ui.set_width(280.0);
+                        // В архіві сітку не змінюють: розкладка й галки — після виходу.
+                        let in_archive = self.archive.is_some();
                         ui.horizontal(|ui| {
-                            if icons::button(
+                            if icons::button_enabled(
                                 ui,
+                                !in_archive,
                                 icons::ph::MAGIC_WAND,
                                 icons::Tone::Nav,
                                 "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
+                                "В архіві сітка не змінюється",
                             )
                             .clicked()
                             {
@@ -2940,10 +3015,11 @@ impl App {
                                     ui.horizontal(|ui| {
                                         let mut on = self.view.is_on(i);
                                         if ui
-                                            .checkbox(&mut on, "")
+                                            .add_enabled(!in_archive, egui::Checkbox::without_text(&mut on))
                                             .on_hover_text(
                                                 "Показувати камеру; без галки потік не запускається",
                                             )
+                                            .on_disabled_hover_text("В архіві галки не змінюються")
                                             .changed()
                                         {
                                             actions.push(UiAction::SetOn(i, on));
@@ -3091,10 +3167,28 @@ impl App {
                 }
             }
             UiAction::Seek(t) => self.archive_seek(t, true),
+            UiAction::Jump(d) => self.archive_jump(d),
+            UiAction::ArchiveSpeed(speed) => self.archive_speed(speed),
+            UiAction::ExitArchive => self.exit_archive(),
+            UiAction::ArchiveCamera(d) => self.archive_step_camera(d),
+            UiAction::GotoTime(ms) => {
+                if let Some(day) = self.archive.as_ref().map(|a| a.day) {
+                    self.archive_seek(day + ms, true);
+                }
+            }
+            // В архіві вибір іншої камери (список, «Архів» біля камери) — її архів з того
+            // самого часу.
+            UiAction::Select(i) | UiAction::Maximize(i) | UiAction::Archive(i)
+                if self.archive.as_ref().is_some_and(|a| a.tile != i) =>
+            {
+                self.archive_switch(i)
+            }
             UiAction::ToggleRecords => self.archive_toggle_records(),
             UiAction::ToggleList => self.list_open = !self.list_open,
             UiAction::ToggleEvents => self.events_open = !self.events_open,
             UiAction::EventArchive(i, start) => self.event_archive(i, start),
+            UiAction::SetOn(..) | UiAction::SetLayout(_) | UiAction::Page(_)
+                if self.archive.is_some() => {}
             UiAction::SetLayout(layout) => self.set_layout(layout),
             UiAction::SetOn(i, on) => self.set_on(i, on),
             UiAction::Page(d) => self.set_page(self.page.saturating_add_signed(d as isize)),
@@ -3381,6 +3475,55 @@ impl App {
                 if button(l.zoom, zoom_icon, Tone::Nav, zoom_hint, true) {
                     actions.push(UiAction::Zoom);
                 }
+                if l.live.w > 0.0 {
+                    let many = self
+                        .view
+                        .shown()
+                        .iter()
+                        .filter(|&&t| self.tiles[t].spec.channel.is_some())
+                        .count()
+                        > 1;
+                    if button(
+                        l.cam_prev,
+                        ph::ARROW_CIRCLE_LEFT,
+                        Tone::Nav,
+                        "Попередня камера, той самий час (цифри 1–9 — камера за номером)",
+                        many,
+                    ) {
+                        actions.push(UiAction::ArchiveCamera(-1));
+                    }
+                    if button(
+                        l.cam_next,
+                        ph::ARROW_CIRCLE_RIGHT,
+                        Tone::Nav,
+                        "Наступна камера, той самий час",
+                        many,
+                    ) {
+                        actions.push(UiAction::ArchiveCamera(1));
+                    }
+                    if button(l.live, ph::BROADCAST, Tone::Nav, "Наживо: вийти з архіву (Esc)", true) {
+                        actions.push(UiAction::ExitArchive);
+                    }
+                    // Перейти до часу: `ГГ:ХХ[:СС]` і Enter.
+                    let id = egui::Id::unique("archive_goto");
+                    let mut text: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
+                    let bad = !text.trim().is_empty() && timeline::parse_clock(&text).is_none();
+                    let edit = egui::TextEdit::singleline(&mut text)
+                        .hint_text("ГГ:ХХ")
+                        .char_limit(8)
+                        .text_color(if bad { pal.warn } else { pal.text });
+                    let resp = ui
+                        .put(at(l.goto).shrink2(egui::vec2(0.0, 2.0)), edit)
+                        .on_hover_text("Перейти до часу цієї доби: ГГ:ХХ або ГГ:ХХ:СС, Enter");
+                    if resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && let Some(ms) = timeline::parse_clock(&text)
+                    {
+                        actions.push(UiAction::GotoTime(ms));
+                        text.clear();
+                    }
+                    ui.ctx().data_mut(|d| d.insert_temp(id, text));
+                }
                 // Другий рядок: відтворення, покроковий перегляд, стоп-кадр.
                 let playing = a.feed.state == State::Running && a.seek.is_none();
                 // Поки крок виконується, кнопки кроку й паузи вимкнені, час затінений.
@@ -3391,6 +3534,13 @@ impl App {
                 let steps = playing && !a.relay && !stepping;
                 ui.scope_builder(egui::UiBuilder::new().max_rect(at(l.controls)), |ui| {
                     ui.horizontal_centered(|ui| {
+                        let jump = |ui: &mut egui::Ui, icon, hint, delta, actions: &mut Vec<UiAction>| {
+                            if icons::button(ui, icon, Tone::Nav, hint).clicked() {
+                                actions.push(UiAction::Jump(delta));
+                            }
+                        };
+                        jump(ui, ph::CARET_DOUBLE_LEFT, "Назад на 1 хв (Shift+←)", -60_000, actions);
+                        jump(ui, ph::CLOCK_COUNTER_CLOCKWISE, "Назад на 10 с (←)", -10_000, actions);
                         let paused = a.paused || a.pending_pause;
                         let (icon, tone, hint) = if paused {
                             (ph::PLAY, Tone::Go, "Відтворити (пробіл)")
@@ -3409,6 +3559,8 @@ impl App {
                         {
                             actions.push(UiAction::ArchivePause);
                         }
+                        jump(ui, ph::CLOCK_CLOCKWISE, "Вперед на 10 с (→)", 10_000, actions);
+                        jump(ui, ph::CARET_DOUBLE_RIGHT, "Вперед на 1 хв (Shift+→)", 60_000, actions);
                         ui.add_space(8.0);
                         for (icon, hint, step) in [
                             (ph::REWIND, "Назад на 10 с, пауза (Shift+,)", Step::KeyBack),
@@ -3434,6 +3586,28 @@ impl App {
                             {
                                 actions.push(UiAction::ArchiveStep(step));
                             }
+                        }
+                        let half = a.speed == Speed::Half;
+                        if icons::toggle_enabled(
+                            ui,
+                            !a.relay,
+                            half,
+                            ph::GAUGE,
+                            Tone::Nav,
+                            if half {
+                                "Швидкість x0,5; натисніть — x1 (])"
+                            } else {
+                                "Повільно: x0,5 ([)"
+                            },
+                            "Через Hik-Connect — лише x1",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ArchiveSpeed(if half {
+                                Speed::Normal
+                            } else {
+                                Speed::Half
+                            }));
                         }
                         ui.add_space(8.0);
                         if icons::toggle(
@@ -3555,18 +3729,22 @@ impl App {
                 let hit = ui.interact(
                     bar.union(labels),
                     egui::Id::unique("archive_bar"),
-                    egui::Sense::click(),
+                    egui::Sense::click_and_drag(),
                 );
-                if hit.clicked()
+                let time_at = |x: f32| timeline::time_at(x, bar.left(), bar.width(), win);
+                // Клік — перемотка; перетягування показує час під курсором, перемотка —
+                // коли кнопку відпущено.
+                if (hit.clicked() || hit.drag_stopped())
                     && let Some(p) = hit.interact_pointer_pos()
                 {
-                    actions.push(UiAction::Seek(timeline::time_at(
-                        p.x,
-                        bar.left(),
-                        bar.width(),
-                        win,
-                    )));
+                    actions.push(UiAction::Seek(time_at(p.x)));
                 }
+                let dragging = hit.dragged();
+                let pointer = if dragging {
+                    hit.interact_pointer_pos()
+                } else {
+                    hit.hover_pos()
+                };
                 painter.rect_filled(bar, 2.0, pal.bar);
                 let bar_painter = painter.with_clip_rect(bar);
                 for s in a
@@ -3620,6 +3798,37 @@ impl App {
                         playhead,
                     );
                 }
+                if let Some(p) = pointer {
+                    let px = p.x.clamp(bar.left(), bar.right());
+                    if dragging {
+                        bar_painter.rect_filled(
+                            egui::Rect::from_min_max(
+                                egui::pos2(px - 1.0, bar.top()),
+                                egui::pos2(px + 1.0, bar.bottom()),
+                            ),
+                            0.0,
+                            pal.warn,
+                        );
+                    }
+                    let galley = painter.layout_no_wrap(
+                        clock(time_at(px)),
+                        egui::FontId::proportional(12.0),
+                        pal.text,
+                    );
+                    let pad = egui::vec2(5.0, 2.0);
+                    let w = galley.size().x + 2.0 * pad.x;
+                    let left = (px - w / 2.0).min(panel.right() - w).max(panel.left());
+                    let tip = egui::Rect::from_min_size(
+                        egui::pos2(left, bar.top() - galley.size().y - 2.0 * pad.y - 2.0),
+                        galley.size() + 2.0 * pad,
+                    );
+                    let tip_painter = ui.ctx().layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::unique("archive_bar_time"),
+                    ));
+                    tip_painter.rect_filled(tip, 3.0, pal.under);
+                    tip_painter.galley(tip.min + pad, galley, pal.text);
+                }
                 // Позначки і підписи під смугою.
                 for (t, label) in timeline::ticks(win, a.day) {
                     let tx = x(t);
@@ -3647,7 +3856,7 @@ impl App {
                 }
                 let hint = at(l.hint);
                 let mut job = egui::text::LayoutJob::simple_singleline(
-                    "Пробіл — пауза · , — назад 1 с (Shift — 10 с) · . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · S — знімок · PageUp/PageDown — доба · Z — масштаб · L — записи · Esc — живе відео".into(),
+                    "Пробіл — пауза · , — назад 1 с (Shift — 10 с) · . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · 1–9, C — камера · S — знімок · PageUp/PageDown — доба · Z — масштаб · L — записи · Esc — живе відео".into(),
                     small,
                     pal.muted,
                 );

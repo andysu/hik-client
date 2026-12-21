@@ -102,6 +102,21 @@ pub fn toggle(ui: &mut egui::Ui, on: bool, icon: &str, tone: Tone, hint: &str) -
     ui.add(b).on_hover_text(hint)
 }
 
+/// Перемикач-значок, який можна вимкнути; `disabled` — підказка, чому вимкнений.
+pub fn toggle_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    on: bool,
+    icon: &str,
+    tone: Tone,
+    hint: &str,
+    disabled: &str,
+) -> egui::Response {
+    ui.add_enabled_ui(enabled, |ui| toggle(ui, on, icon, tone, hint))
+        .inner
+        .on_disabled_hover_text(disabled)
+}
+
 /// Кнопка-значок у заданому прямокутнику (панель архіву).
 pub fn put(
     ui: &mut egui::Ui,

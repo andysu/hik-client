@@ -150,6 +150,12 @@ pub struct Layout {
     pub next: Area,
     pub today: Area,
     pub zoom: Area,
+    /// Перемикання камери, перехід до часу, «Наживо» — праворуч у першому рядку (7.5);
+    /// у вузькому вікні (менше [`WIDE`]) їх немає (ширина 0).
+    pub cam_prev: Area,
+    pub cam_next: Area,
+    pub goto: Area,
+    pub live: Area,
     /// Рядок стану між кнопками: камера, позиція, швидкість, пошук.
     pub status: Area,
     /// Другий рядок: відтворення, покроковий перегляд, стоп-кадр, збереження відео.
@@ -166,6 +172,10 @@ const ROW: f32 = 28.0;
 const BAR: f32 = 22.0;
 const LABELS: f32 = 16.0;
 const HINT: f32 = 16.0;
+/// Ширина вікна, з якої в першому рядку є перемикання камери, перехід до часу і «Наживо».
+pub const WIDE: f32 = 560.0;
+/// Ширина поля «перейти до часу».
+const GOTO: f32 = 76.0;
 
 /// Розкладка для вікна `width`×`height` логічних пікселів.
 pub fn layout(width: f32, height: f32) -> Layout {
@@ -189,8 +199,18 @@ pub fn layout(width: f32, height: f32) -> Layout {
     let next = button(date.x + date.w + 4.0, 28.0);
     let today = button(next.x + next.w + 8.0, 28.0);
     let zoom = button((width - PAD - 28.0).max(today.x + today.w + 8.0), 28.0);
+    let (cam_prev, cam_next, goto, live) = if width >= WIDE {
+        let live = button(zoom.x - 8.0 - 28.0, 28.0);
+        let goto = button(live.x - 8.0 - GOTO, GOTO);
+        let cam_next = button(goto.x - 8.0 - 28.0, 28.0);
+        let cam_prev = button(cam_next.x - 4.0 - 28.0, 28.0);
+        (cam_prev, cam_next, goto, live)
+    } else {
+        let none = button(zoom.x, 0.0);
+        (none, none, none, none)
+    };
     let status_x = today.x + today.w + 12.0;
-    let status = button(status_x, (zoom.x - 12.0 - status_x).max(0.0));
+    let status = button(status_x, (cam_prev.x - 12.0 - status_x).max(0.0));
     let controls = Area {
         x: PAD,
         y: row_y + ROW + 4.0,
@@ -220,12 +240,47 @@ pub fn layout(width: f32, height: f32) -> Layout {
         next,
         today,
         zoom,
+        cam_prev,
+        cam_next,
+        goto,
+        live,
         status,
         controls,
         bar,
         labels,
         hint,
     }
+}
+
+/// Час доби з поля «перейти до часу»: `ГГ:ХХ` чи `ГГ:ХХ:СС` (також `ГГ.ХХ`, `ГГХХ`),
+/// мс від початку доби.
+pub fn parse_clock(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let parts: Vec<&str> = if t.contains([':', '.']) {
+        t.split([':', '.']).collect()
+    } else if t.len() == 4 || t.len() == 6 {
+        // `1430`, `143005`
+        (0..t.len())
+            .step_by(2)
+            .map(|i| t.get(i..i + 2).unwrap_or(""))
+            .collect()
+    } else if t.len() <= 2 {
+        vec![t]
+    } else {
+        return None;
+    };
+    if parts.is_empty() || parts.len() > 3 {
+        return None;
+    }
+    let mut n = [0i64; 3];
+    for (i, p) in parts.iter().enumerate() {
+        if p.is_empty() || p.len() > 2 || !p.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        n[i] = p.parse().ok()?;
+    }
+    let [h, m, sec] = n;
+    (h < 24 && m < 60 && sec < 60).then_some(((h * 60 + m) * 60 + sec) * 1000)
 }
 
 #[cfg(test)]
@@ -319,7 +374,12 @@ mod tests {
 
     #[test]
     fn layout_fits_and_controls_do_not_overlap() {
-        for (w, h) in [(1280.0, 720.0), (640.0, 360.0), (320.0, 240.0)] {
+        for (w, h) in [
+            (1280.0, 720.0),
+            (800.0, 600.0),
+            (640.0, 360.0),
+            (320.0, 240.0),
+        ] {
             let l = layout(w, h);
             assert!(l.panel.y >= 0.0 && l.panel.y + l.panel.h <= h + 0.01);
             assert!(l.bar.x + l.bar.w <= w);
@@ -331,9 +391,42 @@ mod tests {
             ] {
                 assert!(a.x + a.w <= b.x, "{w}: {a:?} {b:?}");
             }
+            if w >= WIDE {
+                for (a, b) in [
+                    (l.today, l.status),
+                    (l.status, l.cam_prev),
+                    (l.cam_prev, l.cam_next),
+                    (l.cam_next, l.goto),
+                    (l.goto, l.live),
+                    (l.live, l.zoom),
+                ] {
+                    assert!(a.x + a.w <= b.x, "{w}: {a:?} {b:?}");
+                }
+                assert!(l.status.w >= 150.0, "{w}: рядок стану {}", l.status.w);
+            } else {
+                assert_eq!(l.goto.w, 0.0);
+            }
             assert!(l.controls.y >= l.prev.y + l.prev.h && l.controls.y + l.controls.h <= l.bar.y);
             assert!(l.bar.contains(l.bar.x + 1.0, l.bar.y + 1.0));
             assert!(!l.bar.contains(l.bar.x + 1.0, l.labels.y + 1.0));
+        }
+    }
+
+    #[test]
+    fn clock_field() {
+        assert_eq!(parse_clock("14:30"), Some((14 * 3600 + 30 * 60) * 1000));
+        assert_eq!(
+            parse_clock(" 7:05:09 "),
+            Some((7 * 3600 + 5 * 60 + 9) * 1000)
+        );
+        assert_eq!(parse_clock("1430"), parse_clock("14:30"));
+        assert_eq!(parse_clock("143005"), parse_clock("14:30:05"));
+        assert_eq!(parse_clock("9"), Some(9 * 3600 * 1000));
+        assert_eq!(parse_clock("14.30"), parse_clock("14:30"));
+        for bad in [
+            "", "24:00", "12:60", "12:00:60", "ab", "1:2:3:4", "123", "12::",
+        ] {
+            assert_eq!(parse_clock(bad), None, "{bad}");
         }
     }
 }

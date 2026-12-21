@@ -172,6 +172,15 @@ impl ArchiveView {
         self.feed.source().and_then(|s| s.stats().position())
     }
 
+    /// Позиція, а поки відтворення не почалось — момент, з якого архів має стартувати
+    /// (щоб швидке повторне перемикання камери не губило час).
+    pub fn target(&self) -> Option<i64> {
+        self.position().or(match self.waiting {
+            Some(Start::At(t) | Start::Recent(t)) => Some(t),
+            _ => None,
+        })
+    }
+
     pub fn day_time(&self) -> RecTime {
         RecTime::from_seconds(self.day.div_euclid(1000))
     }
@@ -520,6 +529,15 @@ fn relay_spans(records: &[hikview_hikconnect::records::Record]) -> Vec<Span> {
     )
 }
 
+/// Сусід `current` у черзі `order` на `d` кроків, по колу; `current` поза чергою чи
+/// черга з однієї камери — `None`.
+pub fn neighbour(order: &[usize], current: usize, d: i64) -> Option<usize> {
+    let n = order.len() as i64;
+    let at = order.iter().position(|&t| t == current)? as i64;
+    let next = order[(at + d).rem_euclid(n) as usize];
+    (next != current).then_some(next)
+}
+
 /// Місцевий час комп'ютера як час реєстратора (реєстратор позначає місцевий час як `Z`;
 /// розбіжності годинників на DS-7108NI-Q1 не помічено, docs/hikvision-notes.md).
 pub fn local_now() -> RecTime {
@@ -861,6 +879,16 @@ mod tests {
         // Свіжий запис — список повний.
         assert_eq!(today_pending(&rec, day, day + 8 * h + 60_000), None);
         assert_eq!(clock(day + 8 * h + 5 * 60_000), "08:05");
+    }
+
+    #[test]
+    fn neighbour_wraps_around() {
+        let order = [4, 0, 2];
+        assert_eq!(neighbour(&order, 0, 1), Some(2));
+        assert_eq!(neighbour(&order, 2, 1), Some(4));
+        assert_eq!(neighbour(&order, 4, -1), Some(2));
+        assert_eq!(neighbour(&order, 7, 1), None);
+        assert_eq!(neighbour(&[3], 3, 1), None);
     }
 
     #[test]
