@@ -22,6 +22,7 @@ mod palette;
 mod recorder;
 mod relay_source;
 mod secrets;
+mod stats;
 mod tile;
 mod timeline;
 mod wake;
@@ -213,6 +214,8 @@ enum UserEvent {
     Woke(Duration),
     /// Драйвер втратив пристрій GPU (Фаза 12.5).
     GpuLost(String),
+    /// Час записати показники процесу (Фаза 12.7).
+    Stats,
 }
 
 /// Фонове збереження фрагмента архіву.
@@ -1619,6 +1622,42 @@ impl App {
             }
             self.title_at = Instant::now();
             self.update_title();
+        }
+    }
+
+    /// Лічильники всіх потоків камер і архіву за весь час роботи (для рядка стану).
+    fn feed_stats(&self) -> stats::Feeds {
+        let mut c = tile::Counters::default();
+        for t in &self.tiles {
+            c = c + t.sub.counters();
+            if let Some(m) = &t.main {
+                c = c + m.counters();
+            }
+        }
+        for f in self
+            .archive_old
+            .iter()
+            .chain(self.archive.as_ref().map(|a| &a.feed))
+        {
+            c = c + f.counters();
+        }
+        stats::Feeds {
+            running: self
+                .tiles
+                .iter()
+                .filter(|t| {
+                    t.sub.state == State::Running
+                        || t.main.as_ref().is_some_and(|m| m.state == State::Running)
+                })
+                .count(),
+            total: self
+                .tiles
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| self.view.is_on(*i))
+                .count(),
+            reconnects: c.reconnects,
+            frames: c.frames,
         }
     }
 
@@ -5560,6 +5599,10 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Notice(text) => self.notify(text),
             UserEvent::Woke(gap) => self.woke(gap),
+            UserEvent::Stats => tracing::info!(
+                "{}",
+                stats::line(&stats::Process::read(), &self.feed_stats())
+            ),
             UserEvent::GpuLost(m) => {
                 if !self.gpu_lost(&m) {
                     event_loop.exit();
@@ -5905,8 +5948,10 @@ fn run(
     event_loop.set_control_flow(ControlFlow::Wait);
     let proxy = event_loop.create_proxy();
     {
-        let proxy = proxy.clone();
-        wake::spawn(move |gap| proxy.send_event(UserEvent::Woke(gap)).is_ok());
+        let woke = proxy.clone();
+        wake::spawn(move |gap| woke.send_event(UserEvent::Woke(gap)).is_ok());
+        let tick = proxy.clone();
+        stats::spawn(move || tick.send_event(UserEvent::Stats).is_ok());
     }
     let tiles = build_tiles(&args, &password, &proxy);
     let close_at = seconds.map(|s| Instant::now() + Duration::from_secs(s));
