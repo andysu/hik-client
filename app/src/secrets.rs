@@ -154,21 +154,26 @@ pub struct MemoryStore {
     map: Mutex<HashMap<String, String>>,
 }
 
+impl MemoryStore {
+    /// Таблиця; після паніки під час дії (м'ютекс отруєно) дані лишаються придатними —
+    /// кожна дія змінює таблицю однією операцією.
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
 impl SecretStore for MemoryStore {
     fn get(&self, id: &str) -> Result<Option<String>, SecretError> {
-        Ok(self.map.lock().unwrap().get(&account(id)).cloned())
+        Ok(self.map().get(&account(id)).cloned())
     }
 
     fn set(&self, id: &str, password: &str) -> Result<(), SecretError> {
-        self.map
-            .lock()
-            .unwrap()
-            .insert(account(id), password.to_owned());
+        self.map().insert(account(id), password.to_owned());
         Ok(())
     }
 
     fn delete(&self, id: &str) -> Result<(), SecretError> {
-        self.map.lock().unwrap().remove(&account(id));
+        self.map().remove(&account(id));
         Ok(())
     }
 }
