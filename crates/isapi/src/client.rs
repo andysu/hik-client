@@ -94,6 +94,11 @@ impl Client {
         let http = Http::builder()
             .timeout(cfg.timeout)
             .connect_timeout(cfg.timeout)
+            // Мертве з'єднання (вимкнений кабель) у довгому потоці подій чи завантаженні:
+            // без відповіді на keepalive — помилка читання за ≈30 с.
+            .tcp_keepalive(Duration::from_secs(15))
+            .tcp_keepalive_interval(Duration::from_secs(5))
+            .tcp_keepalive_retries(3)
             // Перенаправлення могли б відправити автентифікацію на інший хост.
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()

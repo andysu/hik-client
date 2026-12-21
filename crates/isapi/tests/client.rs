@@ -899,3 +899,63 @@ fn download_timeout_while_reading_body() {
     assert_eq!(e, IsapiError::Timeout(Duration::from_millis(800)));
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+/// Потік подій (Фаза 9): Digest, multipart з двома подіями, кінець потоку; зупинка з
+/// `on_item`.
+#[test]
+fn alert_stream_reads_events_after_digest() {
+    use hikview_isapi::StreamItem;
+    let alert = |kind: &str, state: &str| {
+        format!(
+            "<EventNotificationAlert {NS}><channelID>2</channelID><dateTime>2026-12-20T14:02:10+02:00</dateTime><eventType>{kind}</eventType><eventState>{state}</eventState></EventNotificationAlert>"
+        )
+    };
+    let body = format!(
+        "--boundary\r\nContent-Type: application/xml\r\n\r\n{}\r\n--boundary\r\nContent-Type: application/xml\r\n\r\n{}\r\n--boundary--\r\n",
+        alert("VMD", "active"),
+        alert("videoloss", "inactive")
+    );
+    let server = Server::start(move |req| {
+        assert_eq!(req.path, "/ISAPI/Event/notification/alertStream");
+        if !valid(req, "n1", None) {
+            return Some(unauthorized("n1", None, false));
+        }
+        Some(Reply {
+            status: 200,
+            headers: vec!["Content-Type: multipart/mixed; boundary=boundary".into()],
+            body: body.clone(),
+        })
+    });
+    let client = server.client(PASS);
+    let mut alerts = Vec::new();
+    client
+        .alert_stream(Duration::from_secs(5), |item| {
+            if let StreamItem::Alert(a) = item {
+                alerts.push((a.channel, a.kind, a.active));
+            }
+            true
+        })
+        .unwrap();
+    assert_eq!(
+        alerts,
+        [
+            (Some(2), "VMD".to_string(), true),
+            (Some(2), "videoloss".to_string(), false)
+        ]
+    );
+    // Зупинка після першої події.
+    let mut n = 0;
+    client
+        .alert_stream(Duration::from_secs(5), |item| {
+            n += usize::from(matches!(item, StreamItem::Alert(_)));
+            false
+        })
+        .unwrap();
+    assert!(n <= 1);
+    // Невірний пароль — одна спроба, помилка входу.
+    let err = server
+        .client("wrong")
+        .alert_stream(Duration::from_secs(5), |_| true)
+        .unwrap_err();
+    assert!(matches!(err, IsapiError::Unauthorized), "{err:?}");
+}

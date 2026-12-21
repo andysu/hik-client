@@ -9,6 +9,7 @@ mod archive;
 mod args;
 mod capture;
 mod devices_ui;
+mod events;
 mod gpu;
 mod grid;
 mod hc_check;
@@ -126,6 +127,10 @@ enum UiAction {
     ToggleRecords,
     /// Показати чи сховати список камер.
     ToggleList,
+    /// Показати чи сховати панель подій.
+    ToggleEvents,
+    /// Архів камери плитки з моменту події (за 5 с до початку).
+    EventArchive(usize, RecTime),
     /// Розкладка сітки («Розмістити» — `Layout::Auto`).
     SetLayout(Layout),
     /// Галка камери в списку: показувати (і запускати потік) чи ні.
@@ -189,6 +194,8 @@ enum UserEvent {
     ClipDone(String),
     /// Системна тема Linux (з GNOME): `true` — темна.
     SystemTheme(bool),
+    /// Потік подій реєстратора з номером його запуску (Фаза 9).
+    Events(u64, events::Message),
 }
 
 /// Фонове збереження фрагмента архіву.
@@ -447,6 +454,16 @@ struct App {
     /// події воркера попереднього перегляду не пройшли перевірку.
     archive_generation: u64,
     password: Option<String>,
+    /// Потік подій відкритого реєстратора (Фаза 9), номер його запуску, журнал і стан
+    /// з'єднання.
+    events: Option<events::Listener>,
+    events_generation: u64,
+    journal: events::Journal,
+    event_link: Option<events::Link>,
+    /// Відкрита панель подій.
+    events_open: bool,
+    /// Скільки подій тривало під час останньої перевірки (перемалювати, коли зміниться).
+    events_active: usize,
     /// Пристрій відкрито через ретранслятор Hik-Connect: плитки беруть кадри з нього.
     relay: Option<relay_source::RelayView>,
     error: Option<String>,
@@ -1298,7 +1315,28 @@ impl App {
                         egui::Stroke::new(4.0, pal.accent),
                         egui::StrokeKind::Inside,
                     );
-                } else if many && i == self.selected && self.maximized.is_none() {
+                }
+                // Подія на камері зараз: рамка всередині рамки вибору.
+                if self.tiles[i]
+                    .spec
+                    .channel
+                    .is_some_and(|c| self.journal.active_on(c, now))
+                {
+                    let inner = r.shrink(4.0);
+                    painter.rect_stroke(
+                        inner,
+                        0.0,
+                        egui::Stroke::new(5.0, pal.under),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.rect_stroke(
+                        inner,
+                        0.0,
+                        egui::Stroke::new(3.0, pal.alarm),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                if drop_on != Some(i) && many && i == self.selected && self.maximized.is_none() {
                     // Темна смуга під синьою рамкою: рамку видно і на світлому кадрі.
                     painter.rect_stroke(
                         r,
@@ -1352,6 +1390,8 @@ impl App {
                 let list = self
                     .list_open
                     .then(|| self.camera_list(ui.ctx(), screen, now, &mut actions));
+                let panel = (self.events_open && self.has_events())
+                    .then(|| self.events_panel(ui.ctx(), screen, now, &mut actions));
                 let cursor = egui::pos2(self.cursor.0 as f32 / ppp, self.cursor.1 as f32 / ppp);
                 // Кнопки плитки під курсором — разом із верхньою панеллю.
                 // Курсор над кнопками минулого кадру — та сама плитка, навіть якщо кнопки
@@ -1361,7 +1401,8 @@ impl App {
                     .get()
                     .filter(|r| r.contains(cursor))
                     .and(self.buttons_tile.get());
-                let over_list = list.is_some_and(|r| r.contains(cursor));
+                let over_list = list.is_some_and(|r| r.contains(cursor))
+                    || panel.is_some_and(|r| r.contains(cursor));
                 let hovered = sticky
                     .or_else(|| grid::hit(cells, self.tiles.len(), self.cursor.0, self.cursor.1));
                 let mut buttons = None;
@@ -1641,6 +1682,15 @@ impl App {
             self.snapshot();
             return;
         }
+        if physical == PhysicalKey::Code(KeyCode::KeyE)
+            && self.modifiers.is_empty()
+            && self.archive.is_none()
+            && self.has_events()
+        {
+            self.events_open = !self.events_open;
+            self.redraw_window();
+            return;
+        }
         if physical == PhysicalKey::Code(KeyCode::KeyC) && self.modifiers.is_empty() {
             self.list_open = !self.list_open;
             self.redraw_window();
@@ -1824,6 +1874,16 @@ impl App {
         // Сховати верхню панель після бездіяльності миші.
         if self.hidden_since.is_none() && self.last_motion.elapsed() < TOOLBAR_HIDE {
             earliest(self.last_motion + TOOLBAR_HIDE + Duration::from_millis(20));
+        }
+        // Подія закінчується сама (рамка на плитці), а в панелі йде її тривалість.
+        if self.hidden_since.is_none() {
+            let now = Instant::now();
+            if let Some(t) = self.journal.next_change(now) {
+                earliest(t);
+                if self.events_open {
+                    earliest(self.next_tick);
+                }
+            }
         }
         // Стан архіву (буферизація, перепідключення) і позиція в заголовку.
         if self.hidden_since.is_none() && self.archive.is_some() {
@@ -2601,6 +2661,29 @@ impl App {
                             {
                                 actions.push(UiAction::ToggleList);
                             }
+                            if self.has_events() {
+                                let active =
+                                    self.journal.next_change(Instant::now()).is_some();
+                                if icons::toggle(
+                                    ui,
+                                    self.events_open,
+                                    if active {
+                                        icons::ph::BELL_RINGING
+                                    } else {
+                                        icons::ph::BELL
+                                    },
+                                    if active {
+                                        icons::Tone::Danger
+                                    } else {
+                                        icons::Tone::Nav
+                                    },
+                                    "Події (E)",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::ToggleEvents);
+                                }
+                            }
                             ui.separator();
                             self.layout_menu(ui, actions);
                             if pages > 1 && self.maximized.is_none() {
@@ -3010,6 +3093,8 @@ impl App {
             UiAction::Seek(t) => self.archive_seek(t, true),
             UiAction::ToggleRecords => self.archive_toggle_records(),
             UiAction::ToggleList => self.list_open = !self.list_open,
+            UiAction::ToggleEvents => self.events_open = !self.events_open,
+            UiAction::EventArchive(i, start) => self.event_archive(i, start),
             UiAction::SetLayout(layout) => self.set_layout(layout),
             UiAction::SetOn(i, on) => self.set_on(i, on),
             UiAction::Page(d) => self.set_page(self.page.saturating_add_signed(d as isize)),
@@ -4574,6 +4659,7 @@ impl App {
         }
         // Результати пошуку записів попереднього пристрою відкидаються.
         self.search_generation += 1;
+        self.stop_events();
         // Без очікування: FFmpeg може довго завершувати відкриття, вікно не має завмирати.
         // Потоки завершуються у фоні, `about_to_wait` прибирає їх.
         let old = self.tiles.len();
@@ -4631,6 +4717,183 @@ impl App {
         self.devices = Some(screen);
         self.update_title();
         self.redraw_window();
+    }
+}
+
+/// Події відкритого реєстратора (Фаза 9).
+impl App {
+    /// Чи є в пристрою потік подій: прямий ISAPI з паролем (не ретранслятор).
+    fn has_events(&self) -> bool {
+        self.relay.is_none() && self.devices.is_none() && self.isapi_config().is_some()
+    }
+
+    /// Запустити потік подій показаного пристрою, якщо ще не запущено.
+    fn ensure_events(&mut self) {
+        if self.events.is_some() || self.tiles.is_empty() || !self.has_events() {
+            return;
+        }
+        let Some(cfg) = self.isapi_config() else {
+            return;
+        };
+        self.events_generation += 1;
+        let generation = self.events_generation;
+        let proxy = self.proxy.clone();
+        self.events = Some(events::Listener::start(cfg, move |m| {
+            proxy.send_event(UserEvent::Events(generation, m)).is_ok()
+        }));
+    }
+
+    /// Зупинити потік подій і забути події (перехід до іншого пристрою).
+    fn stop_events(&mut self) {
+        self.events = None;
+        self.events_generation += 1;
+        self.journal = events::Journal::default();
+        self.event_link = None;
+    }
+
+    fn events_message(&mut self, generation: u64, m: events::Message) {
+        if generation != self.events_generation {
+            return;
+        }
+        match m {
+            events::Message::Link(l) => self.event_link = Some(l),
+            events::Message::Alert(a) => {
+                let added = self.journal.added;
+                self.journal.push(&a, Instant::now(), archive::local_now());
+                // Повтор події без відкритої панелі нічого на екрані не змінює.
+                if self.journal.added == added && !self.events_open {
+                    return;
+                }
+            }
+        }
+        self.redraw_window();
+    }
+
+    /// Архів камери плитки `i` за 5 с до початку події.
+    fn event_archive(&mut self, i: usize, start: RecTime) {
+        if !self.view.is_on(i) {
+            return;
+        }
+        let at = start.add_seconds(-5);
+        let day = at.day_start();
+        self.select(i);
+        self.enter_archive(i, Some(day), Some(at.seconds() - day.seconds()));
+    }
+
+    /// Панель подій праворуч: нові зверху, активні позначено; стан з'єднання.
+    fn events_panel(
+        &self,
+        ctx: &egui::Context,
+        screen: egui::Rect,
+        now: Instant,
+        actions: &mut Vec<UiAction>,
+    ) -> egui::Rect {
+        const WIDTH: f32 = 330.0;
+        let pal = palette::of_ctx(ctx);
+        let tile_of = |c: u32| self.tiles.iter().position(|t| t.spec.channel == Some(c));
+        egui::Area::new(egui::Id::unique("events_panel"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(
+                (screen.right() - 8.0 - WIDTH).max(screen.left()),
+                TOOLBAR_ZONE,
+            ))
+            .constrain(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(pal.plate)
+                    .corner_radius(4.0)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(WIDTH - 12.0);
+                        let link = self
+                            .event_link
+                            .as_ref()
+                            .map_or_else(|| events::Link::Connecting.text(), events::Link::text);
+                        let ok = matches!(self.event_link, Some(events::Link::Connected));
+                        ui.label(egui::RichText::new(link).color(if ok {
+                            pal.muted
+                        } else {
+                            pal.warn
+                        }));
+                        if self.journal.episodes.is_empty() {
+                            ui.label(
+                                egui::RichText::new(
+                                    "Подій поки немає. Рух надходить, якщо в реєстраторі для \
+                                     нього ввімкнено «Сповістити центр спостереження».",
+                                )
+                                .color(pal.muted),
+                            );
+                            return;
+                        }
+                        ui.add_space(2.0);
+                        egui::ScrollArea::vertical()
+                            .max_height((screen.bottom() - TOOLBAR_ZONE - 60.0).max(80.0))
+                            .show(ui, |ui| {
+                                for e in &self.journal.episodes {
+                                    let tile = e.channel.and_then(tile_of);
+                                    let camera = match (tile, e.channel) {
+                                        (Some(i), _) => self.tiles[i].spec.label.clone(),
+                                        (None, Some(c)) => format!("Канал {c}"),
+                                        (None, None) => "Реєстратор".into(),
+                                    };
+                                    let active = e.active(now);
+                                    let secs = e.duration().as_secs();
+                                    let length = if secs >= 60 {
+                                        format!("{} хв {:02} с", secs / 60, secs % 60)
+                                    } else {
+                                        format!("{secs} с")
+                                    };
+                                    let text = format!(
+                                        "{}{:02}:{:02}:{:02}  {}  {}  {}",
+                                        if active { "● " } else { "" },
+                                        e.start.hour,
+                                        e.start.minute,
+                                        e.start.second,
+                                        events::kind_label(&e.kind),
+                                        camera,
+                                        length
+                                    );
+                                    ui.horizontal(|ui| {
+                                        let on = tile.filter(|&i| self.view.is_on(i));
+                                        if let Some(i) = on
+                                            && icons::button(
+                                                ui,
+                                                icons::ph::CORNERS_OUT,
+                                                icons::Tone::Nav,
+                                                "Камера наживо на все вікно",
+                                            )
+                                            .clicked()
+                                        {
+                                            actions.push(UiAction::Maximize(i));
+                                        }
+                                        let mut rich = egui::RichText::new(text);
+                                        if active {
+                                            rich = rich.strong().color(pal.warn);
+                                        } else {
+                                            rich = rich.color(pal.text);
+                                        }
+                                        let can = on.is_some() && self.has_archive();
+                                        let resp = ui.add_enabled(
+                                            can,
+                                            egui::Button::selectable(false, rich),
+                                        );
+                                        let resp = if can {
+                                            resp.on_hover_text("Архів камери з моменту події")
+                                        } else {
+                                            resp
+                                        };
+                                        if resp.clicked()
+                                            && let Some(i) = on
+                                        {
+                                            actions.push(UiAction::EventArchive(i, e.start));
+                                        }
+                                    });
+                                }
+                            });
+                    });
+            })
+            .response
+            .rect
     }
 }
 
@@ -4956,6 +5219,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Notice(text) => self.notify(text),
             UserEvent::ClipProgress => self.redraw_window(),
+            UserEvent::Events(generation, m) => self.events_message(generation, m),
             UserEvent::SystemTheme(dark) => {
                 self.linux_dark = Some(dark);
                 if let Some(input) = self.egui_input.as_mut() {
@@ -5152,6 +5416,16 @@ impl ApplicationHandler<UserEvent> for App {
             f.reap();
         }
         self.retired_feeds.retain(Feed::retiring);
+        self.ensure_events();
+        // Подія закінчилась сама (рамка, дзвіночок) чи в панелі йде тривалість.
+        let active = self.journal.active_count(now);
+        if self.hidden_since.is_none()
+            && (active != self.events_active
+                || (active > 0 && self.events_open && now >= self.next_tick))
+        {
+            self.redraw_window();
+        }
+        self.events_active = active;
         if now >= self.next_tick {
             self.next_tick = now + TICK;
             if self.hidden_since.is_none() && self.tiles.iter().any(Tile::animated) {
@@ -5350,6 +5624,12 @@ fn run(
         archive_old: Vec::new(),
         retired_feeds: Vec::new(),
         search_generation: 0,
+        events: None,
+        events_generation: 0,
+        journal: events::Journal::default(),
+        event_link: None,
+        events_open: false,
+        events_active: 0,
         archive_generation: 0,
         password,
         relay: None,

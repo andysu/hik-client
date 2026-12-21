@@ -525,7 +525,7 @@ impl Client {
 }
 
 /// Помилка читання тіла: reqwest загортає свої помилки (зокрема таймаут) в `io::Error`.
-fn read_error(e: std::io::Error, timeout: Duration) -> IsapiError {
+pub(crate) fn read_error(e: std::io::Error, timeout: Duration) -> IsapiError {
     if e.kind() == std::io::ErrorKind::TimedOut {
         return IsapiError::Timeout(timeout);
     }

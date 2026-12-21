@@ -31,6 +31,8 @@ pub struct Palette {
     pub playhead: C,
     /// Проміжки між плитками (непрозорий).
     pub gap: C,
+    /// Рамка плитки з подією, що триває (Фаза 9).
+    pub alarm: C,
 }
 
 pub const DARK: Palette = Palette {
@@ -47,6 +49,7 @@ pub const DARK: Palette = Palette {
     playhead: C::WHITE,
     // Як раніше на цілі без sRGB (лінійне 0,02, записане як є): майже чорні.
     gap: C::from_gray(5),
+    alarm: C::from_rgb(255, 90, 90),
 };
 
 pub const LIGHT: Palette = Palette {
@@ -62,6 +65,7 @@ pub const LIGHT: Palette = Palette {
     unlisted: C::from_gray(175),
     playhead: C::from_gray(20),
     gap: C::from_gray(215),
+    alarm: C::from_rgb(190, 20, 20),
 };
 
 /// Палітра теми: `dark` — темна.
@@ -121,8 +125,11 @@ mod tests {
                     let r = contrast(c, bg);
                     assert!(r >= 4.5, "{name}: {what} на кадрі {frame:?}: {r:.2}");
                 }
-                let r = contrast(p.accent, over(p.under, frame));
-                assert!(r >= 3.0, "{name}: рамка вибору на кадрі {frame:?}: {r:.2}");
+                for (what, c) in [("рамка вибору", p.accent), ("рамка події", p.alarm)]
+                {
+                    let r = contrast(c, over(p.under, frame));
+                    assert!(r >= 3.0, "{name}: {what} на кадрі {frame:?}: {r:.2}");
+                }
             }
             // Шкала — на непрозорому тлі смуги.
             for (what, c) in [("запис", p.accent), ("позиція", p.playhead)] {

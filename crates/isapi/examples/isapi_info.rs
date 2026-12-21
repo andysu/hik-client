@@ -21,6 +21,11 @@ isapi_info: пристрій і канали реєстратора через I
              [--search CH (--date YYYY-MM-DD | --from T --to T) [--type NAME]]
              [--download N --out FILE [--max-mb N] [--max-seconds N]
               [--download-range FROM TO]]
+  isapi_info --host IP --user USER --events SECONDS
+
+  --events S      слухати потік подій (alertStream) S секунд і друкувати кожну подію:
+                  час приходу, канал, тип, стан, час реєстратора, опис; наприкінці —
+                  підсумок за типами і станами
 
   --search CH     відрізки запису каналу CH за добу --date або період --from/--to
                   (час реєстратора, YYYY-MM-DDTHH:MM:SS)
@@ -51,6 +56,7 @@ fn main() -> ExitCode {
     let mut out_path = None;
     let mut max_mb: u64 = 20;
     let mut max_seconds: u64 = 120;
+    let mut events: Option<u64> = None;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg}: немає значення"));
@@ -81,6 +87,7 @@ fn main() -> ExitCode {
                 "--max-seconds" => {
                     max_seconds = value()?.parse().map_err(|_| "--max-seconds: не число")?
                 }
+                "--events" => events = Some(value()?.parse().map_err(|_| "--events: не число")?),
                 "-h" | "--help" => return Err(String::new()),
                 other => return Err(format!("невідома опція: {other}")),
             }
@@ -126,6 +133,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+
+    if let Some(secs) = events {
+        return listen(&client, Duration::from_secs(secs));
+    }
 
     let t = Instant::now();
     let info = match client.device_info() {
@@ -363,6 +374,52 @@ fn main() -> ExitCode {
             let _ = std::fs::remove_file(&path);
             eprintln!("завантаження: помилка: {e}");
             ExitCode::from(5)
+        }
+    }
+}
+
+/// Слухати потік подій `duration` і друкувати події (Фаза 9.0).
+fn listen(client: &Client, duration: Duration) -> ExitCode {
+    use hikview_isapi::StreamItem;
+    use std::collections::BTreeMap;
+    let t = Instant::now();
+    let (mut chunks, mut total) = (0u64, 0u64);
+    let mut kinds: BTreeMap<(String, bool), u64> = BTreeMap::new();
+    eprintln!("подій: слухаю {} с…", duration.as_secs());
+    let r = client.alert_stream(duration, |item| {
+        match item {
+            StreamItem::Data => chunks += 1,
+            StreamItem::Alert(a) => {
+                total += 1;
+                *kinds.entry((a.kind.clone(), a.active)).or_default() += 1;
+                println!(
+                    "{:>7.1} с  канал {:>3}  {:<16} {:<8}  {}  {}",
+                    t.elapsed().as_secs_f64(),
+                    a.channel.map_or("—".into(), |c| c.to_string()),
+                    a.kind,
+                    if a.active { "active" } else { "inactive" },
+                    a.time.as_deref().unwrap_or("—"),
+                    a.description.as_deref().unwrap_or("")
+                );
+            }
+        }
+        t.elapsed() < duration
+    });
+    eprintln!(
+        "подій: {total} за {:.0} с, шматків без подій {chunks}",
+        t.elapsed().as_secs_f64()
+    );
+    for ((kind, active), n) in &kinds {
+        eprintln!(
+            "  {kind:<16} {:<8} {n}",
+            if *active { "active" } else { "inactive" }
+        );
+    }
+    match r {
+        Ok(()) | Err(hikview_isapi::IsapiError::Timeout(_)) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("помилка: {e}");
+            ExitCode::from(2)
         }
     }
 }
