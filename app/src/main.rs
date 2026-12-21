@@ -8,6 +8,7 @@
 mod archive;
 mod args;
 mod capture;
+mod context_menu;
 mod devices_ui;
 mod diagnose;
 mod events;
@@ -116,6 +117,18 @@ const REAP: Duration = Duration::from_millis(100);
 /// Як часто оновлювати накладку без нових кадрів (зворотний відлік, «немає сигналу»).
 const TICK: Duration = Duration::from_millis(500);
 
+/// Другий клік протягом [`DOUBLE_CLICK`] після `last`. `tile` — `Some(плитка)`: лише
+/// по тій самій плитці; `None` — будь-де (архів: подвійний клік — пуск/пауза).
+fn is_double(
+    last: Option<(Instant, Option<usize>)>,
+    now: Instant,
+    tile: Option<Option<usize>>,
+) -> bool {
+    last.is_some_and(|(t, prev)| {
+        now.saturating_duration_since(t) <= DOUBLE_CLICK && tile.is_none_or(|h| h == prev)
+    })
+}
+
 /// Дія, вибрана кнопкою чи кліком у накладці `egui`; виконується після кадру.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum UiAction {
@@ -176,6 +189,8 @@ enum UiAction {
     Menu(menu::MenuAction),
     /// Закрито вікно «Про HikView».
     CloseAbout,
+    /// Закрито контекстне меню плитки.
+    CloseContext,
 }
 
 /// Скільки повідомлення («Стоп-кадр збережено…») лишається поверх вікна.
@@ -454,6 +469,8 @@ struct App {
     cursor: (f64, f64),
     modifiers: ModifiersState,
     last_click: Option<(Instant, Option<usize>)>,
+    /// Контекстне меню плитки (правий клік, 8.10): точка в логічних пікселях і плитка.
+    context: Option<(egui::Pos2, usize)>,
     close_at: Option<Instant>,
     title_at: Instant,
     next_tick: Instant,
@@ -1254,6 +1271,16 @@ impl App {
             {
                 actions.push(UiAction::CloseAbout);
             }
+            if let Some((pos, i)) = self.context.filter(|&(_, i)| i < self.tiles.len()) {
+                let state = self.context_state(i);
+                let (chosen, close) =
+                    context_menu::show(ui.ctx(), pos, &state, self.ui_state.theme);
+                // Закрити до виконання дії: дія може відкрити інше меню чи вікно.
+                if close {
+                    actions.push(UiAction::CloseContext);
+                }
+                actions.extend(chosen);
+            }
             let painter = ui.painter();
             for (i, (tile, cell)) in self.tiles.iter().zip(cells).enumerate() {
                 if cell.w == 0 || cell.h == 0 {
@@ -1761,6 +1788,14 @@ impl App {
     }
 
     fn key(&mut self, logical: Key, physical: PhysicalKey) {
+        // Відкрите контекстне меню закриває будь-яка клавіша (вибір, розкладка чи
+        // камера могли змінитися); Esc — лише закриває.
+        if self.context.take().is_some() {
+            self.redraw_window();
+            if logical == Key::Named(NamedKey::Escape) {
+                return;
+            }
+        }
         if self.archive.is_some() && self.archive_key(&logical, physical) {
             return;
         }
@@ -1875,16 +1910,21 @@ impl App {
     }
 
     fn click(&mut self) {
-        // В архіві відео кліків не приймає: керування — панеллю `egui`.
+        let now = Instant::now();
+        // В архіві подвійний клік по відео — пуск/пауза (8.10); решта — панеллю `egui`.
         if self.archive.is_some() {
+            let double = is_double(self.last_click, now, None);
+            if double {
+                self.last_click = None;
+                self.archive_toggle_pause();
+            } else {
+                self.last_click = Some((now, None));
+            }
             return;
         }
-        let now = Instant::now();
         let cells = self.cells();
         let hit = grid::hit(&cells, self.tiles.len(), self.cursor.0, self.cursor.1);
-        let double = self
-            .last_click
-            .is_some_and(|(t, tile)| now - t <= DOUBLE_CLICK && tile == hit);
+        let double = is_double(self.last_click, now, Some(hit));
         if double {
             self.last_click = None;
             if self.tiles.len() > 1 {
@@ -1907,6 +1947,57 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Правий клік по відео: вибрати плитку під курсором і відкрити її меню (8.10).
+    fn context_click(&mut self) {
+        let tile = match self.archive.as_ref() {
+            Some(a) => Some(a.tile),
+            None => {
+                let cells = self.cells();
+                grid::hit(&cells, self.tiles.len(), self.cursor.0, self.cursor.1)
+            }
+        };
+        let Some(i) = tile else {
+            self.context = None;
+            self.redraw_window();
+            return;
+        };
+        // Правий клік посеред перетягування лівою — перетягування скасовано.
+        self.press = None;
+        self.drag = None;
+        self.select(i);
+        // Курсор — у фізичних пікселях, меню — у логічних.
+        let scale = self.gpu.as_ref().map_or(1.0, |g| g.window.scale_factor());
+        let pos = egui::pos2(
+            (self.cursor.0 / scale) as f32,
+            (self.cursor.1 / scale) as f32,
+        );
+        self.context = Some((pos, i));
+        self.last_click = None;
+        self.redraw_window();
+    }
+
+    /// Стан плитки для пунктів контекстного меню.
+    fn context_state(&self, i: usize) -> context_menu::State {
+        let mut s = context_menu::State {
+            tile: i,
+            can_maximize: self.tiles.len() > 1 || self.tiles[i].main.is_some(),
+            maximized: self.maximized == Some(i),
+            has_archive: self.tiles[i].spec.channel.is_some(),
+            clip_busy: self.clip.is_some(),
+            ..Default::default()
+        };
+        if let Some(a) = self.archive.as_ref().filter(|a| a.tile == i) {
+            let playing = a.feed.state == State::Running && a.seek.is_none();
+            s.archive = true;
+            s.paused = a.paused || a.pending_pause;
+            s.stepping = a.stepping_now();
+            s.steps = playing && !a.relay && !s.stepping;
+            s.relay = a.relay;
+            s.records_open = a.list_open;
+        }
+        s
     }
 
     /// Рух миші з натиснутою кнопкою: після зсуву на [`DRAG_START`] — перетягування плитки.
@@ -2025,6 +2116,9 @@ impl App {
     /// Відкрити архів камери плитки `i`: доба `date` (без неї — сьогодні), час `at`
     /// (секунд від початку доби; без нього — 2 хв тому для сьогодні, інакше перший запис).
     fn enter_archive(&mut self, i: usize, date: Option<RecTime>, at: Option<i64>) {
+        // Меню і клік живого перегляду в архіві не діють.
+        self.context = None;
+        self.last_click = None;
         // Камера без галки не запускається: і в архіві теж (після виходу з архіву
         // її потік запустився б невидимо).
         if self.archive.is_some() || !self.view.is_on(i) {
@@ -2106,6 +2200,10 @@ impl App {
         let Some(mut a) = self.archive.take() else {
             return;
         };
+        // Меню архіву після його закриття не має сенсу; клік до виходу — не перший
+        // клік подвійного.
+        self.context = None;
+        self.last_click = None;
         a.feed.stop_detached();
         let _ = a.feed.slot.take();
         self.archive_generation = a.feed.generation;
@@ -3243,6 +3341,10 @@ impl App {
             UiAction::Day(days) => self.archive_shift_day(days),
             UiAction::Today => self.archive_today(),
             UiAction::Zoom => self.archive_zoom(),
+            UiAction::CloseContext => {
+                self.context = None;
+                self.redraw_window();
+            }
             UiAction::Snapshot => self.snapshot(),
             UiAction::ArchivePause => self.archive_toggle_pause(),
             UiAction::ArchiveStep(s) => self.archive_step(s),
@@ -5013,6 +5115,7 @@ impl App {
         self.toolbar_rect.set(None);
         self.toolbar_drawn.set(false);
         self.last_click = None;
+        self.context = None;
         self.start_queue.clear();
         self.selected = 0;
         self.maximized = None;
@@ -5772,7 +5875,19 @@ impl ApplicationHandler<UserEvent> for App {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
-            } if !consumed && self.devices.is_none() => self.click(),
+            } if !consumed && self.devices.is_none() => {
+                // Клік поза відкритим меню лише закриває його, як системні меню.
+                if self.context.take().is_some() {
+                    self.redraw_window();
+                } else {
+                    self.click();
+                }
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Right,
+                ..
+            } if !consumed && self.devices.is_none() => self.context_click(),
             // Відпускання — завжди: перетягування могло закінчитися над панеллю.
             WindowEvent::MouseInput {
                 state: ElementState::Released,
@@ -6019,6 +6134,7 @@ fn run(
         cursor: (f64::NAN, f64::NAN),
         modifiers: ModifiersState::empty(),
         last_click: None,
+        context: None,
         close_at,
         title_at: now,
         next_tick: now,
@@ -6080,6 +6196,25 @@ fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_in_archive_ignores_tile() {
+        let t = Instant::now();
+        let soon = t + Duration::from_millis(200);
+        // Архів: будь-де у вікні.
+        assert!(is_double(Some((t, None)), soon, None));
+        assert!(is_double(Some((t, Some(2))), soon, None));
+        // Живе відео: лише та сама плитка.
+        assert!(is_double(Some((t, Some(2))), soon, Some(Some(2))));
+        assert!(!is_double(Some((t, Some(2))), soon, Some(Some(3))));
+        // Задовго або першого кліку не було.
+        assert!(!is_double(
+            Some((t, None)),
+            t + DOUBLE_CLICK + Duration::from_millis(1),
+            None
+        ));
+        assert!(!is_double(None, soon, None));
+    }
 
     #[test]
     fn clock_with_milliseconds() {

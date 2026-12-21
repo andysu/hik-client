@@ -20,31 +20,39 @@ pub fn menu_button(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
         .size(crate::icons::SIZE)
         .color(crate::icons::Tone::Nav.color(ui.visuals().dark_mode));
     ui.menu_button(icon, |ui| {
-        ui.label(egui::RichText::new("Тема").strong());
-        for t in Theme::ALL {
-            if ui.radio(theme == t, t.label()).clicked() {
-                out = Some(MenuAction::SetTheme(t));
-                ui.close();
-            }
-        }
-        ui.separator();
-        if ui
-            .button("Діагностика")
-            .on_hover_text(
-                "Скопіювати в буфер обміну відомості про систему, GPU і FFmpeg — для звіту про помилку",
-            )
-            .clicked()
-        {
-            out = Some(MenuAction::Diagnose);
-            ui.close();
-        }
-        if ui.button("Про HikView").clicked() {
-            out = Some(MenuAction::About);
+        if let Some(a) = menu_items(ui, theme) {
+            out = Some(a);
             ui.close();
         }
     })
     .response
     .on_hover_text("Меню: тема, діагностика, про програму");
+    out
+}
+
+/// Пункти меню (тема, діагностика, про програму): і в кнопці «Меню», і внизу
+/// контекстного меню плитки (8.10).
+pub fn menu_items(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
+    let mut out = None;
+    ui.label(egui::RichText::new("Тема").strong());
+    for t in Theme::ALL {
+        if ui.radio(theme == t, t.label()).clicked() {
+            out = Some(MenuAction::SetTheme(t));
+        }
+    }
+    ui.separator();
+    if ui
+        .button("Діагностика")
+        .on_hover_text(
+            "Скопіювати в буфер обміну відомості про систему, GPU і FFmpeg — для звіту про помилку",
+        )
+        .clicked()
+    {
+        out = Some(MenuAction::Diagnose);
+    }
+    if ui.button("Про HikView").clicked() {
+        out = Some(MenuAction::About);
+    }
     out
 }
 
