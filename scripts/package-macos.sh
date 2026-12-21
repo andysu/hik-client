@@ -170,6 +170,18 @@ cp "$ROOT/packaging/icon/icns/hikvision-dark.icns" "$APP/Contents/Resources/HikV
 for lic in "$ROOT"/third_party/build/ffmpeg-*/COPYING.LGPLv2.1 "$ROOT"/third_party/build/ffmpeg-*/LICENSE.md; do
   if [ -f "$lic" ]; then cp "$lic" "$APP/Contents/Resources/FFmpeg-$(basename "$lic")"; fi
 done
+# Версія і джерела FFmpeg (вимога LGPL), ліцензія HikView (MIT) — Фаза 13.A.
+FF_VERSION=$(sed -n 's/^FFMPEG_VERSION="\(.*\)"/\1/p' "$ROOT/scripts/build-ffmpeg.sh")
+{
+  echo "FFmpeg $FF_VERSION (LGPL 2.1 або новіша): бібліотеки в Contents/Frameworks, зібрані без змін коду"
+  echo "скриптом scripts/build-ffmpeg.sh (без GPL-частин і без nonfree)."
+  echo "Джерела FFmpeg: https://ffmpeg.org/releases/ffmpeg-$FF_VERSION.tar.xz"
+  if [ -f "$ROOT/third_party/ffmpeg/components" ]; then
+    echo "Складові збірки:"
+    cat "$ROOT/third_party/ffmpeg/components"
+  fi
+} > "$APP/Contents/Resources/FFmpeg-SOURCE.txt"
+cp "$ROOT/LICENSE" "$APP/Contents/Resources/LICENSE"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

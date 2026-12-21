@@ -13,7 +13,7 @@ members = [
 [workspace.package]
 version = "2.3.0"
 edition = "2024"
-license = "UNLICENSED"
+license = "MIT"
 publish = false
 # Найвища вимога серед вибраних залежностей: egui 0.38 потребує Rust 1.95.
 rust-version = "1.95"

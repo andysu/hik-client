@@ -231,6 +231,7 @@ Copy-Item (Join-Path $Root 'target\release\hikview.exe'), (Join-Path $Root 'targ
 Copy-Item (Join-Path $FfDir 'bin\*.dll') $dist
 $lic = Join-Path $FfDir 'LICENSE.txt'
 if (Test-Path $lic) { Copy-Item $lic (Join-Path $dist 'FFmpeg-LICENSE.txt') }
+Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $dist 'LICENSE.txt')
 Set-Content -Encoding UTF8 -Path (Join-Path $dist 'FFmpeg-SOURCE.txt') -Value @(
     "FFmpeg $FfVersion (LGPL 2.1 або новіша), бібліотеки DLL поруч без змін.",
     "Збірка: $FfRelease/$FfAsset",

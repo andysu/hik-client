@@ -202,7 +202,7 @@ pub fn about_lines() -> Vec<(&'static str, String)> {
         ("FFmpeg", hikview_stream::ffmpeg_version()),
         (
             "Ліцензія",
-            "без ліцензії на поширення; FFmpeg — LGPL 2.1".to_string(),
+            "MIT; FFmpeg — LGPL 2.1 (окремими бібліотеками)".to_string(),
         ),
     ];
     if let Some(repo) = version::repo_url() {
