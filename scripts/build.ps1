@@ -2,9 +2,10 @@
 #
 # Перевіряє, що встановлено (winget, Git, Rust через rustup, Visual Studio Build Tools з
 # компілятором C++, LLVM для bindgen), для відсутнього показує команду winget і після
-# підтвердження запускає її; завантажує готову збірку FFmpeg 9.1 LGPL shared
-# (FFmpeg-Builds на GitHub, реліз «latest») і звіряє її контрольну суму з файлом того ж
-# релізу; збирає hikview і hikview-probe і кладе їх разом з DLL FFmpeg у dist\HikView.
+# підтвердження запускає її; завантажує мінімальну збірку FFmpeg 9.1 LGPL shared проєкту
+# (реліз ffmpeg-9.1-hikview-N цього репозиторію, зроблений scripts/build-ffmpeg-windows.sh;
+# Фаза 13.H) і звіряє її суму з записаною тут; збирає hikview і hikview-probe і кладе їх
+# разом з DLL FFmpeg у dist\HikView.
 #
 # Використання (PowerShell 5.1 або 7, з кореня репозиторію або будь-звідки):
 #   powershell -ExecutionPolicy Bypass -File scripts\build.ps1
@@ -32,8 +33,11 @@ $Root = Split-Path -Parent $PSScriptRoot
 $Third = Join-Path $Root 'third_party'
 $FfDir = Join-Path $Third 'ffmpeg'
 $FfVersion = '9.1'
-$FfAsset = "ffmpeg-n$FfVersion-latest-win64-lgpl-shared-$FfVersion.zip"
-$FfRelease = 'https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/latest'
+# Мінімальна збірка FFmpeg для HikView: scripts/build-ffmpeg-windows.sh друкує тег і суму.
+$FfTag = 'ffmpeg-9.1-hikview-1'
+$FfAsset = 'ffmpeg-9.1-hikview-win64-1.zip'
+$FfSha256 = '707c3e1f04e72930eea66e1445ea95647530e5132db9f0e157e9d4da256f8163'
+$FfRelease = "https://github.com/andysu/hik-client/releases/download/$FfTag"
 $MinRust = [version]'1.95'
 
 function Have($cmd) { [bool](Get-Command $cmd -ErrorAction SilentlyContinue) }
@@ -203,37 +207,25 @@ if ($Pull) {
 }
 
 # ---------- FFmpeg ----------
-$haveFf = $null
-$ffprobe = Join-Path $FfDir 'bin\ffprobe.exe'
-if (Test-Path $ffprobe) {
-    $line = (Quiet { & $ffprobe -hide_banner -version } | Select-Object -First 1)
-    if ($line -match 'version n?([0-9.]+)') { $haveFf = $Matches[1] }
-}
-# Порівнюються лише major.minor: збірка гілки 9.1 після виходу 9.1.1 повідомляє n9.1.1.
-$ffOk = $haveFf -and ($haveFf -eq $FfVersion -or $haveFf.StartsWith("$FfVersion."))
-if (-not $ffOk) {
+# Наявна збірка — та, що потрібна, якщо в hikview-ffmpeg.txt її тег. Інша (зокрема повна
+# збірка FFmpeg-Builds, яку брали до 13.H) замінюється.
+$marker = Join-Path $FfDir 'hikview-ffmpeg.txt'
+$haveFf = if (Test-Path $marker) { "$(Get-Content $marker -TotalCount 1)".Trim() } else { $null }
+if ($haveFf -ne $FfTag) {
     Write-Host ''
-    Write-Host "== FFmpeg $FfVersion LGPL shared: $(if ($haveFf) { "є $haveFf, потрібна $FfVersion" } else { 'ще немає' })"
-    Write-Host "Джерело: $FfRelease/$FfAsset (близько 80 МБ)"
+    Write-Host "== FFmpeg $FfVersion LGPL shared ($FfTag): $(if ($haveFf) { "є $haveFf" } elseif (Test-Path $FfDir) { 'є інша збірка' } else { 'ще немає' })"
+    Write-Host "Джерело: $FfRelease/$FfAsset (кілька МБ)"
     if (-not (Ask 'Завантажити?')) { exit 1 }
     $src = Join-Path $Third 'src'
     New-Item -ItemType Directory -Force -Path $src | Out-Null
     $zip = Join-Path $src $FfAsset
-    $sums = Join-Path $src 'ffmpeg-win64-checksums.sha256'
     $ProgressPreference = 'SilentlyContinue'
     # Windows PowerShell 5.1 без налаштувань реєстру може не пропонувати TLS 1.2, який потрібен GitHub.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -UseBasicParsing -Uri "$FfRelease/checksums.sha256" -OutFile $sums
     Invoke-WebRequest -UseBasicParsing -Uri "$FfRelease/$FfAsset" -OutFile $zip
-    # Рядок файлу контрольних сум з назвою архіву; сума — 64 шістнадцяткові символи.
-    $entry = Get-Content $sums | Where-Object { $_ -match [regex]::Escape($FfAsset) } | Select-Object -First 1
-    if (-not $entry -or $entry -notmatch '([0-9a-fA-F]{64})') {
-        Write-Host "У checksums.sha256 немає суми для $FfAsset"; Remove-Item $zip; exit 1
-    }
-    $want = $Matches[1].ToLower()
     $got = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-    if ($got -ne $want) {
-        Write-Host "Контрольна сума не збігається: очікувалось $want, отримано $got"; Remove-Item $zip; exit 1
+    if ($got -ne $FfSha256) {
+        Write-Host "Контрольна сума не збігається: очікувалось $FfSha256, отримано $got"; Remove-Item $zip; exit 1
     }
     Write-Host "Контрольна сума збігається: $got"
     $tmp = Join-Path $Third 'build\ffmpeg-win64'
@@ -242,7 +234,7 @@ if (-not $ffOk) {
     $top = Get-ChildItem $tmp -Directory | Select-Object -First 1
     if (Test-Path $FfDir) { Remove-Item -Recurse -Force $FfDir }
     Move-Item $top.FullName $FfDir
-    foreach ($need in @('bin\avcodec-*.dll', 'lib\avcodec.lib', 'include\libavcodec\avcodec.h')) {
+    foreach ($need in @('bin\avcodec-*.dll', 'lib\avcodec.lib', 'include\libavcodec\avcodec.h', 'hikview-ffmpeg.txt')) {
         if (-not (Test-Path (Join-Path $FfDir $need))) {
             Write-Host "У збірці FFmpeg немає ${need}: формат архіву змінився, потрібне оновлення скрипта."
             exit 1
@@ -274,10 +266,10 @@ $lic = Join-Path $FfDir 'LICENSE.txt'
 if (Test-Path $lic) { Copy-Item $lic (Join-Path $dist 'FFmpeg-LICENSE.txt') }
 Copy-Item (Join-Path $Root 'LICENSE') (Join-Path $dist 'LICENSE.txt')
 Set-Content -Encoding UTF8 -Path (Join-Path $dist 'FFmpeg-SOURCE.txt') -Value @(
-    "FFmpeg $FfVersion (LGPL 2.1 або новіша), бібліотеки DLL поруч без змін.",
+    "FFmpeg $FfVersion (LGPL 2.1 або новіша), бібліотеки DLL поруч, код FFmpeg без змін.",
     "Збірка: $FfRelease/$FfAsset",
     "Джерела FFmpeg: https://ffmpeg.org/releases/ffmpeg-$FfVersion.tar.xz",
-    'Скрипти збірки: https://github.com/FFmpeg-Builds/FFmpeg-Builds'
+    'Скрипт збірки: scripts/build-ffmpeg-windows.sh у https://github.com/andysu/hik-client'
 )
 
 $ver = (& (Join-Path $dist 'hikview.exe') --version)
