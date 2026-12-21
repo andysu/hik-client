@@ -19,7 +19,12 @@ pub struct Gpu {
 }
 
 impl Gpu {
-    pub fn new(window: Arc<Window>) -> Result<Self, Box<dyn std::error::Error>> {
+    /// `on_lost` викликається (з будь-якого потоку), коли драйвер втратив пристрій GPU:
+    /// тоді [`Gpu`] треба створити заново (Фаза 12.5).
+    pub fn new(
+        window: Arc<Window>,
+        on_lost: impl Fn(String) + Send + 'static,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         let instance =
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
         let surface = instance.create_surface(window.clone())?;
@@ -31,6 +36,16 @@ impl Gpu {
         }))?;
         let (device, queue) =
             pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+        // `Destroyed` — пристрій знищено нами (заміна після втрати, вихід): не втрата.
+        device.set_device_lost_callback(move |reason, message| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                on_lost(message);
+            }
+        });
+        // Типовий обробник панікує; помилку перевірки краще записати і працювати далі.
+        device.on_uncaptured_error(Arc::new(|e: wgpu::Error| {
+            tracing::error!("помилка GPU: {e}");
+        }));
         let size = window.inner_size();
         let mut config = surface
             .get_default_config(&adapter, size.width.max(1), size.height.max(1))

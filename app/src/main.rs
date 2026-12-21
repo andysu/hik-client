@@ -210,6 +210,8 @@ enum UserEvent {
     Events(u64, events::Message),
     /// Система прокинулася після сну такої тривалості (Фаза 12.4).
     Woke(Duration),
+    /// Драйвер втратив пристрій GPU (Фаза 12.5).
+    GpuLost(String),
 }
 
 /// Фонове збереження фрагмента архіву.
@@ -5286,6 +5288,68 @@ impl App {
     }
 
     /// Іконка вікна, панелі задач і Dock за вибраною темою (з системною — за системою).
+    fn new_gpu(&self, window: Arc<Window>) -> Result<Gpu, String> {
+        let proxy = self.proxy.clone();
+        Gpu::new(window, move |m| {
+            let _ = proxy.send_event(UserEvent::GpuLost(m));
+        })
+        .map_err(|e| e.to_string())
+    }
+
+    /// Підготувати накладку egui до нового [`Gpu`] і зберегти його.
+    fn attach_gpu(&mut self, gpu: Gpu) {
+        tracing::info!("{}", gpu.describe());
+        // Масштаб накладки клавішами (Ctrl +/-) зсунув би її відносно відео:
+        // комірки плиток переводяться в точки лише за масштабом екрана.
+        self.egui.options_mut(|o| o.zoom_with_keyboard = false);
+        self.egui_input = Some(egui_winit::State::new(
+            self.egui.clone(),
+            egui::ViewportId::ROOT,
+            &*gpu.window,
+            Some(gpu.window.scale_factor() as f32),
+            // Системна тема на старті: інакше egui до першої зміни теми в системі
+            // вважав би її темною.
+            gpu.window.theme(),
+            None,
+        ));
+        self.gpu = Some(gpu);
+        menu::install_visuals(&self.egui);
+        icons::install(&self.egui);
+        self.apply_theme_icons();
+    }
+
+    /// Пристрій GPU втрачено (скидання чи оновлення драйвера, від'єднаний eGPU): створити
+    /// рендер заново в тому самому вікні. Текстури накладки жили в старому пристрої, тож
+    /// і контекст egui новий (стан полів накладки скидається); відео з'явиться з
+    /// наступним кадром кожної камери. `false` — GPU не відновлено.
+    fn gpu_lost(&mut self, message: &str) -> bool {
+        let Some(old) = self.gpu.take() else {
+            return true;
+        };
+        tracing::warn!("пристрій GPU втрачено ({message}): рендер створюється заново");
+        let window = old.window.clone();
+        // Стару поверхню звільнити до створення нової на тому самому вікні.
+        drop(old);
+        let had_about = self.about_icon.take().is_some();
+        self.egui = egui::Context::default();
+        self.icon_dark = None;
+        match self.new_gpu(window) {
+            Ok(gpu) => {
+                self.attach_gpu(gpu);
+                if had_about {
+                    self.about_icon = Some(menu::icon_texture(&self.egui, self.theme_dark()));
+                }
+                self.redraw_window();
+                true
+            }
+            Err(e) => {
+                tracing::error!("GPU не відновлено: {e}");
+                self.error = Some(format!("GPU не відновлено після втрати пристрою: {e}"));
+                false
+            }
+        }
+    }
+
     fn apply_theme_icons(&mut self) {
         let Some(gpu) = self.gpu.as_ref() else {
             return;
@@ -5409,30 +5473,13 @@ impl ApplicationHandler<UserEvent> for App {
         let gpu = event_loop
             .create_window(attrs)
             .map_err(|e| e.to_string())
-            .and_then(|w| Gpu::new(Arc::new(w)).map_err(|e| e.to_string()));
+            .and_then(|w| self.new_gpu(Arc::new(w)));
         match gpu {
             Ok(gpu) => {
-                tracing::info!("{}", gpu.describe());
-                // Масштаб накладки клавішами (Ctrl +/-) зсунув би її відносно відео:
-                // комірки плиток переводяться в точки лише за масштабом екрана.
-                self.egui.options_mut(|o| o.zoom_with_keyboard = false);
-                self.egui_input = Some(egui_winit::State::new(
-                    self.egui.clone(),
-                    egui::ViewportId::ROOT,
-                    &*gpu.window,
-                    Some(gpu.window.scale_factor() as f32),
-                    // Системна тема на старті: інакше egui до першої зміни теми в системі
-                    // вважав би її темною.
-                    gpu.window.theme(),
-                    None,
-                ));
                 // Linux: winit системної теми не знає — береться з GNOME. Визначається до
                 // того, як вікну задано тему: потім `theme()` повертає задану.
                 let no_system_theme = gpu.window.theme().is_none();
-                self.gpu = Some(gpu);
-                menu::install_visuals(&self.egui);
-                icons::install(&self.egui);
-                self.apply_theme_icons();
+                self.attach_gpu(gpu);
                 if no_system_theme {
                     let proxy = self.proxy.clone();
                     menu::watch_linux_theme(move |dark| {
@@ -5491,7 +5538,7 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::ArchiveFrame => {
                 if self.archive.is_some() {
@@ -5505,6 +5552,11 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Notice(text) => self.notify(text),
             UserEvent::Woke(gap) => self.woke(gap),
+            UserEvent::GpuLost(m) => {
+                if !self.gpu_lost(&m) {
+                    event_loop.exit();
+                }
+            }
             UserEvent::ClipProgress => self.redraw_window(),
             UserEvent::Events(generation, m) => self.events_message(generation, m),
             UserEvent::SystemTheme(dark) => {
@@ -5618,6 +5670,13 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::Occluded(hidden) => self.set_hidden(hidden),
+            // Інший монітор чи змінений масштаб екрана (Фаза 12.5): накладка бере масштаб
+            // з вікна на кожному кадрі, плитки — з фізичного розміру; розмір поверхні
+            // оновить `Resized`, що йде слідом, а тут — перемалювати й записати в журнал.
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                tracing::info!("масштаб екрана: {scale_factor}");
+                self.redraw_window();
+            }
             WindowEvent::RedrawRequested => self.redraw(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::KeyboardInput {
