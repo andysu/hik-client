@@ -577,8 +577,13 @@ impl Run<'_> {
                 a.opened = false;
                 a.delivered = 0;
             }
-            let error = match self.session(events, &mut backoff, &mut was_running, archive.as_mut())
-            {
+            // Паніка в сеансі (помилка програми) — як звичайна помилка з повтором: камера
+            // показує «помилка» і перепідключається, решта застосунку працює (Фаза 12.2).
+            let session = hikview_core::panic::catch(|| {
+                self.session(events, &mut backoff, &mut was_running, archive.as_mut())
+            })
+            .unwrap_or_else(|p| Err(StreamError::Internal(p)));
+            let error = match session {
                 Ok(End::Stopped) => return,
                 Ok(End::Ended) => {
                     events(SourceEvent::Ended);

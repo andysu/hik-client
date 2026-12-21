@@ -114,6 +114,8 @@ enum AtEnd {
     Close,
     /// Мовчання.
     Silent,
+    /// Паніка в читанні (помилка програми у воркері, Фаза 12.2).
+    Panic,
 }
 
 struct FakeStream {
@@ -132,6 +134,7 @@ impl NalStream for FakeStream {
                 std::thread::sleep(until.saturating_duration_since(Instant::now()));
                 Ok(None)
             }
+            AtEnd::Panic => panic!("штучна паніка читання"),
         }
     }
 }
@@ -443,4 +446,33 @@ fn archive_reopens_on_seek_and_after_pause() {
     assert!((1..=5).contains(&from), "продовження з +{from} с");
     source.stop();
     assert_eq!(source.stats().decode_errors.load(Ordering::Relaxed), 0);
+}
+
+/// Паніка у воркері (Фаза 12.2): джерело не зупиняється, а повідомляє внутрішню помилку
+/// і перепідключається, після чого кадри йдуть знову.
+#[test]
+fn worker_panic_is_reported_and_retried() {
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let opener = opener(AtEnd::Panic, None);
+    let (mut source, events, _slot) = spawn(Arc::clone(&opener));
+    wait_for(
+        &events,
+        "два запуски після паніки",
+        |e| count(e, |x| matches!(x, SourceEvent::Running)) >= 2,
+    );
+    source.stop();
+    std::panic::set_hook(previous);
+    let e = events.lock().unwrap();
+    assert!(
+        e.iter().any(|x| matches!(x,
+            SourceEvent::Retrying { error: StreamError::Internal(m), .. } if m.contains("штучна паніка"))),
+        "{e:?}"
+    );
+    assert!(
+        !e.iter().any(|x| matches!(x, SourceEvent::Failed(_))),
+        "{e:?}"
+    );
+    assert!(opener.opens.load(Ordering::Relaxed) >= 2);
+    assert!(source.stats().frames.load(Ordering::Relaxed) > 0);
 }

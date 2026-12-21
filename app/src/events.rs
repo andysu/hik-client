@@ -178,10 +178,12 @@ impl Listener {
     pub fn start(cfg: Config, send: impl Fn(Message) -> bool + Send + 'static) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
-        std::thread::Builder::new()
+        let spawned = std::thread::Builder::new()
             .name("events".into())
-            .spawn(move || run(cfg, &flag, &send))
-            .expect("потік подій");
+            .spawn(move || guarded(cfg, &flag, &send));
+        if let Err(e) = spawned {
+            tracing::warn!("події: потік не запустився: {e}");
+        }
         Self { stop }
     }
 
@@ -195,6 +197,32 @@ impl Drop for Listener {
         self.stop();
     }
 }
+
+/// [`run`] з перехопленням паніки (Фаза 12.2): після неї — повідомлення про обрив і
+/// новий запуск через [`PANIC_WAIT`], поки слухача не зупинено.
+fn guarded(cfg: Config, stop: &AtomicBool, send: &dyn Fn(Message) -> bool) {
+    while !stop.load(Ordering::Relaxed) {
+        let Err(p) = hikview_core::panic::catch(|| run(cfg.clone(), stop, send)) else {
+            return;
+        };
+        if !send(Message::Link(Link::Lost(
+            format!("внутрішня помилка: {p}"),
+            PANIC_WAIT,
+        ))) {
+            return;
+        }
+        let until = Instant::now() + PANIC_WAIT;
+        while Instant::now() < until {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    }
+}
+
+/// Пауза перед новим запуском слухача після паніки.
+const PANIC_WAIT: Duration = Duration::from_secs(30);
 
 fn run(cfg: Config, stop: &AtomicBool, send: &dyn Fn(Message) -> bool) {
     let client = match Client::new(cfg) {

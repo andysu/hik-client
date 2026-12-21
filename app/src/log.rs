@@ -76,6 +76,27 @@ pub fn init() -> Option<PathBuf> {
         .with(terminal)
         .with(file_layer)
         .try_init();
+    let file = path.clone();
+    std::panic::set_hook(Box::new(move |info| {
+        let thread = std::thread::current();
+        let name = thread.name().unwrap_or("без назви");
+        let place = info
+            .location()
+            .map_or_else(String::new, |l| format!(" ({}:{})", l.file(), l.line()));
+        let text = hikview_core::panic::message(info.payload());
+        let trace = std::backtrace::Backtrace::force_capture();
+        if name == "main" {
+            let log = file
+                .as_ref()
+                .map_or_else(String::new, |f| format!("; журнал: {}", f.display()));
+            tracing::error!(
+                "аварійне завершення: паніка в головному потоці{place}: {text}{log}\n{trace}"
+            );
+        } else {
+            // Воркер перехоплює паніку сам (hikview_core::panic::catch) і працює далі.
+            tracing::error!("паніка в потоці «{name}»{place}: {text}\n{trace}");
+        }
+    }));
     path
 }
 

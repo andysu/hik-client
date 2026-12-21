@@ -70,6 +70,9 @@ pub enum StreamError {
     /// ретранслятора Hik-Connect або сесія акаунта закінчилася).
     #[error("{0}")]
     Refused(String),
+    /// Паніка у воркері (помилка програми): потік перепідключається, подробиці — у журналі.
+    #[error("внутрішня помилка: {0}")]
+    Internal(String),
 }
 
 impl StreamError {

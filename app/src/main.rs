@@ -524,7 +524,9 @@ fn secret_queue() -> std::sync::mpsc::Sender<SecretJob> {
         .name("secrets".into())
         .spawn(move || {
             for job in rx {
-                job();
+                // Паніка в одній дії не зупиняє чергу: інакше жодна наступна дія зі
+                // сховищем (паролі, сесії) не виконалась би.
+                let _ = hikview_core::panic::catch(job);
             }
         });
     tx
@@ -2249,17 +2251,20 @@ impl App {
         let name = capture::file_name(self.current_name.as_deref(), &t.spec.label, at, "jpg");
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let saved = hikview_stream::jpeg::encode(&image.frame).and_then(|jpeg| {
-                std::fs::create_dir_all(&dir)
-                    .map_err(|e| format!("тека {}: {e}", dir.display()))?;
-                let (path, mut file) = capture::create_free(&dir, &name)
-                    .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
-                if let Err(e) = std::io::Write::write_all(&mut file, &jpeg) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(format!("{}: {e}", path.display()));
-                }
-                Ok(path)
-            });
+            let saved = hikview_core::panic::catch(|| {
+                hikview_stream::jpeg::encode(&image.frame).and_then(|jpeg| {
+                    std::fs::create_dir_all(&dir)
+                        .map_err(|e| format!("тека {}: {e}", dir.display()))?;
+                    let (path, mut file) = capture::create_free(&dir, &name)
+                        .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
+                    if let Err(e) = std::io::Write::write_all(&mut file, &jpeg) {
+                        let _ = std::fs::remove_file(&path);
+                        return Err(format!("{}: {e}", path.display()));
+                    }
+                    Ok(path)
+                })
+            })
+            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
             let text = match saved {
                 Ok(p) => format!("Стоп-кадр збережено: {}", p.display()),
                 Err(e) => format!("Стоп-кадр не збережено: {e}"),
@@ -2334,8 +2339,8 @@ impl App {
                 let part = dir.join(format!(".{name}.download"));
                 let tmp = dir.join(format!(".{name}.part.mp4"));
                 capture::remove_stale_parts(&dir);
-                let saved =
-                    (|| -> Result<(std::path::PathBuf, hikview_stream::clip::ClipInfo), String> {
+                let saved = hikview_core::panic::catch(
+                    || -> Result<(std::path::PathBuf, hikview_stream::clip::ClipInfo), String> {
                         std::fs::create_dir_all(&dir)
                             .map_err(|e| format!("тека {}: {e}", dir.display()))?;
                         let client = hikview_isapi::Client::new(cfg).map_err(|e| e.to_string())?;
@@ -2370,7 +2375,9 @@ impl App {
                             format!("{}: {e}", path.display())
                         })?;
                         Ok((path, info))
-                    })();
+                    },
+                )
+                .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
                 let _ = std::fs::remove_file(&part);
                 let text = match saved {
                     Ok((path, info)) => format!(
@@ -4112,10 +4119,11 @@ impl App {
                     let proxy = proxy.clone();
                     // Мережа — окремим потоком, щоб не затримувати чергу сховища.
                     std::thread::spawn(move || {
-                        let result = match password {
+                        let result = hikview_core::panic::catch(|| match password {
                             Some(p) => check_with_fallback(&device, &p, timeout),
                             None => Err("введіть пароль".into()),
-                        };
+                        })
+                        .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
                         let _ = proxy.send_event(UserEvent::Devices(DevEvent::Checked {
                             token,
                             id: stored,
@@ -4203,7 +4211,8 @@ impl App {
             let proxy = proxy.clone();
             std::thread::spawn(move || {
                 let secret = |s: hikview_hikconnect::Session| (name.clone(), s.to_secret(&name));
-                let event = match hc_check::connect(req, timeout) {
+                let failed_id = id.clone();
+                let event = hikview_core::panic::catch(|| match hc_check::connect(req, timeout) {
                     Ok(c) => DevEvent::OpenedRelay {
                         id,
                         session: c.session.map(secret),
@@ -4222,7 +4231,13 @@ impl App {
                         address,
                         session: f.session.map(|s| secret(*s)),
                     },
-                };
+                })
+                .unwrap_or_else(|p| DevEvent::RelayFailed {
+                    id: failed_id,
+                    message: format!("внутрішня помилка: {p}"),
+                    address: None,
+                    session: None,
+                });
                 let _ = proxy.send_event(UserEvent::Devices(event));
             });
         });
@@ -4285,11 +4300,18 @@ impl App {
                     timeout,
                     ..Default::default()
                 };
-                let out = hc_check::run(req, opts);
+                let (result, session) =
+                    match hikview_core::panic::catch(|| hc_check::run(req, opts)) {
+                        Ok(out) => (
+                            out.result,
+                            out.session.map(|s| (name.clone(), s.to_secret(&name))),
+                        ),
+                        Err(p) => (Err(format!("внутрішня помилка: {p}")), None),
+                    };
                 let _ = proxy.send_event(UserEvent::Devices(DevEvent::RelayChecked {
                     token,
-                    result: out.result,
-                    session: out.session.map(|s| (name.clone(), s.to_secret(&name))),
+                    result,
+                    session,
                 }));
             });
         });
@@ -4354,7 +4376,15 @@ impl App {
                     };
                     let proxy = proxy.clone();
                     std::thread::spawn(move || {
-                        let event = hikconnect_sync(req);
+                        let event = hikview_core::panic::catch(|| hikconnect_sync(req))
+                            .unwrap_or_else(|p| {
+                                HcEvent::Failed(
+                                    token,
+                                    hikconnect_ui::HcFailure::Other(format!(
+                                        "внутрішня помилка: {p}"
+                                    )),
+                                )
+                            });
                         let _ = proxy
                             .send_event(UserEvent::Devices(DevEvent::HikConnect(Box::new(event))));
                     });
@@ -4558,20 +4588,31 @@ impl App {
             };
             let proxy = proxy.clone();
             std::thread::spawn(move || {
-                let event = match query_device(id, args, password.clone(), remember) {
-                    DevEvent::Unreachable { id, message } if fallback.is_some() => {
-                        let args = fallback.expect("перевірено вище");
-                        tracing::info!("основна адреса не відповідає ({message}); запасна адреса");
-                        match query_device(id, args, password, remember) {
-                            DevEvent::Unreachable { id, message: m2 } => DevEvent::Unreachable {
-                                id,
-                                message: format!("{message}; запасна адреса: {m2}"),
-                            },
-                            other => other,
+                let failed_id = id.clone();
+                let event = hikview_core::panic::catch(|| {
+                    match query_device(id, args, password.clone(), remember) {
+                        DevEvent::Unreachable { id, message } if fallback.is_some() => {
+                            let args = fallback.expect("перевірено вище");
+                            tracing::info!(
+                                "основна адреса не відповідає ({message}); запасна адреса"
+                            );
+                            match query_device(id, args, password, remember) {
+                                DevEvent::Unreachable { id, message: m2 } => {
+                                    DevEvent::Unreachable {
+                                        id,
+                                        message: format!("{message}; запасна адреса: {m2}"),
+                                    }
+                                }
+                                other => other,
+                            }
                         }
+                        other => other,
                     }
-                    other => other,
-                };
+                })
+                .unwrap_or_else(|p| DevEvent::Unreachable {
+                    id: failed_id,
+                    message: format!("внутрішня помилка: {p}"),
+                });
                 let _ = proxy.send_event(UserEvent::Devices(event));
             });
         });

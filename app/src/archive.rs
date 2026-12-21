@@ -417,44 +417,47 @@ pub fn spawn_search(
         .name("hikview-search".into())
         .spawn(move || {
             let started = Instant::now();
-            let result = Client::new(cfg)
-                .and_then(|c| c.search(channel, day, day.next_day()))
-                .map(|found| Found {
-                    segments: found.segments.len(),
-                    records: timeline::merge(
-                        found
-                            .segments
+            let result = hikview_core::panic::catch(|| {
+                Client::new(cfg)
+                    .and_then(|c| c.search(channel, day, day.next_day()))
+                    .map(|found| Found {
+                        segments: found.segments.len(),
+                        records: timeline::merge(
+                            found
+                                .segments
+                                .iter()
+                                .map(|s| Span {
+                                    start: s.start.seconds() * 1000,
+                                    end: s.end.seconds() * 1000,
+                                })
+                                .collect(),
+                            JOIN_MS,
+                        ),
+                        took: started.elapsed(),
+                        incomplete: found.incomplete.map(|e| e.to_string()),
+                        pending: None,
+                        unavailable: found
+                            .unavailable
                             .iter()
-                            .map(|s| Span {
-                                start: s.start.seconds() * 1000,
-                                end: s.end.seconds() * 1000,
+                            .map(|(a, b)| Span {
+                                start: a.seconds() * 1000,
+                                end: b.seconds() * 1000,
                             })
                             .collect(),
-                        JOIN_MS,
-                    ),
-                    took: started.elapsed(),
-                    incomplete: found.incomplete.map(|e| e.to_string()),
-                    pending: None,
-                    unavailable: found
-                        .unavailable
-                        .iter()
-                        .map(|(a, b)| Span {
-                            start: a.seconds() * 1000,
-                            end: b.seconds() * 1000,
-                        })
-                        .collect(),
-                    files: found
-                        .segments
-                        .iter()
-                        .filter(|s| !s.playback_uri.is_empty())
-                        .map(|s| RecFile {
-                            start: s.start.seconds() * 1000,
-                            end: s.end.seconds() * 1000,
-                            uri: s.playback_uri.clone(),
-                        })
-                        .collect(),
-                })
-                .map_err(|e| e.to_string());
+                        files: found
+                            .segments
+                            .iter()
+                            .filter(|s| !s.playback_uri.is_empty())
+                            .map(|s| RecFile {
+                                start: s.start.seconds() * 1000,
+                                end: s.end.seconds() * 1000,
+                                uri: s.playback_uri.clone(),
+                            })
+                            .collect(),
+                    })
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
             done(result);
         });
     if let Err(e) = &spawned {
@@ -477,18 +480,21 @@ pub fn spawn_relay_search(
         .name("hikview-search".into())
         .spawn(move || {
             let started = Instant::now();
-            let result = relay
-                .records(&serial, channel, day, RecTime::from_seconds(to))
-                .map(|found| Found {
-                    segments: found.records.len(),
-                    records: relay_spans(&found.records),
-                    took: started.elapsed(),
-                    incomplete: found.incomplete,
-                    unavailable: Vec::new(),
-                    pending: None,
-                    files: Vec::new(),
-                })
-                .map_err(|e| e.to_string());
+            let result = hikview_core::panic::catch(|| {
+                relay
+                    .records(&serial, channel, day, RecTime::from_seconds(to))
+                    .map(|found| Found {
+                        segments: found.records.len(),
+                        records: relay_spans(&found.records),
+                        took: started.elapsed(),
+                        incomplete: found.incomplete,
+                        unavailable: Vec::new(),
+                        pending: None,
+                        files: Vec::new(),
+                    })
+                    .map_err(|e| e.to_string())
+            })
+            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
             done(result);
         });
     if let Err(e) = &spawned {
