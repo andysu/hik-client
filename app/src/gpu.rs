@@ -17,6 +17,8 @@ pub struct Gpu {
     renderer: VideoRenderer,
     egui: egui_wgpu::Renderer,
     adapter: wgpu::AdapterInfo,
+    /// Ліміти, з якими відкрито пристрій (ті, що має адаптер).
+    limits: wgpu::Limits,
 }
 
 /// Рушії wgpu для налаштування.
@@ -85,8 +87,16 @@ impl Gpu {
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))?;
+        // Ліміти — ті, що має адаптер, а не типові wgpu: типові вимагають обчислювальних
+        // шейдерів, яких немає, наприклад, у відеоадаптера Windows у Parallels Desktop
+        // («max_compute_workgroups_per_dimension … allowed 0»). Програма лише малює, тож
+        // compute їй не потрібен, а більші за типові ліміти нічого не ламають.
+        let limits = adapter.limits();
         let (device, queue) =
-            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))?;
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                required_limits: limits.clone(),
+                ..Default::default()
+            }))?;
         // `Destroyed` — пристрій знищено нами (заміна після втрати, вихід): не втрата.
         device.set_device_lost_callback(move |reason, message| {
             if reason != wgpu::DeviceLostReason::Destroyed {
@@ -125,6 +135,7 @@ impl Gpu {
             renderer,
             egui,
             adapter: adapter.get_info(),
+            limits,
         })
     }
 
@@ -135,8 +146,17 @@ impl Gpu {
 
     pub fn describe(&self) -> String {
         format!(
-            "GPU: {} ({:?}), backend {:?}, формат поверхні {:?}",
-            self.adapter.name, self.adapter.device_type, self.adapter.backend, self.config.format
+            "GPU: {} ({:?}), backend {:?}, формат поверхні {:?}, текстура до {}, обчислювальні шейдери: {}",
+            self.adapter.name,
+            self.adapter.device_type,
+            self.adapter.backend,
+            self.config.format,
+            self.limits.max_texture_dimension_2d,
+            if self.limits.max_compute_workgroups_per_dimension > 0 {
+                "є"
+            } else {
+                "немає"
+            }
         )
     }
 
