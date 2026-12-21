@@ -8,6 +8,8 @@ use hikview_core::version;
 pub enum MenuAction {
     SetTheme(Theme),
     About,
+    /// Скопіювати діагностику (Фаза 12.6).
+    Diagnose,
 }
 
 /// Кнопка меню: тема і «Про HikView».
@@ -26,13 +28,23 @@ pub fn menu_button(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
             }
         }
         ui.separator();
+        if ui
+            .button("Діагностика")
+            .on_hover_text(
+                "Скопіювати в буфер обміну відомості про систему, GPU і FFmpeg — для звіту про помилку",
+            )
+            .clicked()
+        {
+            out = Some(MenuAction::Diagnose);
+            ui.close();
+        }
         if ui.button("Про HikView").clicked() {
             out = Some(MenuAction::About);
             ui.close();
         }
     })
     .response
-    .on_hover_text("Меню: тема, про програму");
+    .on_hover_text("Меню: тема, діагностика, про програму");
     out
 }
 

@@ -13,6 +13,7 @@ hikview: перегляд камер у сітці до 32 плиток
 
 Використання:
   hikview --version   (версія, коміт, платформа і FFmpeg)
+  hikview --diagnose  (система, GPU, FFmpeg і шляхи — для звіту про помилку)
   hikview <URL або файл> [<URL або файл>...] [опції]
   hikview [--devices-file PATH]  (без джерел: список пристроїв)
   hikview --host IP [--port 554] [--user USER] [--channels 1-16 | --channel N]

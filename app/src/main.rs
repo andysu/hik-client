@@ -9,6 +9,7 @@ mod archive;
 mod args;
 mod capture;
 mod devices_ui;
+mod diagnose;
 mod events;
 mod gpu;
 mod grid;
@@ -5249,6 +5250,13 @@ impl App {
                 self.save_ui_state();
                 self.apply_theme_icons();
             }
+            menu::MenuAction::Diagnose => {
+                let gpu = self.gpu.as_ref().map(Gpu::describe);
+                let text = diagnose::text(gpu);
+                tracing::info!("діагностика:\n{text}");
+                self.egui.copy_text(text);
+                self.notify("Діагностику скопійовано в буфер обміну".into());
+            }
             menu::MenuAction::About => {
                 self.about_open = true;
                 if self.about_icon.is_none() {
@@ -5801,6 +5809,11 @@ fn version_line() -> String {
 fn main() -> ExitCode {
     if matches!(std::env::args().nth(1).as_deref(), Some("--version" | "-V")) {
         println!("{}", version_line());
+        return ExitCode::SUCCESS;
+    }
+    // Діагностика для звіту про помилку (Фаза 12.6).
+    if std::env::args().nth(1).as_deref() == Some("--diagnose") {
+        print!("{}", diagnose::text(None));
         return ExitCode::SUCCESS;
     }
     // Перевірка сховища паролів ОС (Фаза 8.2): запис, читання і видалення тестового запису.

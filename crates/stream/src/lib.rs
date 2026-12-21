@@ -43,6 +43,36 @@ pub fn ffmpeg_version() -> String {
         .into_owned()
 }
 
+/// Чи є у збірці FFmpeg складові, потрібні застосунку (для діагностики, Фаза 12.6):
+/// назва і наявність.
+pub fn ffmpeg_components() -> Vec<(&'static str, bool)> {
+    use std::ffi::CString;
+    use std::ptr::null;
+    init();
+    let c = |s: &str| CString::new(s).unwrap_or_default();
+    // SAFETY: функції пошуку лише читають статичні таблиці FFmpeg; рядки живуть до кінця
+    // виклику.
+    let decoder = |n: &str| unsafe {
+        !ffmpeg_next::ffi::avcodec_find_decoder_by_name(c(n).as_ptr()).is_null()
+    };
+    let encoder = |n: &str| unsafe {
+        !ffmpeg_next::ffi::avcodec_find_encoder_by_name(c(n).as_ptr()).is_null()
+    };
+    let demuxer =
+        |n: &str| unsafe { !ffmpeg_next::ffi::av_find_input_format(c(n).as_ptr()).is_null() };
+    let muxer = |n: &str| unsafe {
+        !ffmpeg_next::ffi::av_guess_format(c(n).as_ptr(), null(), null()).is_null()
+    };
+    vec![
+        ("декодер h264", decoder("h264")),
+        ("декодер hevc", decoder("hevc")),
+        ("демультиплексор rtsp", demuxer("rtsp")),
+        ("демультиплексор mpegps (архів ISAPI)", demuxer("mpeg")),
+        ("мультиплексор mp4 (збереження відео)", muxer("mp4")),
+        ("кодер mjpeg (стоп-кадр)", encoder("mjpeg")),
+    ]
+}
+
 #[cfg(test)]
 mod version_tests {
     #[test]
