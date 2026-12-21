@@ -113,9 +113,14 @@ if ($missing.Count -gt 0) {
         exit 1
     }
     foreach ($c in $missing) {
-        $wargs = @('install', '--id', $c.Id, '-e', '--accept-package-agreements') + $c.Extra
+        # Лише джерело winget: усі пакети тут звідти, а збій іншого джерела (наприклад,
+        # msstore з помилкою сертифіката 0x8a15005e) інакше зупиняє встановлення.
+        $wargs = @('install', '--id', $c.Id, '-e', '--source', 'winget',
+            '--accept-package-agreements', '--accept-source-agreements') + $c.Extra
+        # Команда для копіювання: аргументи з пробілами — в лапках.
+        $shown = ($wargs | ForEach-Object { if ($_ -match ' ') { '"' + $_ + '"' } else { $_ } }) -join ' '
         Write-Host ''
-        Write-Host "$($c.What): winget $($wargs -join ' ')"
+        Write-Host "$($c.What): winget $shown"
         if (-not (Ask 'Встановити?')) {
             Write-Host 'Без цього збірка неможлива.'
             exit 1
