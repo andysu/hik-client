@@ -343,6 +343,12 @@ cargo run --release -p hikview-stream --example ffmpeg_info -- <файл або 
 ```bash
 cargo run -p hikview-render --example window -- --seconds 5
 ```
+Пакет для Linux x86_64 (Фаза 14.U.1): `./scripts/package-linux.sh` збирає `dist/HikView-<версія>-linux-x86_64.tar.gz` (поруч `.sha256`). У ньому програма, `hikview-probe`, бібліотеки FFmpeg у `lib/` (програма знаходить їх сама, `RUNPATH $ORIGIN/lib`), ярлик, іконки, ліцензії і `install.sh`. Встановлення для поточного користувача, без root:
+```bash
+tar xf HikView-2.4.0-linux-x86_64.tar.gz && HikView-2.4.0-linux-x86_64/install.sh
+```
+Програма стає в `~/.local/lib/hikview`, команда — `~/.local/bin/hikview`, ярлик і іконка — у меню програм; повторний запуск `install.sh` новішого пакета оновлює програму, `install.sh --uninstall` видаляє (налаштування, список пристроїв і паролі лишаються). Із системних потрібні лише libva і zlib — `install.sh` перевіряє їх і підказує команду встановлення. Пакет збирається в окремому каталозі `target/linux-package` без шляхів комп'ютера збирача: шляхи джерел Rust замінюються (`--remap-path-prefix`), а в рядку налаштувань FFmpeg домашній каталог замінює `scripts/scrub-paths.py`; скрипт перевіряє, що їх не лишилося.
+
 Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md). Пакет `HikView.app` для Mac (а також `.zip` і `.dmg`) збирає `./scripts/package-macos.sh` (на Mac, після збірки FFmpeg; `--universal` — для Intel і Apple Silicon): застосунок запускається подвійним кліком і відкриває екран пристроїв, працює з macOS 11; пакет не нотаризовано — як відкрити його вперше на іншому Mac, описано в `docs/macos-dev.md`; журнал — у `~/Library/Logs/HikView/hikview.log` (див. «Журнал і діагностика»).
 
 Утиліта замірів `hikview-probe` (Фаза 1): підключення, декодування, лічильники кадрів, бітрейт, GOP, час декодування.
