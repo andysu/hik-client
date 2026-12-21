@@ -8,6 +8,9 @@
 # Використання:
 #   ./scripts/build-ffmpeg.sh            # збірка в third_party/ffmpeg
 #   source third_party/ffmpeg/env.sh     # змінні для cargo і запуску
+#   FFMPEG_ARCH=arm64 ./scripts/build-ffmpeg.sh   # macOS: для іншого процесора
+#                                        # (x86_64 чи arm64) у third_party/ffmpeg-<арх>,
+#                                        # для пакета universal (Фаза 13.B)
 #
 # Потрібно: macOS — Xcode Command Line Tools; Linux — gcc, make. curl, tar, xz.
 # Якщо nasm немає в системі, скрипт збирає його сам (потрібен для x86-асемблера FFmpeg).
@@ -24,10 +27,23 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 THIRD="$ROOT/third_party"
 SRC="$THIRD/src"
 BUILD="$THIRD/build"
-PREFIX="${FFMPEG_PREFIX:-$THIRD/ffmpeg}"
 TOOLS="$THIRD/tools"
 
 OS="$(uname -s)"
+HOST_ARCH="$(uname -m)"
+TARGET_ARCH="${FFMPEG_ARCH:-$HOST_ARCH}"
+if [ "$TARGET_ARCH" != "$HOST_ARCH" ] && [ "$OS" != Darwin ]; then
+  echo "FFMPEG_ARCH (інший процесор) підтримується лише на macOS" >&2
+  exit 1
+fi
+case "$TARGET_ARCH" in x86_64|arm64) ;; *) [ "$OS" = Darwin ] && { echo "FFMPEG_ARCH: x86_64 або arm64" >&2; exit 1; } ;; esac
+if [ "$TARGET_ARCH" = "$HOST_ARCH" ]; then
+  PREFIX="${FFMPEG_PREFIX:-$THIRD/ffmpeg}"
+  SRCDIR_SUFFIX=""
+else
+  PREFIX="${FFMPEG_PREFIX:-$THIRD/ffmpeg-$TARGET_ARCH}"
+  SRCDIR_SUFFIX="-$TARGET_ARCH"
+fi
 case "$OS" in
   Darwin) JOBS="$(sysctl -n hw.ncpu)" ;;
   Linux)  JOBS="$(nproc)" ;;
@@ -58,7 +74,8 @@ fetch() {
 }
 
 ensure_nasm() {
-  if [ "$(uname -m)" != "x86_64" ]; then return; fi
+  # nasm — для x86-асемблера цільового процесора; сам nasm збирається для цього Mac.
+  if [ "$TARGET_ARCH" != "x86_64" ]; then return; fi
   if command -v nasm >/dev/null 2>&1; then return; fi
   if [ ! -x "$TOOLS/bin/nasm" ]; then
     fetch "https://www.nasm.us/pub/nasm/releasebuilds/$NASM_VERSION/nasm-$NASM_VERSION.tar.xz" \
@@ -74,9 +91,17 @@ ensure_nasm() {
 ensure_nasm
 fetch "https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz" "ffmpeg-$FFMPEG_VERSION.tar.xz" "$FFMPEG_SHA256"
 
-rm -rf "$BUILD/ffmpeg-$FFMPEG_VERSION"
+SRCDIR="$BUILD/ffmpeg-$FFMPEG_VERSION$SRCDIR_SUFFIX"
+rm -rf "$SRCDIR"
 mkdir -p "$BUILD"
-tar -xJf "$SRC/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$BUILD"
+if [ -n "$SRCDIR_SUFFIX" ]; then
+  tmp="$(mktemp -d "$BUILD/unpack.XXXXXX")"
+  tar -xJf "$SRC/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$tmp"
+  mv "$tmp/ffmpeg-$FFMPEG_VERSION" "$SRCDIR"
+  rmdir "$tmp"
+else
+  tar -xJf "$SRC/ffmpeg-$FFMPEG_VERSION.tar.xz" -C "$BUILD"
+fi
 
 # Компоненти, потрібні клієнту. Рядки цього блоку записуються в $PREFIX/components:
 # scripts/build.sh порівнює їх і перезбирає FFmpeg, коли склад змінився.
@@ -87,11 +112,19 @@ DECODERS="h264,hevc,aac,mp2,pcm_alaw,pcm_mulaw,adpcm_g726,adpcm_g722"
 ENCODERS="mjpeg"
 PARSERS="h264,hevc,aac,mpegaudio"
 BSFS="h264_mp4toannexb,hevc_mp4toannexb,aac_adtstoasc,extract_extradata"
+# macOS: найстаріша версія, на якій працюють бібліотеки (як LSMinimumSystemVersion пакета).
+MACOS_MIN="11.0"
 
 HW_FLAGS=""
+CROSS_FLAGS=""
 case "$OS" in
   Darwin)
     HW_FLAGS="--enable-videotoolbox --enable-hwaccel=h264_videotoolbox,hevc_videotoolbox"
+    MAC_FLAGS="-arch $TARGET_ARCH -mmacosx-version-min=$MACOS_MIN"
+    if [ "$TARGET_ARCH" != "$HOST_ARCH" ]; then
+      ff_arch="$TARGET_ARCH"; [ "$ff_arch" = arm64 ] && ff_arch=aarch64
+      CROSS_FLAGS="--enable-cross-compile --target-os=darwin --arch=$ff_arch"
+    fi
     ;;
   Linux)
     if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists libva libva-drm; then
@@ -102,9 +135,13 @@ case "$OS" in
     ;;
 esac
 
-cd "$BUILD/ffmpeg-$FFMPEG_VERSION"
+cd "$SRCDIR"
+EXTRA=()
+if [ "$OS" = Darwin ]; then
+  EXTRA=(--cc="clang -arch $TARGET_ARCH" --extra-cflags="$MAC_FLAGS" --extra-ldflags="$MAC_FLAGS")
+fi
 # shellcheck disable=SC2086
-./configure \
+./configure ${EXTRA[@]+"${EXTRA[@]}"} $CROSS_FLAGS \
   --prefix="$PREFIX" \
   --enable-shared --disable-static --enable-pic \
   --disable-programs --enable-ffprobe \
@@ -129,8 +166,10 @@ rm -rf "$PREFIX"
 make install
 
 # Склад збірки для scripts/build.sh (ті самі рядки, що в блоці компонентів вище).
-grep -E '^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS)=' "$ROOT/scripts/build-ffmpeg.sh" \
-  > "$PREFIX/components"
+# На macOS — ще й MACOS_MIN: стара збірка без нього перезбирається.
+parts='^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS)='
+[ "$OS" = Darwin ] && parts='^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS|MACOS_MIN)='
+grep -E "$parts" "$ROOT/scripts/build-ffmpeg.sh" > "$PREFIX/components"
 
 case "$OS" in
   Darwin) LIBVAR="DYLD_FALLBACK_LIBRARY_PATH" ;;
@@ -145,6 +184,6 @@ export PATH="$PREFIX/bin:\$PATH"
 EOF
 
 echo
-echo "Готово: FFmpeg $FFMPEG_VERSION у $PREFIX"
+echo "Готово: FFmpeg $FFMPEG_VERSION ($TARGET_ARCH) у $PREFIX"
 "$PREFIX/bin/ffprobe" -hide_banner -version | head -1 || true
 echo "Далі: source $PREFIX/env.sh"

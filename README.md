@@ -302,7 +302,7 @@ Linux і macOS:
 ```bash
 ./scripts/build.sh
 ```
-Опції: `--pull` (спершу `git pull --ff-only`; зупиняється, якщо є незакомічені зміни), `--package` (macOS: ще й `dist/HikView.app` і zip, підписані сталим сертифікатом «HikView Dev» — якщо його немає, скрипт пропонує створити власний один раз; тоді Keychain не питає пароль входу після кожного перезбирання, див. `docs/macos-dev.md`), `--check` (лише показати, що встановлено). Перевіряються Git, Rust, компілятор C і make (на macOS — Xcode Command Line Tools), curl, tar, xz, pkg-config, libclang, на Linux також libva для VA-API (необов'язково). Пакети ставляться через dnf, apt, pacman або zypper, Rust — через rustup. Запуск після збірки: `source third_party/ffmpeg/env.sh && target/release/hikview`.
+Опції: `--pull` (спершу `git pull --ff-only`; зупиняється, якщо є незакомічені зміни), `--package` (macOS: ще й `dist/HikView.app`, zip і dmg, підписані сталим сертифікатом «HikView Dev» — якщо його немає, скрипт пропонує створити власний один раз; тоді Keychain не питає пароль входу після кожного перезбирання, див. `docs/macos-dev.md`), `--universal` (macOS: те саме, але пакет для Intel і Apple Silicon — FFmpeg і Rust збираються під обидва процесори, `lipo` склеює їх; Фаза 13.B), `--check` (лише показати, що встановлено). Перевіряються Git, Rust, компілятор C і make (на macOS — Xcode Command Line Tools), curl, tar, xz, pkg-config, libclang, на Linux також libva для VA-API (необов'язково). Пакети ставляться через dnf, apt, pacman або zypper, Rust — через rustup. Запуск після збірки: `source third_party/ffmpeg/env.sh && target/release/hikview`.
 
 Windows x64 (PowerShell):
 ```powershell
@@ -341,7 +341,7 @@ cargo run --release -p hikview-stream --example ffmpeg_info -- <файл або 
 ```bash
 cargo run -p hikview-render --example window -- --seconds 5
 ```
-Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md). Тестовий пакет `HikView.app` для Mac збирає `./scripts/package-macos.sh` (на Mac, після збірки FFmpeg): застосунок запускається подвійним кліком і відкриває екран пристроїв; журнал — у `~/Library/Logs/HikView/hikview.log` (див. «Журнал і діагностика»).
+Порядок перевірки на Mac описано в [`docs/macos-dev.md`](docs/macos-dev.md). Пакет `HikView.app` для Mac (а також `.zip` і `.dmg`) збирає `./scripts/package-macos.sh` (на Mac, після збірки FFmpeg; `--universal` — для Intel і Apple Silicon): застосунок запускається подвійним кліком і відкриває екран пристроїв, працює з macOS 11; пакет не нотаризовано — як відкрити його вперше на іншому Mac, описано в `docs/macos-dev.md`; журнал — у `~/Library/Logs/HikView/hikview.log` (див. «Журнал і діагностика»).
 
 Утиліта замірів `hikview-probe` (Фаза 1): підключення, декодування, лічильники кадрів, бітрейт, GOP, час декодування.
 ```bash

@@ -9,7 +9,8 @@
 # Використання:
 #   ./scripts/build.sh             # перевірка, FFmpeg за потреби, збірка
 #   ./scripts/build.sh --pull      # спершу оновити код з сервера (git pull --ff-only)
-#   ./scripts/build.sh --package   # macOS: ще й dist/HikView.app і zip
+#   ./scripts/build.sh --package   # macOS: ще й dist/HikView.app, zip і dmg
+#   ./scripts/build.sh --universal # macOS: пакет для Intel і Apple Silicon
 #   ./scripts/build.sh --check     # лише показати, що встановлено, нічого не змінюючи
 #
 # Пакет macOS підписується сталим сертифікатом «HikView Dev»; якщо його немає, скрипт
@@ -27,11 +28,13 @@ MIN_RUST="1.95"
 
 PULL=0
 PACKAGE=0
+UNIVERSAL=0
 CHECK=0
 for a in "$@"; do
   case "$a" in
     --pull) PULL=1 ;;
     --package) PACKAGE=1 ;;
+    --universal) PACKAGE=1; UNIVERSAL=1 ;;
     --check) CHECK=1 ;;
     -h|--help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "Невідомий аргумент: $a (див. --help)" >&2; exit 2 ;;
@@ -312,7 +315,9 @@ if [ ! -f "$FFMPEG/env.sh" ] || [ ! -x "$FFMPEG/bin/ffprobe" ]; then
   NEED_FF="локальної збірки FFmpeg ще немає"
 else
   HAVE_FF="$(ff_probe -version | awk 'NR == 1 {print $3}' || true)"
-  WANT_PARTS="$(grep -E '^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS)=' "$ROOT/scripts/build-ffmpeg.sh")"
+  parts='^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS)='
+  [ "$OS" = Darwin ] && parts='^(PROTOCOLS|DEMUXERS|MUXERS|DECODERS|ENCODERS|PARSERS|BSFS|MACOS_MIN)='
+  WANT_PARTS="$(grep -E "$parts" "$ROOT/scripts/build-ffmpeg.sh")"
   if [ "$HAVE_FF" != "$WANT_FF" ]; then
     NEED_FF="у third_party/ffmpeg версія ${HAVE_FF:-невідома}, потрібна $WANT_FF"
   elif [ "$(cat "$FFMPEG/components" 2>/dev/null)" != "$WANT_PARTS" ]; then
@@ -336,6 +341,9 @@ if [ "$OS" = Darwin ] && [ -z "${LIBCLANG_PATH:-}" ]; then
   LIBCLANG_PATH="$(macos_libclang_dir)"
   export LIBCLANG_PATH
 fi
+# macOS: найстаріша підтримувана версія (як у FFmpeg і Info.plist); та сама змінна в
+# package-macos.sh, щоб пакет не перезбирав усе заново.
+[ "$OS" = Darwin ] && export MACOSX_DEPLOYMENT_TARGET=11.0
 
 # ---------- збірка ----------
 echo
@@ -346,7 +354,11 @@ echo "Зібрано за $(( $(date +%s) - START )) с"
 
 if [ "$PACKAGE" = 1 ]; then
   echo
-  "$ROOT/scripts/package-macos.sh"
+  if [ "$UNIVERSAL" = 1 ]; then
+    "$ROOT/scripts/package-macos.sh" --universal
+  else
+    "$ROOT/scripts/package-macos.sh"
+  fi
 fi
 
 echo
