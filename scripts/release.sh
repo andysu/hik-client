@@ -60,7 +60,7 @@ command -v gh >/dev/null 2>&1 || die "Немає gh (GitHub CLI): https://cli.gi
 
 cd "$ROOT"
 VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
-echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "Версія в Cargo.toml не X.Y.Z: «$VERSION»"
+echo "$VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' || die "Версія в Cargo.toml не X.Y.Z: «${VERSION}»"
 TAG="v$VERSION"
 
 # Робоче дерево без змін і без нових файлів (dist/ і target/ ігноруються Git).
@@ -165,7 +165,7 @@ if [ "${#PACKAGE[@]}" -gt 0 ]; then
   VER_LINE="$("$BIN" --version)"
   case "$VER_LINE" in
     "HikView $VERSION ($SHORT,"*) ;;
-    *) die "Пакет показує «$VER_LINE», очікувалось HikView $VERSION ($SHORT, …)" ;;
+    *) die "Пакет показує «${VER_LINE}», очікувалось HikView $VERSION ($SHORT, …)" ;;
   esac
   echo "  $VER_LINE"
 else
@@ -209,7 +209,7 @@ rm -rf "$STAGE/sums.new" "$STAGE/names" "$STAGE/old"
 
 echo
 echo "== реліз $TAG ($SHORT)"
-if [ "$ADD" = 1 ]; then echo "Довантажити в наявний реліз:"; else echo "Новий реліз «HikView $VERSION», файли:"; fi
+if [ "$ADD" = 1 ]; then echo "Довантажити в наявний реліз:"; else echo "Новий реліз «HikView ${VERSION}», файли:"; fi
 for a in "${ASSETS[@]}"; do
   echo "  $(basename "$a") ($(du -h "$a" | cut -f1 | tr -d ' '))"
 done
