@@ -5295,7 +5295,11 @@ impl App {
                 self.apply_theme_icons();
             }
             menu::MenuAction::Diagnose => {
-                let gpu = self.gpu.as_ref().map(Gpu::describe);
+                // `describe` починається з «GPU: » — у звіті назва вже є.
+                let gpu = self.gpu.as_ref().map(|g| {
+                    let d = g.describe();
+                    d.strip_prefix("GPU: ").map_or(d.clone(), str::to_string)
+                });
                 let text = diagnose::text(gpu);
                 tracing::info!("діагностика:\n{text}");
                 self.egui.copy_text(text);
