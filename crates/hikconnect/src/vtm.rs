@@ -579,7 +579,15 @@ impl<S: Read + Write> Conn<S> {
                 return Err(HikConnectError::Timeout(Duration::ZERO));
             }
             match self.io.read(&mut chunk) {
-                Ok(0) => return Err(HikConnectError::Network("сервер закрив з'єднання".into())),
+                Ok(0) => {
+                    return Err(HikConnectError::Network(
+                        hikview_core::lang::tr(
+                            "сервер закрив з'єднання",
+                            "the server closed the connection",
+                        )
+                        .into(),
+                    ));
+                }
                 Ok(n) => self.buf.extend_from_slice(&chunk[..n]),
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(e) => return Err(io_err(e)),
@@ -601,9 +609,13 @@ fn io_err(e: std::io::Error) -> HikConnectError {
         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut => {
             HikConnectError::Timeout(Duration::ZERO)
         }
-        std::io::ErrorKind::UnexpectedEof => {
-            HikConnectError::Network("сервер закрив з'єднання".into())
-        }
+        std::io::ErrorKind::UnexpectedEof => HikConnectError::Network(
+            hikview_core::lang::tr(
+                "сервер закрив з'єднання",
+                "the server closed the connection",
+            )
+            .into(),
+        ),
         _ => HikConnectError::Network(e.to_string()),
     }
 }

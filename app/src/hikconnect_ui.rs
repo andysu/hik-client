@@ -7,6 +7,8 @@
 use std::collections::{HashMap, HashSet};
 
 use hikview_core::devices::DeviceList;
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use hikview_hikconnect::{Device as CloudDevice, sync};
 
 /// Дія у вікні.
@@ -100,12 +102,18 @@ impl HcWindow {
         self.confirm_forget = false;
         let account = self.account.trim().to_owned();
         if account.is_empty() {
-            self.error = Some("введіть логін акаунта (e-mail або телефон)".into());
+            self.error = Some(
+                tr(
+                    "введіть логін акаунта (e-mail або телефон)",
+                    "enter the account login (e-mail or phone)",
+                )
+                .into(),
+            );
             return None;
         }
         let password = Some(self.password.clone()).filter(|p| !p.is_empty());
         if password.is_none() && !self.saved {
-            self.error = Some("введіть пароль акаунта".into());
+            self.error = Some(tr("введіть пароль акаунта", "enter the account password").into());
             return None;
         }
         self.busy = true;
@@ -214,7 +222,7 @@ impl HcWindow {
                         ui,
                         crate::icons::ph::X,
                         crate::icons::Tone::Nav,
-                        "Закрити",
+                        tr("Закрити", "Close"),
                     )
                     .clicked()
                     {
@@ -229,26 +237,29 @@ impl HcWindow {
     }
 
     fn login_view(&mut self, ui: &mut egui::Ui, actions: &mut Vec<HcAction>) {
-        ui.label(
+        ui.label(tr(
             "Вхід в акаунт Hik-Connect, щоб додати його пристрої. За доступності прямої \
              адреси відео йде напряму, інакше — через ретранслятор Hik-Connect (потрібен \
              код перевірки пристрою).",
-        );
+            "Sign in to a Hik-Connect account to add its devices. If a direct address is \
+             reachable, video goes directly; otherwise through the Hik-Connect relay (the \
+             device verification code is needed).",
+        ));
         ui.add_space(6.0);
         let mut submit = false;
         egui::Grid::new("hc_login")
             .num_columns(2)
             .spacing([12.0, 8.0])
             .show(ui, |ui| {
-                ui.label("Логін");
+                ui.label(tr("Логін", "Login"));
                 ui.add_enabled(
                     !self.busy,
                     egui::TextEdit::singleline(&mut self.account).desired_width(260.0),
                 );
                 ui.end_row();
-                ui.label("Пароль");
+                ui.label(tr("Пароль", "Password"));
                 let hint = if self.saved {
-                    "порожньо — збережений"
+                    tr("порожньо — збережений", "empty — the saved one")
                 } else {
                     ""
                 };
@@ -262,7 +273,7 @@ impl HcWindow {
                 submit |= r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.end_row();
                 if self.need_code {
-                    ui.label("Код підтвердження");
+                    ui.label(tr("Код підтвердження", "Confirmation code"));
                     let r = ui.add_enabled(
                         !self.busy,
                         egui::TextEdit::singleline(&mut self.code).desired_width(120.0),
@@ -273,7 +284,10 @@ impl HcWindow {
             });
         ui.checkbox(
             &mut self.remember,
-            "Зберегти пароль акаунта в сховищі паролів",
+            tr(
+                "Зберегти пароль акаунта в сховищі паролів",
+                "Save the account password in the password store",
+            ),
         );
         ui.add_space(6.0);
         ui.horizontal(|ui| {
@@ -282,8 +296,11 @@ impl HcWindow {
                 !self.busy,
                 crate::icons::ph::SIGN_IN,
                 crate::icons::Tone::Go,
-                "Увійти в Hik-Connect (Enter)",
-                "Зачекайте: йде вхід",
+                tr(
+                    "Увійти в Hik-Connect (Enter)",
+                    "Sign in to Hik-Connect (Enter)",
+                ),
+                tr("Зачекайте: йде вхід", "Please wait: signing in"),
             )
             .clicked();
             if self.saved
@@ -292,8 +309,11 @@ impl HcWindow {
                     !self.busy,
                     crate::icons::ph::TRASH,
                     crate::icons::Tone::Danger,
-                    "Забути акаунт: видалити збережений пароль і сесію",
-                    "Зачекайте: йде вхід",
+                    tr(
+                        "Забути акаунт: видалити збережений пароль і сесію",
+                        "Forget the account: remove the saved password and session",
+                    ),
+                    tr("Зачекайте: йде вхід", "Please wait: signing in"),
                 )
                 .clicked()
             {
@@ -317,8 +337,9 @@ impl HcWindow {
         actions: &mut Vec<HcAction>,
     ) {
         let devices = self.cloud.as_deref().unwrap_or_default();
-        ui.label(format!(
+        ui.label(trf!(
             "Акаунт {}: пристроїв {}. Позначте ті, що треба додати.",
+            "Account {}: {} devices. Tick the ones to add.",
             self.account,
             devices.len()
         ));
@@ -332,20 +353,21 @@ impl HcWindow {
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
                         ui.label("");
-                        ui.strong("Назва");
-                        ui.strong("Пристрій");
-                        ui.strong("Стан");
-                        ui.strong("Локальна адреса");
-                        ui.strong("Зовнішня адреса");
-                        ui.strong("Код перевірки").on_hover_text(
-                            "Код перевірки пристрою (шифрування відео): у кожного пристрою свій. \
-                             Можна ввести й пізніше у формі пристрою.",
+                        ui.strong(tr("Назва", "Name"));
+                        ui.strong(tr("Пристрій", "Device"));
+                        ui.strong(tr("Стан", "Status"));
+                        ui.strong(tr("Локальна адреса", "Local address"));
+                        ui.strong(tr("Зовнішня адреса", "External address"));
+                        ui.strong(tr("Код перевірки", "Verification code")).on_hover_text(
+                            tr("Код перевірки пристрою (шифрування відео): у кожного пристрою свій. \
+                             Можна ввести й пізніше у формі пристрою.", "Device verification code (video encryption): each device has its own. \
+                             It can also be entered later in the device form."),
                         );
                         ui.end_row();
                         for d in devices {
                             let added = sync::find(list, &d.serial).is_some();
                             if added {
-                                ui.label("додано");
+                                ui.label(tr("додано", "added"));
                             } else {
                                 let mut on = self.selected.contains(&d.serial);
                                 let enabled = writable && !self.busy;
@@ -368,8 +390,8 @@ impl HcWindow {
                                 &d.device_type
                             });
                             ui.label(match d.online {
-                                Some(true) => "у мережі",
-                                Some(false) => "не в мережі",
+                                Some(true) => tr("у мережі", "online"),
+                                Some(false) => tr("не в мережі", "offline"),
                                 None => "—",
                             });
                             ui.label(or_dash(&d.local.host));
@@ -384,7 +406,7 @@ impl HcWindow {
                                     !self.busy,
                                     egui::TextEdit::singleline(code)
                                         .password(true)
-                                        .hint_text("необов'язково")
+                                        .hint_text(tr("необов'язково", "optional"))
                                         .desired_width(120.0),
                                 );
                             } else {
@@ -402,27 +424,30 @@ impl HcWindow {
                 writable && !self.busy && n > 0,
                 crate::icons::ph::PLUS_CIRCLE,
                 crate::icons::Tone::Go,
-                &format!("Додати вибрані пристрої: {n}"),
+                &trf!("Додати вибрані пристрої: {n}", "Add selected devices: {n}"),
                 if !writable {
-                    "Файл пристроїв не записується"
+                    tr(
+                        "Файл пристроїв не записується",
+                        "The device file cannot be written",
+                    )
                 } else if self.busy {
-                    "Зачекайте: йде запит"
+                    tr("Зачекайте: йде запит", "Please wait: request in progress")
                 } else {
-                    "Виберіть пристрої в списку"
+                    tr("Виберіть пристрої в списку", "Select devices in the list")
                 },
             )
             .clicked()
             {
                 actions.push(HcAction::Add(self.add_list()));
             }
-            ui.label(format!("вибрано {n}"));
+            ui.label(trf!("вибрано {n}", "{n} selected"));
             if crate::icons::button_enabled(
                 ui,
                 !self.busy,
                 crate::icons::ph::ARROWS_CLOCKWISE,
                 crate::icons::Tone::Nav,
-                "Оновити список пристроїв",
-                "Зачекайте: йде запит",
+                tr("Оновити список пристроїв", "Refresh the device list"),
+                tr("Зачекайте: йде запит", "Please wait: request in progress"),
             )
             .clicked()
                 && let Some(a) = self.sync_action()
@@ -434,8 +459,8 @@ impl HcWindow {
                 !self.busy,
                 crate::icons::ph::SIGN_OUT,
                 crate::icons::Tone::Nav,
-                "Вийти з акаунта Hik-Connect",
-                "Зачекайте: йде запит",
+                tr("Вийти з акаунта Hik-Connect", "Sign out of Hik-Connect"),
+                tr("Зачекайте: йде запит", "Please wait: request in progress"),
             )
             .clicked()
             {
@@ -446,7 +471,10 @@ impl HcWindow {
         if !writable {
             ui.colored_label(
                 ui.visuals().error_fg_color,
-                "Файл пристроїв не прочитано: додавати пристрої не можна.",
+                tr(
+                    "Файл пристроїв не прочитано: додавати пристрої не можна.",
+                    "The device file could not be read: devices cannot be added.",
+                ),
             );
         }
     }
@@ -478,8 +506,9 @@ impl HcWindow {
         }
         ui.add_space(6.0);
         ui.label(
-            "Вийти й забути акаунт? Збережений пароль і сесію Hik-Connect буде видалено \
-             зі сховища паролів; додані пристрої лишаться в списку.",
+            tr("Вийти й забути акаунт? Збережений пароль і сесію Hik-Connect буде видалено \
+             зі сховища паролів; додані пристрої лишаться в списку.", "Sign out and forget the account? The saved Hik-Connect password and session will be removed \
+             from the password store; added devices stay in the list."),
         );
         ui.horizontal(|ui| {
             if crate::icons::button_enabled(
@@ -487,8 +516,11 @@ impl HcWindow {
                 !self.busy,
                 crate::icons::ph::TRASH,
                 crate::icons::Tone::Danger,
-                "Так, видалити пароль і сесію",
-                "Зачекайте: йде запит",
+                tr(
+                    "Так, видалити пароль і сесію",
+                    "Yes, remove the password and session",
+                ),
+                tr("Зачекайте: йде запит", "Please wait: request in progress"),
             )
             .clicked()
             {
@@ -499,7 +531,7 @@ impl HcWindow {
                 ui,
                 crate::icons::ph::X,
                 crate::icons::Tone::Nav,
-                "Скасувати",
+                tr("Скасувати", "Cancel"),
             )
             .clicked()
             {
@@ -513,7 +545,13 @@ impl HcWindow {
         let next_token = self.next_token;
         *self = Self::new(&DeviceList::default(), feature_code);
         self.next_token = next_token;
-        self.note = Some("Акаунт забуто. Додані пристрої лишились у списку.".into());
+        self.note = Some(
+            tr(
+                "Акаунт забуто. Додані пристрої лишились у списку.",
+                "Account forgotten. Added devices stay in the list.",
+            )
+            .into(),
+        );
     }
 }
 
@@ -531,20 +569,26 @@ pub fn report_text(r: &sync::Report, list: &DeviceList) -> Option<String> {
     };
     let mut parts = Vec::new();
     if !r.added.is_empty() {
-        parts.push(format!("Додано: {}.", names(&r.added)));
+        parts.push(trf!("Додано: {}.", "Added: {}.", names(&r.added)));
     }
     if !r.updated.is_empty() {
-        parts.push(format!("Оновлено адреси: {}.", names(&r.updated)));
+        parts.push(trf!(
+            "Оновлено адреси: {}.",
+            "Addresses updated: {}.",
+            names(&r.updated)
+        ));
     }
     if !r.skipped.is_empty() {
-        parts.push(format!(
+        parts.push(trf!(
             "Без правильної адреси, не додано чи не оновлено: {}.",
+            "No valid address, not added or updated: {}.",
             r.skipped.join(", ")
         ));
     }
     if !r.missing.is_empty() {
-        parts.push(format!(
+        parts.push(trf!(
             "Немає в акаунті (лишаються в списку): {}.",
+            "Not in the account (stay in the list): {}.",
             names(&r.missing)
         ));
     }

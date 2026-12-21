@@ -1,5 +1,6 @@
 //! HTTP-клієнт хмари Hik-Connect: вхід, оновлення сесії, список пристроїв.
 
+use hikview_core::lang::tr;
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::io::Read;
@@ -199,7 +200,11 @@ impl Client {
         let account = account.trim();
         if account.is_empty() || password.is_empty() {
             return Err(HikConnectError::Invalid(
-                "потрібні логін і пароль акаунта".into(),
+                tr(
+                    "потрібні логін і пароль акаунта",
+                    "the account login and password are needed",
+                )
+                .into(),
             ));
         }
         let password_md5 = hex(&Md5::digest(password.as_bytes()));
@@ -241,7 +246,11 @@ impl Client {
         }
         Err(HikConnectError::Api {
             code: 1100,
-            message: "забагато перенаправлень на регіональний сервер".into(),
+            message: tr(
+                "забагато перенаправлень на регіональний сервер",
+                "too many redirects to a regional server",
+            )
+            .into(),
         })
     }
 
@@ -413,7 +422,7 @@ impl Client {
         if code != Some(0) || tokens.is_empty() {
             return Err(HikConnectError::Api {
                 code: code.unwrap_or(0),
-                message: "токени VTDU не видано".into(),
+                message: tr("токени VTDU не видано", "VTDU tokens were not issued").into(),
             });
         }
         Ok((tokens, "auth"))
@@ -473,7 +482,11 @@ impl Client {
                     .get("resultCode")
                     .and_then(|v| v.as_str().and_then(|s| s.parse().ok()).or(v.as_i64()))
                     .unwrap_or(0),
-                message: "ключ розшифровки не видано".into(),
+                message: tr(
+                    "ключ розшифровки не видано",
+                    "the decryption key was not issued",
+                )
+                .into(),
             })
     }
 
@@ -561,7 +574,13 @@ impl Client {
                 match e.into_inner().map(|i| i.downcast::<reqwest::Error>()) {
                     Some(Ok(re)) => self.timed(*re),
                     Some(Err(other)) => HikConnectError::Network(other.to_string()),
-                    None => HikConnectError::Network("обрив під час читання відповіді".into()),
+                    None => HikConnectError::Network(
+                        tr(
+                            "обрив під час читання відповіді",
+                            "connection lost while reading the response",
+                        )
+                        .into(),
+                    ),
                 },
             );
         }

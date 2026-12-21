@@ -1,5 +1,7 @@
 //! Опитування реєстратора через ISAPI перед запуском: модель, назви і список каналів.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::collections::HashMap;
 
 use hikview_isapi::{Channel, Client, Config, IsapiError};
@@ -60,7 +62,7 @@ pub fn query(args: &mut Args, password: Option<&str>) -> Result<String, IsapiErr
     let mut summary = describe(&info);
     match client.channels() {
         Ok(found) => {
-            summary.push_str(&format!(", каналів {}", found.channels.len()));
+            summary.push_str(&trf!(", каналів {}", ", {} channels", found.channels.len()));
             tracing::info!(
                 "ISAPI: каналів {} ({})",
                 found.channels.len(),
@@ -79,11 +81,18 @@ pub fn query(args: &mut Args, password: Option<&str>) -> Result<String, IsapiErr
 
 /// Короткий опис пристрою для списку пристроїв: тип, модель, прошивка.
 pub fn describe(info: &hikview_isapi::DeviceInfo) -> String {
-    format!(
+    trf!(
         "{} {}, прошивка {}",
-        info.device_type.as_deref().unwrap_or("пристрій"),
-        info.model.as_deref().unwrap_or("модель невідома"),
-        info.firmware_version.as_deref().unwrap_or("невідома"),
+        "{} {}, firmware {}",
+        info.device_type
+            .as_deref()
+            .unwrap_or(tr("пристрій", "device")),
+        info.model
+            .as_deref()
+            .unwrap_or(tr("модель невідома", "unknown model")),
+        info.firmware_version
+            .as_deref()
+            .unwrap_or(tr("невідома", "unknown")),
     )
 }
 
@@ -135,7 +144,7 @@ pub fn apply_channels(args: &mut Args, rec: &Recorder, channels: &[Channel]) -> 
         .map(|n| {
             let label = by_id
                 .get(&n)
-                .map_or_else(|| format!("Канал {n}"), |c| c.label());
+                .map_or_else(|| trf!("Канал {n}", "Channel {n}"), |c| c.label());
             rec.spec(n, label)
         })
         .collect();

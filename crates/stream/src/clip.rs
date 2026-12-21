@@ -6,6 +6,8 @@
 //! копіюється як є (звук реєстраторів G.711 у MP4 не кладеться); H.265 позначається `hvc1`,
 //! щоб файл відкривав QuickTime.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -39,21 +41,33 @@ pub fn remux(
     if has_imkh(input) {
         opts.set("skip_initial_bytes", &IMKH_LEN.to_string());
     }
-    let mut ictx = ffmpeg::format::input_with_dictionary(input, opts)
-        .map_err(|e| format!("файл запису не відкривається: {e}"))?;
+    let mut ictx = ffmpeg::format::input_with_dictionary(input, opts).map_err(|e| {
+        trf!(
+            "файл запису не відкривається: {e}",
+            "the recording file cannot be opened: {e}"
+        )
+    })?;
     let video = ictx
         .streams()
         .best(Type::Video)
-        .ok_or("у записі немає відео")?;
+        .ok_or(tr("у записі немає відео", "the recording has no video"))?;
     let index = video.index();
     let in_tb = video.time_base();
     if in_tb.numerator() <= 0 || in_tb.denominator() <= 0 {
-        return Err("неправильний масштаб часу потоку".into());
+        return Err(tr(
+            "неправильний масштаб часу потоку",
+            "invalid stream time base",
+        )
+        .into());
     }
     let codec = video.parameters().id();
 
-    let mut octx =
-        ffmpeg::format::output(output).map_err(|e| format!("файл MP4 не створюється: {e}"))?;
+    let mut octx = ffmpeg::format::output(output).map_err(|e| {
+        trf!(
+            "файл MP4 не створюється: {e}",
+            "the MP4 file cannot be created: {e}"
+        )
+    })?;
     {
         let mut ost = octx
             .add_stream(ffmpeg::encoder::find(ffmpeg::codec::Id::None))
@@ -71,7 +85,7 @@ pub fn remux(
     octx.write_header().map_err(|e| format!("MP4: {e}"))?;
     let out_tb = octx
         .stream(0)
-        .ok_or("MP4: вихідний потік відсутній")?
+        .ok_or(tr("MP4: вихідний потік відсутній", "MP4: no output stream"))?
         .time_base();
 
     let ms = |ts: i64| ts * i64::from(in_tb.numerator()) * 1000 / i64::from(in_tb.denominator());
@@ -102,7 +116,7 @@ pub fn remux(
     };
     for (stream, packet) in ictx.packets() {
         if cancel.load(Ordering::Relaxed) {
-            return Err("скасовано".into());
+            return Err(tr("скасовано", "cancelled").into());
         }
         if stream.index() != index {
             continue;
@@ -142,7 +156,11 @@ pub fn remux(
         write(packet, &mut base, &mut info, &mut octx)?;
     }
     if base.is_none() {
-        return Err("у записі немає кадрів у цьому проміжку".into());
+        return Err(tr(
+            "у записі немає кадрів у цьому проміжку",
+            "the recording has no frames in this range",
+        )
+        .into());
     }
     octx.write_trailer().map_err(|e| format!("MP4: {e}"))?;
     info.duration_ms = (last_ms - info.start_ms).max(0);

@@ -13,6 +13,8 @@
 //! надсилати дані, тож кінець запису — два сеанси поспіль, що замовкли, не просунувшись
 //! ([`Silence`]); один такий сеанс може бути обривом або пробудженням диска.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -776,10 +778,9 @@ impl Run<'_> {
             }
         })?;
 
-        let video = ictx
-            .streams()
-            .best(Type::Video)
-            .ok_or_else(|| StreamError::Format("відеопотоку немає".into()))?;
+        let video = ictx.streams().best(Type::Video).ok_or_else(|| {
+            StreamError::Format(tr("відеопотоку немає", "no video stream").into())
+        })?;
         let video_index = video.index();
         let time_base = video.time_base();
         let mut codec_ctx = ffmpeg::codec::context::Context::from_parameters(video.parameters())
@@ -1224,7 +1225,13 @@ impl Run<'_> {
                 Ok(r) => break r?,
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err(StreamError::Network("відкриття потоку перервано".into()));
+                    return Err(StreamError::Network(
+                        tr(
+                            "відкриття потоку перервано",
+                            "opening the stream was interrupted",
+                        )
+                        .into(),
+                    ));
                 }
             }
         };
@@ -1329,7 +1336,11 @@ impl Run<'_> {
             let decoder = match &mut decoder {
                 Some((d, c)) if *c == nal.codec => d,
                 // Кодек змінився (налаштування пристрою під час перегляду): новий сеанс.
-                Some(_) => return Err(StreamError::Server("кодек потоку змінився".into())),
+                Some(_) => {
+                    return Err(StreamError::Server(
+                        tr("кодек потоку змінився", "the stream codec changed").into(),
+                    ));
+                }
                 slot @ None => {
                     let (d, name, h) = open_nal_decoder(nal.codec, cfg)?;
                     codec_name = name;
@@ -1875,8 +1886,12 @@ fn open_nal_decoder(
         NalCodec::H264 => (ffmpeg::codec::Id::H264, "H.264"),
         NalCodec::H265 => (ffmpeg::codec::Id::HEVC, "H.265"),
     };
-    let found = ffmpeg::decoder::find(id)
-        .ok_or_else(|| StreamError::Format(format!("FFmpeg зібрано без декодера {label}")))?;
+    let found = ffmpeg::decoder::find(id).ok_or_else(|| {
+        StreamError::Format(trf!(
+            "FFmpeg зібрано без декодера {label}",
+            "FFmpeg was built without the {label} decoder"
+        ))
+    })?;
     let mut ctx = ffmpeg::codec::context::Context::new_with_codec(found);
     if cfg.threads > 1 {
         ctx.set_threading(ffmpeg::threading::Config {

@@ -7,6 +7,8 @@
 
 use std::time::Duration;
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use hikview_hikconnect::relay::{self, CheckOptions, Relay, RelayChannel, RelayError};
 use hikview_hikconnect::{Client, Config, HikConnectError as E, Session};
 
@@ -34,12 +36,20 @@ pub struct Outcome {
 /// Повідомлення для помилки входу збереженим паролем.
 fn login_error(e: &E) -> String {
     match e {
-        E::VerificationRequired => "Hik-Connect просить код підтвердження: увійдіть в акаунт у \
-                                    вікні «Додати з Hik-Connect»"
-            .into(),
-        E::WrongCredentials => "збережений пароль акаунта не підходить: увійдіть в акаунт у \
-                                вікні «Додати з Hik-Connect»"
-            .into(),
+        E::VerificationRequired => tr(
+            "Hik-Connect просить код підтвердження: увійдіть в акаунт у \
+                                    вікні «Додати з Hik-Connect»",
+            "Hik-Connect asks for a confirmation code: sign in to the account using \
+                                    the “Add devices from Hik-Connect” window",
+        )
+        .into(),
+        E::WrongCredentials => tr(
+            "збережений пароль акаунта не підходить: увійдіть в акаунт у \
+                                вікні «Додати з Hik-Connect»",
+            "the saved account password does not work: sign in to the account using \
+                                the “Add devices from Hik-Connect” window",
+        )
+        .into(),
         e => e.to_string(),
     }
 }
@@ -106,11 +116,12 @@ pub fn connect(req: Request, timeout: Duration) -> Result<Connected, Failure> {
     }
     let Some(password) = req.password else {
         let text = match req.store_error {
-            Some(e) => format!(
+            Some(e) => trf!(
                 "сховище паролів недоступне ({e}): увійдіть в акаунт у вікні \
-                 «Додати з Hik-Connect»"
+                 «Додати з Hik-Connect»", "the password store is unavailable ({e}): sign in to the account in the \
+                 “Add devices from Hik-Connect” window"
             ),
-            None => "акаунт Hik-Connect не ввійшов: увійдіть у вікні «Додати з Hik-Connect»".into(),
+            None => tr("акаунт Hik-Connect не ввійшов: увійдіть у вікні «Додати з Hik-Connect»", "not signed in to Hik-Connect: sign in using the “Add devices from Hik-Connect” window").into(),
         };
         return Err(fail(text, refreshed));
     };

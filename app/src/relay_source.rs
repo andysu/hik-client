@@ -1,6 +1,8 @@
 //! Камера пристрою з Hik-Connect через ретранслятор (Фаза 11.9.4): джерело кадрів для
 //! воркера (`hikview_stream::NalOpener`) поверх спільного сеансу `Relay`.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -36,17 +38,17 @@ pub fn stream_error(e: RelayError) -> StreamError {
     let retry = e.retryable();
     match e {
         RelayError::NeedCode => StreamError::Key(
-            "відео зашифроване: введіть код перевірки пристрою («Змінити» на екрані пристроїв)"
+            tr("відео зашифроване: введіть код перевірки пристрою («Змінити» на екрані пристроїв)", "the video is encrypted: enter the device verification code (“Edit” on the devices screen)")
                 .into(),
         ),
         RelayError::WrongCode => StreamError::Key(
-            "код перевірки не підійшов: виправте його («Змінити» на екрані пристроїв)".into(),
+            tr("код перевірки не підійшов: виправте його («Змінити» на екрані пристроїв)", "the verification code is wrong: correct it (“Edit” on the devices screen)").into(),
         ),
         RelayError::NoChannel(_) => StreamError::NotFound,
         // Архів: запису з цього часу немає (джерело вирішує, кінець це чи прогалина).
         RelayError::Refused(relay::RESULT_NO_RECORD) => StreamError::NoRecord,
         RelayError::Api(E::SessionExpired) => StreamError::Refused(
-            "сесія Hik-Connect закінчилася: увійдіть у вікні «Додати з Hik-Connect»".into(),
+            tr("сесія Hik-Connect закінчилася: увійдіть у вікні «Додати з Hik-Connect»", "the Hik-Connect session has expired: sign in using the “Add devices from Hik-Connect” window").into(),
         ),
         RelayError::Api(E::Network(m)) => StreamError::Network(format!("Hik-Connect: {m}")),
         RelayError::Api(E::Timeout(d)) => StreamError::Timeout(d),
@@ -127,7 +129,7 @@ impl NalOpener for RelayOpener {
 /// Підпис плитки каналу: назва з Hik-Connect або номер.
 pub fn label(ch: &relay::RelayChannel) -> String {
     if ch.name.is_empty() {
-        format!("Канал {}", ch.channel)
+        trf!("Канал {}", "Channel {}", ch.channel)
     } else {
         ch.name.clone()
     }

@@ -5,6 +5,7 @@
 //! беруться і з окремих словників відповіді, згрупованих за серійним номером
 //! (`connectionInfos`, `statusInfos`, `hiddnsInfos`), і з самого запису пристрою.
 
+use hikview_core::lang::tr;
 use serde_json::{Map, Value};
 
 /// Порт ISAPI за замовчуванням.
@@ -65,8 +66,8 @@ impl TargetKind {
     pub fn label(self) -> &'static str {
         match self {
             Self::Ddns => "DDNS",
-            Self::Net => "зовнішня адреса",
-            Self::Local => "локальна адреса",
+            Self::Net => tr("зовнішня адреса", "external address"),
+            Self::Local => tr("локальна адреса", "local address"),
         }
     }
 }

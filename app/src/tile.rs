@@ -1,5 +1,7 @@
 //! Плитка сітки: субпотік і, для камер реєстратора, основний потік розгорнутої плитки.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
@@ -124,7 +126,12 @@ impl Feed {
         self.state = State::Connecting { attempt: 1 };
         match Source::spawn(cfg, Arc::clone(&self.slot), move |e| events(generation, e)) {
             Ok(source) => self.source = Some(source),
-            Err(e) => self.state = State::Failed(format!("потік джерела не запустився: {e}")),
+            Err(e) => {
+                self.state = State::Failed(trf!(
+                    "потік джерела не запустився: {e}",
+                    "the source stream did not start: {e}"
+                ))
+            }
         }
     }
 
@@ -235,11 +242,20 @@ impl Feed {
         let device = self.info.as_ref().and_then(|i| i.hw_device.as_deref());
         let Counters { hw, sw, .. } = self.counters();
         match (device, hw, sw) {
-            (None, ..) => "програмне".into(),
-            (Some(d), 0, 0) => format!("апаратне ({d}), очікування кадрів"),
-            (Some(d), _, 0) => format!("апаратне ({d})"),
-            (Some(d), 0, _) => format!("програмне ({d} не підтримує потік)"),
-            (Some(d), _, _) => format!("змішане ({d}: апаратних {hw}, програмних {sw})"),
+            (None, ..) => tr("програмне", "software").into(),
+            (Some(d), 0, 0) => trf!(
+                "апаратне ({d}), очікування кадрів",
+                "hardware ({d}), waiting for frames"
+            ),
+            (Some(d), _, 0) => trf!("апаратне ({d})", "hardware ({d})"),
+            (Some(d), 0, _) => trf!(
+                "програмне ({d} не підтримує потік)",
+                "software ({d} does not support the stream)"
+            ),
+            (Some(d), _, _) => trf!(
+                "змішане ({d}: апаратних {hw}, програмних {sw})",
+                "mixed ({d}: {hw} hardware, {sw} software)"
+            ),
         }
     }
 }
@@ -369,9 +385,12 @@ impl Tile {
             let reason = match &event {
                 SourceEvent::Retrying { error, .. } => error.to_string(),
                 SourceEvent::Failed(e) => e.to_string(),
-                _ => "потік закінчився".into(),
+                _ => tr("потік закінчився", "the stream ended").into(),
             };
-            self.main_notice = Some(format!("Основний потік недоступний: {reason}"));
+            self.main_notice = Some(trf!(
+                "Основний потік недоступний: {reason}",
+                "Main stream unavailable: {reason}"
+            ));
         }
         let leaves_running = !matches!(event, SourceEvent::Running);
         if let Some(main) = self.main.as_mut() {
@@ -409,21 +428,27 @@ impl Tile {
     pub fn status_text(&self, now: Instant) -> Option<String> {
         let feed = self.shown_feed();
         match &feed.state {
-            State::Queued => Some("Очікування запуску".into()),
-            State::Connecting { attempt: 1 } => Some("Підключення…".into()),
-            State::Connecting { attempt } => Some(format!("Підключення, спроба {attempt}…")),
-            State::Opened => Some("Очікування кадру…".into()),
+            State::Queued => Some(tr("Очікування запуску", "Waiting to start").into()),
+            State::Connecting { attempt: 1 } => Some(tr("Підключення…", "Connecting…").into()),
+            State::Connecting { attempt } => Some(trf!(
+                "Підключення, спроба {attempt}…",
+                "Connecting, attempt {attempt}…"
+            )),
+            State::Opened => Some(tr("Очікування кадру…", "Waiting for a frame…").into()),
             State::Running => self
                 .last_frame
                 .is_some_and(|t| now.duration_since(t) > NO_SIGNAL)
-                .then(|| "Немає сигналу".into()),
+                .then(|| tr("Немає сигналу", "No signal").into()),
             State::Retrying { until, error } => {
                 let left = until.saturating_duration_since(now).as_secs_f64().ceil();
-                Some(format!("Перепідключення через {left:.0} с\n{error}"))
+                Some(trf!(
+                    "Перепідключення через {left:.0} с\n{error}",
+                    "Reconnecting in {left:.0} s\n{error}"
+                ))
             }
-            State::Failed(e) => Some(format!("Помилка\n{e}")),
-            State::Ended => Some("Кінець файлу".into()),
-            State::Paused => Some("Пауза".into()),
+            State::Failed(e) => Some(trf!("Помилка\n{e}", "Error\n{e}")),
+            State::Ended => Some(tr("Кінець файлу", "End of file").into()),
+            State::Paused => Some(tr("Пауза", "Paused").into()),
             State::Idle => None,
         }
     }
@@ -439,17 +464,22 @@ impl Tile {
                         .last_frame
                         .is_some_and(|t| now.duration_since(t) > NO_SIGNAL) =>
             {
-                "немає сигналу"
+                tr("немає сигналу", "no signal")
             }
-            State::Running => "відео",
-            State::Queued | State::Connecting { .. } | State::Opened => "підключення",
-            State::Retrying { .. } => "перепідключення",
-            State::Failed(_) => "помилка",
-            State::Ended => "кінець",
-            State::Paused => "пауза",
+            State::Running => tr("відео", "video"),
+            State::Queued | State::Connecting { .. } | State::Opened => {
+                tr("підключення", "connecting")
+            }
+            State::Retrying { .. } => tr("перепідключення", "reconnecting"),
+            State::Failed(_) => tr("помилка", "error"),
+            State::Ended => tr("кінець", "end"),
+            State::Paused => tr("пауза", "paused"),
             State::Idle => "—",
         };
-        (state, matches!(state, "немає сигналу" | "помилка"))
+        (
+            state,
+            state == tr("немає сигналу", "no signal") || state == tr("помилка", "error"),
+        )
     }
 
     /// Напис у куті розгорнутої плитки про основний потік, поки показується субпотік.
@@ -464,9 +494,12 @@ impl Tile {
         Some(match &main.state {
             State::Retrying { until, .. } => {
                 let left = until.saturating_duration_since(now).as_secs_f64().ceil();
-                format!("Основний потік: перепідключення через {left:.0} с")
+                trf!(
+                    "Основний потік: перепідключення через {left:.0} с",
+                    "Main stream: reconnecting in {left:.0} s"
+                )
             }
-            _ => "Основний потік: підключення…".into(),
+            _ => tr("Основний потік: підключення…", "Main stream: connecting…").into(),
         })
     }
 

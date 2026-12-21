@@ -50,7 +50,7 @@ impl Channel {
     pub fn label(&self) -> String {
         self.name
             .clone()
-            .unwrap_or_else(|| format!("Канал {}", self.id))
+            .unwrap_or_else(|| hikview_core::trf!("Канал {}", "Channel {}", self.id))
     }
 }
 

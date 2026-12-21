@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use hikview_core::rtsp::{self, StreamKind};
 use hikview_core::time::RecTime;
+use hikview_core::trf;
 
 /// Найбільше плиток у сітці.
 pub const MAX_SOURCES: usize = 32;
@@ -357,7 +358,7 @@ pub fn parse<I: IntoIterator<Item = String>>(args: I) -> Result<Parsed, String> 
             };
             let specs = list
                 .into_iter()
-                .map(|n| recorder.spec(n, format!("Канал {n}")))
+                .map(|n| recorder.spec(n, trf!("Канал {n}", "Channel {n}")))
                 .collect();
             out.recorder = Some(recorder);
             specs
@@ -444,7 +445,7 @@ fn channel_list(s: &str) -> Result<Vec<u32>, String> {
 /// шляху або адреса. Логін і пароль з URL у підпис не потрапляють.
 fn label_for(source: &str) -> String {
     if let Some(n) = rtsp_channel(source) {
-        return format!("Канал {n}");
+        return trf!("Канал {n}", "Channel {n}");
     }
     let rest = match source.split_once("://") {
         // URL: без схеми, логіна і пароля, без параметрів запиту.

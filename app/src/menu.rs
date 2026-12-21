@@ -1,5 +1,6 @@
 //! Меню, тема, іконка за темою і вікно «Про HikView» (Фаза 8.7).
 
+use hikview_core::lang::{Lang, Language, tr};
 use hikview_core::ui_state::{Graphics, Theme};
 use hikview_core::version;
 
@@ -16,6 +17,8 @@ pub enum MenuAction {
     CheckUpdates,
     /// Перевіряти оновлення під час запуску (14.U.4).
     SetUpdateAuto(bool),
+    /// Мова інтерфейсу (14.L), з наступного запуску.
+    SetLanguage(Language),
 }
 
 /// Поточні значення для меню: тема, графіка в налаштуваннях і графіка цього запуску,
@@ -27,6 +30,10 @@ pub struct Choice {
     pub graphics_running: Graphics,
     /// Галка «Перевіряти автоматично»; `None` — не показувати (запуск без списку пристроїв).
     pub update_auto: Option<bool>,
+    /// Мова в налаштуваннях (`None` — не показувати: запуск без списку пристроїв, вибір
+    /// нікуди не зберігається) і мова цього запуску.
+    pub language: Option<Language>,
+    pub lang_running: Lang,
 }
 
 /// Кнопка меню: тема, графіка, діагностика і «Про HikView».
@@ -43,7 +50,10 @@ pub fn menu_button(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
         }
     })
     .response
-    .on_hover_text("Меню: тема, оновлення, діагностика, про програму");
+    .on_hover_text(tr(
+        "Меню: тема, мова, оновлення, діагностика, про програму",
+        "Menu: theme, language, updates, diagnostics, about",
+    ));
     out
 }
 
@@ -51,7 +61,7 @@ pub fn menu_button(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
 /// контекстного меню плитки (8.10).
 pub fn menu_items(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
     let mut out = None;
-    ui.label(egui::RichText::new("Тема").strong());
+    ui.label(egui::RichText::new(tr("Тема", "Theme")).strong());
     for t in Theme::ALL {
         if ui.radio(choice.theme == t, t.label()).clicked() {
             out = Some(MenuAction::SetTheme(t));
@@ -60,57 +70,86 @@ pub fn menu_items(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
     // Вибір лише на Windows; на Linux і macOS — один рушій.
     if Graphics::available().len() > 2 {
         ui.separator();
-        ui.label(egui::RichText::new("Графіка").strong())
-            .on_hover_text(
+        ui.label(egui::RichText::new(tr("Графіка", "Graphics")).strong())
+            .on_hover_text(tr(
                 "Рушій виводу на екран; діє після перезапуску. Якщо повний екран білий \
                  чи вікно не малюється — спробуйте OpenGL",
-            );
+                "Rendering backend; takes effect after a restart. If full screen is white \
+                 or the window does not draw, try OpenGL",
+            ));
         for &g in Graphics::available() {
             if ui.radio(choice.graphics == g, g.label()).clicked() {
                 out = Some(MenuAction::SetGraphics(g));
             }
         }
         if choice.graphics != choice.graphics_running {
-            ui.label(
-                egui::RichText::new("Діє після перезапуску")
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-            );
+            after_restart(ui);
+        }
+    }
+    if let Some(language) = choice.language {
+        ui.separator();
+        // Заголовок обома мовами: пункт має знайти той, хто не читає поточної.
+        ui.label(egui::RichText::new("Мова / Language").strong());
+        for l in Language::ALL {
+            if ui.radio(language == l, l.label()).clicked() {
+                out = Some(MenuAction::SetLanguage(l));
+            }
+        }
+        if language.resolve(crate::locale::system_language().as_deref()) != choice.lang_running {
+            after_restart(ui);
         }
     }
     ui.separator();
     if ui
-        .button("Перевірити оновлення")
-        .on_hover_text("Запитати на GitHub останній реліз HikView")
+        .button(tr("Перевірити оновлення", "Check for updates"))
+        .on_hover_text(tr(
+            "Запитати на GitHub останній реліз HikView",
+            "Ask GitHub for the latest HikView release",
+        ))
         .clicked()
     {
         out = Some(MenuAction::CheckUpdates);
     }
     if let Some(mut auto) = choice.update_auto
         && ui
-            .checkbox(&mut auto, "Перевіряти автоматично")
-            .on_hover_text(
+            .checkbox(
+                &mut auto,
+                tr("Перевіряти автоматично", "Check automatically"),
+            )
+            .on_hover_text(tr(
                 "Раз на добу під час запуску. На GitHub іде лише запит останнього релізу — \
              без даних про вас, ваші пристрої й камери",
-            )
+                "Once a day at startup. Only a request for the latest release goes to \
+             GitHub — no data about you, your devices or cameras",
+            ))
             .changed()
     {
         out = Some(MenuAction::SetUpdateAuto(auto));
     }
     ui.separator();
     if ui
-        .button("Діагностика")
-        .on_hover_text(
+        .button(tr("Діагностика", "Diagnostics"))
+        .on_hover_text(tr(
             "Скопіювати в буфер обміну відомості про систему, GPU і FFmpeg — для звіту про помилку",
-        )
+            "Copy system, GPU and FFmpeg details to the clipboard — for a bug report",
+        ))
         .clicked()
     {
         out = Some(MenuAction::Diagnose);
     }
-    if ui.button("Про HikView").clicked() {
+    if ui.button(tr("Про HikView", "About HikView")).clicked() {
         out = Some(MenuAction::About);
     }
     out
+}
+
+/// Примітка під вибором, що діє лише після перезапуску.
+fn after_restart(ui: &mut egui::Ui) {
+    ui.label(
+        egui::RichText::new(tr("Діє після перезапуску", "Takes effect after a restart"))
+            .small()
+            .color(ui.visuals().weak_text_color()),
+    );
 }
 
 /// Кольори теми: як у `egui`, але другорядний текст, помилки й посилання — не нижче
@@ -253,27 +292,39 @@ pub fn set_dock_icon(_dark: bool) {}
 pub fn about_lines() -> Vec<(&'static str, String)> {
     let or_unknown = |s: &str| {
         if s.is_empty() {
-            "невідомо".to_string()
+            tr("невідомо", "unknown").to_string()
         } else {
             s.to_string()
         }
     };
     let mut lines = vec![
-        ("Версія", version::VERSION.to_string()),
-        ("Коміт", or_unknown(version::COMMIT_FULL)),
-        ("Дата коміту", version::COMMIT_DATE.to_string()),
-        ("Гілка", or_unknown(version::BRANCH)),
-        ("Платформа", version::TARGET.to_string()),
+        (tr("Версія", "Version"), version::VERSION.to_string()),
+        (tr("Коміт", "Commit"), or_unknown(version::COMMIT_FULL)),
+        (
+            tr("Дата коміту", "Commit date"),
+            version::COMMIT_DATE.to_string(),
+        ),
+        (tr("Гілка", "Branch"), or_unknown(version::BRANCH)),
+        (tr("Платформа", "Platform"), version::TARGET.to_string()),
         ("FFmpeg", hikview_stream::ffmpeg_version()),
         (
-            "Ліцензія",
-            "MIT; FFmpeg — LGPL 2.1 (окремими бібліотеками)".to_string(),
+            tr("Ліцензія", "License"),
+            tr(
+                "MIT; FFmpeg — LGPL 2.1 (окремими бібліотеками)",
+                "MIT; FFmpeg — LGPL 2.1 (as separate libraries)",
+            )
+            .to_string(),
         ),
     ];
     if let Some(repo) = version::repo_url() {
-        lines.push(("Репозиторій", repo));
+        lines.push((repo_label(), repo));
     }
     lines
+}
+
+/// Назва рядка з репозиторієм: у таблиці його не показують, бо він є посиланням.
+fn repo_label() -> &'static str {
+    tr("Репозиторій", "Repository")
 }
 
 /// Посилання вікна «Про HikView»: репозиторій, коміт, історія гілки.
@@ -281,13 +332,16 @@ pub fn about_links() -> Vec<(&'static str, String)> {
     let Some(repo) = version::repo_url() else {
         return Vec::new();
     };
-    let mut links = vec![("Репозиторій", repo.clone())];
+    let mut links = vec![(repo_label(), repo.clone())];
     if !version::COMMIT_FULL.is_empty() {
-        links.push(("Коміт", format!("{repo}/commit/{}", version::COMMIT_FULL)));
+        links.push((
+            tr("Коміт", "Commit"),
+            format!("{repo}/commit/{}", version::COMMIT_FULL),
+        ));
     }
     if !version::BRANCH.is_empty() {
         links.push((
-            "Історія змін",
+            tr("Історія змін", "Change history"),
             format!("{repo}/commits/{}", version::BRANCH),
         ));
     }
@@ -306,7 +360,7 @@ pub fn about_text() -> String {
 /// Вікно «Про HikView»; `false` — закрито.
 pub fn about_window(ctx: &egui::Context, icon: &egui::TextureHandle) -> bool {
     let mut open = true;
-    egui::Window::new("Про HikView")
+    egui::Window::new(tr("Про HikView", "About HikView"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -316,7 +370,10 @@ pub fn about_window(ctx: &egui::Context, icon: &egui::TextureHandle) -> bool {
                 ui.image((icon.id(), egui::vec2(64.0, 64.0)));
                 ui.vertical(|ui| {
                     ui.heading("HikView");
-                    ui.label("Клієнт для реєстраторів Hikvision");
+                    ui.label(tr(
+                        "Клієнт для реєстраторів Hikvision",
+                        "Client for Hikvision recorders",
+                    ));
                 });
             });
             ui.add_space(8.0);
@@ -325,7 +382,7 @@ pub fn about_window(ctx: &egui::Context, icon: &egui::TextureHandle) -> bool {
                 .spacing([12.0, 4.0])
                 .show(ui, |ui| {
                     for (k, v) in about_lines() {
-                        if k == "Репозиторій" {
+                        if k == repo_label() {
                             continue;
                         }
                         ui.weak(k);
@@ -347,7 +404,10 @@ pub fn about_window(ctx: &egui::Context, icon: &egui::TextureHandle) -> bool {
                 ui,
                 crate::icons::ph::COPY,
                 crate::icons::Tone::Nav,
-                "Копіювати: усі ці дані одним текстом — наприклад, для звіту про помилку",
+                tr(
+                    "Копіювати: усі ці дані одним текстом — наприклад, для звіту про помилку",
+                    "Copy: all of this as one text — for example, for a bug report",
+                ),
             )
             .clicked()
             {

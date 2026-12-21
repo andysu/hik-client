@@ -8,6 +8,8 @@
 //! Виклики сховища можуть блокуватися (розблокування сховища, запит дозволу ОС), тож
 //! інтерфейс викликає їх не з потоку малювання.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -26,8 +28,13 @@ pub enum SecretError {
 impl std::fmt::Display for SecretError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            SecretError::Unavailable(m) => write!(f, "сховище паролів недоступне: {m}"),
-            SecretError::Failed(m) => write!(f, "сховище паролів: {m}"),
+            SecretError::Unavailable(m) => f.write_str(&trf!(
+                "сховище паролів недоступне: {m}",
+                "password store unavailable: {m}"
+            )),
+            SecretError::Failed(m) => {
+                f.write_str(&trf!("сховище паролів: {m}", "password store: {m}"))
+            }
         }
     }
 }
@@ -139,11 +146,27 @@ fn map_error(e: keyring::Error) -> SecretError {
 /// фіксованим текстом.
 fn describe(e: &keyring::Error) -> String {
     match e {
-        keyring::Error::BadEncoding(_) => "збережений пароль не є текстом UTF-8".into(),
-        keyring::Error::BadDataFormat(..) => "збережений пароль має неочікуваний формат".into(),
-        keyring::Error::NoEntry => "запису немає".into(),
-        keyring::Error::NoDefaultStore => "сховище секретів ОС не ініціалізовано".into(),
-        keyring::Error::Ambiguous(_) => "у сховищі кілька записів для цього пристрою".into(),
+        keyring::Error::BadEncoding(_) => tr(
+            "збережений пароль не є текстом UTF-8",
+            "the saved password is not UTF-8 text",
+        )
+        .into(),
+        keyring::Error::BadDataFormat(..) => tr(
+            "збережений пароль має неочікуваний формат",
+            "the saved password has an unexpected format",
+        )
+        .into(),
+        keyring::Error::NoEntry => tr("запису немає", "no entry").into(),
+        keyring::Error::NoDefaultStore => tr(
+            "сховище секретів ОС не ініціалізовано",
+            "the OS secret store is not initialised",
+        )
+        .into(),
+        keyring::Error::Ambiguous(_) => tr(
+            "у сховищі кілька записів для цього пристрою",
+            "the store has several entries for this device",
+        )
+        .into(),
         other => other.to_string(),
     }
 }

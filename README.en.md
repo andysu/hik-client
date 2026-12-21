@@ -10,7 +10,7 @@ The project aims to make recorders, cameras and the Hik-Connect cloud easier to 
 
 > Status: working version; first release 2.5.1, current 2.5.3 (macOS, Windows). This page covers installation and use. Architecture, protocols and the build are described in the Ukrainian [README](README.md).
 
-> **The interface is in Ukrainian only.** Below, menu items and buttons are given as they appear in the program, with a translation in parentheses.
+> **Language.** The interface is in English or Ukrainian. On first start HikView follows the system language: Ukrainian if the system is in Ukrainian, otherwise English. To change it: menu → "Мова / Language" → System default, Українська or English; the choice takes effect after a restart. The log and `--help` are in Ukrainian.
 
 ---
 
@@ -39,7 +39,7 @@ On Windows, `Get-FileHash HikView-<version>-windows-x64.zip` in PowerShell shows
 | Windows | 10 x64 (64-bit) | Windows x64 on two machines (one in Parallels Desktop on a Mac); the Windows version numbers are not recorded yet |
 | Linux | x86_64; glibc no older than on the machine that built the package | Fedora 45 (NVIDIA, Vulkan, VA-API) |
 
-On an older OS the program does not start, and the message comes from the system, not from HikView: macOS 10.15 and older say the program needs a newer macOS; Windows 7, 8 and 8.1 show a system error about a missing function or DLL (Rust and the libraries the program is built on have supported only Windows 10 and later since 2024; supporting older versions would be a large separate piece of work); Linux with an old glibc reports `GLIBC_2.xx not found`. On a version above the minimum that has not been checked (for example macOS 11–14) the program works as usual, and the log has a warning about it at startup. The exact OS version is in the `ОС:` line at the start of each run in the log (at the default log level) and in «Меню → Діагностика» (Menu → Diagnostics).
+On an older OS the program does not start, and the message comes from the system, not from HikView: macOS 10.15 and older say the program needs a newer macOS; Windows 7, 8 and 8.1 show a system error about a missing function or DLL (Rust and the libraries the program is built on have supported only Windows 10 and later since 2024; supporting older versions would be a large separate piece of work); Linux with an old glibc reports `GLIBC_2.xx not found`. On a version above the minimum that has not been checked (for example macOS 11–14) the program works as usual, and the log has a warning about it at startup. The exact OS version is in the `ОС:` (OS) line at the start of each run in the log (at the default log level) and in "Menu → Diagnostics".
 
 ### macOS
 
@@ -73,7 +73,7 @@ Expand-Archive -Force $file $env:LOCALAPPDATA
 & "$env:LOCALAPPDATA\HikView\hikview.exe" --version
 ```
 
-Passwords are stored in Windows Credential Manager. If you get a white or black screen instead of video (seen with old AMD drivers), the menu has a «Графіка» (Graphics) item: try OpenGL and restart.
+Passwords are stored in Windows Credential Manager. If you get a white or black screen instead of video (seen with old AMD drivers), the menu has a "Graphics" item: try OpenGL and restart.
 
 ### Linux
 
@@ -84,16 +84,16 @@ Installs for the current user, without root: the program goes to `~/.local/lib/h
 
 ### First run
 
-The program opens on the «Пристрої» (Devices) screen. Buttons are icons; each one's name is in the tooltip.
-- **A recorder on the local network or at an external address:** «Додати пристрій: адреса, логін і пароль» (Add device: address, login and password) — name, address (IP or host name, without `http://`), login, password; RTSP port (default 554) and HTTP port (80, or 443 with HTTPS) if they were changed on the recorder. «Перевірити підключення» (Test connection) shows the model, firmware and number of channels; then «Зберегти» (Save).
-- **Devices from a Hik-Connect account:** «Додати пристрої з Hik-Connect» (Add devices from Hik-Connect) — sign in with the account login and password, tick the devices, «Додати вибрані пристрої» (Add selected devices). Devices with video encryption need the verification code (on the device label or in its settings). A device without a reachable address is shown through the Hik-Connect relay.
-- **Viewing:** double-click a device name or «Відкрити» (Open) — a grid of its cameras on sub streams. Double-click a tile or `Enter` — that camera fills the window on the main stream; `A` — archive; `F` — full screen; right-click — the tile's action menu with keyboard shortcuts.
+The program opens on the "Devices" screen. Buttons are icons; each one's name is in the tooltip.
+- **A recorder on the local network or at an external address:** "Add device: address, login and password" — name, address (IP or host name, without `http://`), login, password; RTSP port (default 554) and HTTP port (80, or 443 with HTTPS) if they were changed on the recorder. "Test connection" shows the model, firmware and number of channels; then "Save".
+- **Devices from a Hik-Connect account:** "Add devices from Hik-Connect" — sign in with the account login and password, tick the devices, "Add selected devices". Devices with video encryption need the verification code (on the device label or in its settings). A device without a reachable address is shown through the Hik-Connect relay.
+- **Viewing:** double-click a device name or "Open" — a grid of its cameras on sub streams. Double-click a tile or `Enter` — that camera fills the window on the main stream; `A` — archive; `F` — full screen; right-click — the tile's action menu with keyboard shortcuts.
 
-The device list is in `devices.toml` (macOS: `~/Library/Application Support/HikView/`, Windows: `%APPDATA%\HikView\`, Linux: `~/.config/hikview/`); it contains no passwords. Logs: `~/Library/Logs/HikView` (macOS), `%LOCALAPPDATA%\HikView\logs` (Windows), `~/.local/state/hikview` (Linux). For a bug report use «Меню → Діагностика» (Menu → Diagnostics): it copies the version, OS, GPU, FFmpeg components and file paths to the clipboard, without passwords, addresses or device names; attach the log as well.
+The device list is in `devices.toml` (macOS: `~/Library/Application Support/HikView/`, Windows: `%APPDATA%\HikView\`, Linux: `~/.config/hikview/`); it contains no passwords. Logs: `~/Library/Logs/HikView` (macOS), `%LOCALAPPDATA%\HikView\logs` (Windows), `~/.local/state/hikview` (Linux). For a bug report use "Menu → Diagnostics": it copies the version, OS, GPU, FFmpeg components and file paths to the clipboard, without passwords, addresses or device names; attach the log as well.
 
 ### Updates
 
-«Меню → Перевірити оновлення» (Menu → Check for updates), and once a day at startup unless «Перевіряти автоматично» (Check automatically) is unticked. If a newer version exists, the «Оновлення» (Update) window opens with the change notes and a «Завантажити й встановити» (Download and install) button («Завантажити», Download, on macOS): the program downloads the package and checks its sum against `SHA256SUMS`; on Windows and Linux it installs it and offers a restart; on macOS it opens the disk image, and HikView has to be dragged to Applications, replacing the old one. To update by hand, download the new package and install it as above; the device list and passwords are kept.
+"Menu → Check for updates", and once a day at startup unless "Check automatically" is unticked. If a newer version exists, the "Update" window opens with the change notes and a "Download and install" button ("Download" on macOS): the program downloads the package and checks its sum against `SHA256SUMS`; on Windows and Linux it installs it and offers a restart; on macOS it opens the disk image, and HikView has to be dragged to Applications, replacing the old one. To update by hand, download the new package and install it as above; the device list and passwords are kept.
 
 ## Recorder settings
 
@@ -101,8 +101,8 @@ The item names below are from the Hikvision recorder web interface; they differ 
 
 - **Sub stream — H.264.** The grid shows sub streams, so they decide the load: in the video settings for the Sub Stream choose H.264, a moderate resolution (for example 640×360 or 704×576) and frame rate. The main stream is used only when a camera is expanded.
 - **Turn off H.265+ and H.264+** for streams watched in HikView: these are Hikvision's proprietary extensions, and FFmpeg decoding of them has not been checked yet. Plain H.265 is supported.
-- **Session limit.** A recorder serves a limited number of simultaneous streams (DS-7108NI-Q1: 16 main streams, checked). Each grid tile takes one session, an expanded camera another one, and other clients (the Hik-Connect app, iVMS) their own. When no sessions are free, the recorder refuses (RTSP 500 on `SETUP`). If this happens while expanding a camera, HikView releases that camera's sub stream and tries the main stream again; if refused again, it stays on the sub stream with the message «Основний потік недоступний: реєстратор відмовив: немає вільних сесій» (Main stream unavailable: the recorder refused: no free sessions). A refused grid tile retries after a pause.
-- **Events.** For motion and other alarms to appear in «Події» (Events; bell icon, key `E`; only for a recorder connected directly, not through the Hik-Connect relay), the event's linkage on the recorder (for example Motion Detection → Linkage Method) must have "Notify Surveillance Center" enabled. Without it the recorder only records the event and does not send it to clients.
+- **Session limit.** A recorder serves a limited number of simultaneous streams (DS-7108NI-Q1: 16 main streams, checked). Each grid tile takes one session, an expanded camera another one, and other clients (the Hik-Connect app, iVMS) their own. When no sessions are free, the recorder refuses (RTSP 500 on `SETUP`). If this happens while expanding a camera, HikView releases that camera's sub stream and tries the main stream again; if refused again, it stays on the sub stream with the message "Main stream unavailable: the recorder refused: no free sessions". A refused grid tile retries after a pause.
+- **Events.** For motion and other alarms to appear in "Events" (bell icon, key `E`; only for a recorder connected directly, not through the Hik-Connect relay), the event's linkage on the recorder (for example Motion Detection → Linkage Method) must have "Notify Surveillance Center" enabled. Without it the recorder only records the event and does not send it to clients.
 - **Ports.** RTSP 554, HTTP 80 (HTTPS 443). For access over the internet both must be reachable from outside (port forwarding or VPN); otherwise add the device from Hik-Connect and use the relay.
 - **Password.** After several wrong passwords the recorder blocks logins for a while. HikView does not retry a wrong password; it asks for a new one.
 

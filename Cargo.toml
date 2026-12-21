@@ -46,7 +46,7 @@ egui-winit = { version = "0.38", default-features = false, features = ["wayland"
 egui-phosphor = { version = "0.15", default-features = false, features = ["fill"] }
 # macOS: іконка в Dock за темою (Фаза 8.7.3); ті самі версії, що вже бере winit.
 objc2 = "0.6"
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSData", "NSLocale", "NSArray", "NSString"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSImage", "NSResponder"] }
 
 # ISAPI, Hik-Connect, конфіг.

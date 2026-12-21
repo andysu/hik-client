@@ -26,42 +26,72 @@ pub enum Stage {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum StreamError {
     /// Реєстратор недоступний: з'єднання відхилено, мережа чи вузол недосяжні, з'єднання скинуто.
-    #[error("немає зв'язку з реєстратором: {0}")]
+    #[error("{}", hikview_core::trf!("немає зв'язку з реєстратором: {0}", "no connection to the recorder: {0}", .0))]
     Network(String),
     /// Немає відповіді або даних довше за таймаут.
-    #[error("немає даних довше {} мс", .0.as_millis())]
+    #[error("{}", hikview_core::trf!("немає даних довше {} мс", "no data for more than {} ms", .0.as_millis()))]
     Timeout(Duration),
     /// RTSP 401: невірний логін або пароль.
-    #[error("невірний логін або пароль")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr("невірний логін або пароль", "wrong login or password")
+    )]
     Auth,
     /// RTSP 403: у користувача немає права на перегляд.
-    #[error("доступ заборонено (немає права на перегляд)")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr(
+            "доступ заборонено (немає права на перегляд)",
+            "access denied (no viewing permission)"
+        )
+    )]
     Forbidden,
     /// RTSP 404: такого каналу або потоку немає; для файлу — файлу немає.
-    #[error("канал або потік не знайдено")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr("канал або потік не знайдено", "channel or stream not found")
+    )]
     NotFound,
     /// Hikvision відповідає `500` на `SETUP`, коли вичерпано ліміт сесій
     /// (DS-7108NI-Q1: 16 сесій, docs/hikvision-notes.md).
-    #[error("реєстратор відмовив: немає вільних сесій")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr(
+            "реєстратор відмовив: немає вільних сесій",
+            "the recorder refused: no free sessions"
+        )
+    )]
     SessionLimit,
     /// Дані надходять, але кадрів немає довше заданого часу (watchdog воркера).
-    #[error("немає кадрів довше {} мс", .0.as_millis())]
+    #[error("{}", hikview_core::trf!("немає кадрів довше {} мс", "no frames for more than {} ms", .0.as_millis()))]
     NoFrames(Duration),
     /// Реєстратор закрив з'єднання після відкриття потоку.
-    #[error("реєстратор закрив з'єднання")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr(
+            "реєстратор закрив з'єднання",
+            "the recorder closed the connection"
+        )
+    )]
     Closed,
     /// Інша відповідь сервера з помилкою (4XX, 5XX після відкриття).
-    #[error("помилка сервера: {0}")]
+    #[error("{}", hikview_core::trf!("помилка сервера: {0}", "server error: {0}", .0))]
     Server(String),
     /// Архів: реєстратор відповів `400` на запит відтворення — з цього часу запису немає
     /// або він ще не доступний (останні ~45 с запису на DS-7108NI-Q1).
-    #[error("запису з цього часу немає або він ще не доступний")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr(
+            "запису з цього часу немає або він ще не доступний",
+            "there is no recording from this time, or it is not available yet"
+        )
+    )]
     NoRecord,
     /// Потік не вдалося розібрати: немає відео, невідомий кодек, пошкоджені дані.
-    #[error("непідтримуваний або пошкоджений потік: {0}")]
+    #[error("{}", hikview_core::trf!("непідтримуваний або пошкоджений потік: {0}", "unsupported or damaged stream: {0}", .0))]
     Format(String),
     /// Помилка декодера.
-    #[error("помилка декодування: {0}")]
+    #[error("{}", hikview_core::trf!("помилка декодування: {0}", "decoding error: {0}", .0))]
     Decode(String),
     /// Ключ розшифровки відео (код перевірки пристрою) відсутній або не підходить.
     #[error("{0}")]
@@ -71,7 +101,7 @@ pub enum StreamError {
     #[error("{0}")]
     Refused(String),
     /// Паніка у воркері (помилка програми): потік перепідключається, подробиці — у журналі.
-    #[error("внутрішня помилка: {0}")]
+    #[error("{}", hikview_core::trf!("внутрішня помилка: {0}", "internal error: {0}", .0))]
     Internal(String),
 }
 
@@ -140,9 +170,11 @@ impl StreamError {
     /// пошкоджений потік: помилку повторюємо з паузою і підказуємо перевірити пароль.
     pub fn classify_rtsp_open(err: &ffmpeg::Error, timeout: Duration) -> Self {
         if *err == ffmpeg::Error::InvalidData {
-            return Self::Network(format!(
+            return Self::Network(hikview_core::trf!(
                 "реєстратор розірвав з'єднання під час підключення \
-                 (перевірте логін і пароль HIK_PASS): {err}"
+                 (перевірте логін і пароль HIK_PASS): {err}",
+                "the recorder dropped the connection while connecting \
+                 (check the login and password, HIK_PASS): {err}"
             ));
         }
         Self::classify(Stage::Open, err, timeout)

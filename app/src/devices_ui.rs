@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use hikview_core::devices::{self, DEFAULT_RTSP_PORT, Device, DeviceList};
+use hikview_core::lang::tr;
+use hikview_core::trf;
 
 use crate::hikconnect_ui::{HcAction, HcWindow};
 
@@ -213,7 +215,13 @@ impl Screen {
         let (list, broken) = match &path {
             None => (
                 DeviceList::default(),
-                Some("не знайдено каталог налаштувань (немає HOME чи APPDATA)".into()),
+                Some(
+                    tr(
+                        "не знайдено каталог налаштувань (немає HOME чи APPDATA)",
+                        "settings folder not found (no HOME or APPDATA)",
+                    )
+                    .into(),
+                ),
             ),
             Some(p) => match devices::load(p) {
                 Ok(l) => (l, None),
@@ -252,15 +260,26 @@ impl Screen {
     /// Записати пристрій у список і файл; новому пристрою видається ідентифікатор.
     /// Повертає збережений пристрій. Якщо файл не записано, список не змінюється.
     pub fn store(&mut self, mut device: Device, is_new: bool) -> Result<Device, String> {
-        let path = self.path.clone().ok_or("каталог налаштувань невідомий")?;
+        let path = self.path.clone().ok_or(tr(
+            "каталог налаштувань невідомий",
+            "settings folder is unknown",
+        ))?;
         if !self.writable() {
-            return Err("файл пристроїв не прочитано, зміни не зберігаються".into());
+            return Err(tr(
+                "файл пристроїв не прочитано, зміни не зберігаються",
+                "the device file could not be read, changes are not saved",
+            )
+            .into());
         }
         let before = self.list.clone();
         if is_new {
             device.id = self.list.new_id();
         } else if self.list.get(&device.id).is_none() {
-            return Err("пристрій уже видалено зі списку".into());
+            return Err(tr(
+                "пристрій уже видалено зі списку",
+                "the device has already been removed from the list",
+            )
+            .into());
         }
         let result = self
             .list
@@ -278,9 +297,16 @@ impl Screen {
     /// Змінити список і записати файл; якщо файл не записано, список не змінюється.
     /// Файл не переписується, якщо список не змінився.
     pub fn update_list<R>(&mut self, f: impl FnOnce(&mut DeviceList) -> R) -> Result<R, String> {
-        let path = self.path.clone().ok_or("каталог налаштувань невідомий")?;
+        let path = self.path.clone().ok_or(tr(
+            "каталог налаштувань невідомий",
+            "settings folder is unknown",
+        ))?;
         if !self.writable() {
-            return Err("файл пристроїв не прочитано, зміни не зберігаються".into());
+            return Err(tr(
+                "файл пристроїв не прочитано, зміни не зберігаються",
+                "the device file could not be read, changes are not saved",
+            )
+            .into());
         }
         let before = self.list.clone();
         let result = f(&mut self.list);
@@ -300,12 +326,22 @@ impl Screen {
 
     /// Видалити пристрій зі списку і файлу.
     pub fn remove(&mut self, id: &str) -> Result<Device, String> {
-        let path = self.path.clone().ok_or("каталог налаштувань невідомий")?;
+        let path = self.path.clone().ok_or(tr(
+            "каталог налаштувань невідомий",
+            "settings folder is unknown",
+        ))?;
         if !self.writable() {
-            return Err("файл пристроїв не прочитано, зміни не зберігаються".into());
+            return Err(tr(
+                "файл пристроїв не прочитано, зміни не зберігаються",
+                "the device file could not be read, changes are not saved",
+            )
+            .into());
         }
         let before = self.list.clone();
-        let removed = self.list.remove(id).ok_or("пристрою немає в списку")?;
+        let removed = self.list.remove(id).ok_or(tr(
+            "пристрою немає в списку",
+            "the device is not in the list",
+        ))?;
         if let Err(e) = devices::save(&path, &self.list) {
             self.list = before;
             return Err(e.to_string());
@@ -382,7 +418,7 @@ impl Screen {
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.heading("Пристрої");
+                    ui.heading(tr("Пристрої", "Devices"));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(a) = crate::menu::menu_button(ui, self.menu) {
                             actions.push(Action::Menu(a));
@@ -399,7 +435,7 @@ impl Screen {
                 if let Some(b) = &self.broken {
                     ui.colored_label(
                         ui.visuals().error_fg_color,
-                        format!("Файл пристроїв не прочитано: {b}. Доки файл не виправлено, зміни не зберігаються."),
+                        trf!("Файл пристроїв не прочитано: {b}. Доки файл не виправлено, зміни не зберігаються.", "The device file could not be read: {b}. Until the file is fixed, changes are not saved."),
                     );
                 }
                 if let Some(s) = &self.status {
@@ -414,7 +450,7 @@ impl Screen {
                     let name = self.list.get(id).map_or(id.as_str(), |d| d.name.as_str());
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label(format!("Підключення до «{name}»…"));
+                        ui.label(trf!("Підключення до «{name}»…", "Connecting to “{name}”…"));
                     });
                 }
                 ui.add_space(8.0);
@@ -426,8 +462,8 @@ impl Screen {
                         self.writable() && !busy,
                         crate::icons::ph::PLUS_CIRCLE,
                         crate::icons::Tone::Go,
-                        "Додати пристрій: адреса, логін і пароль",
-                        "Зараз недоступно: файл пристроїв не записується або йде підключення",
+                        tr("Додати пристрій: адреса, логін і пароль", "Add device: address, login and password"),
+                        tr("Зараз недоступно: файл пристроїв не записується або йде підключення", "Not available now: the device file cannot be written or a connection is in progress"),
                     )
                     .clicked()
                     {
@@ -438,8 +474,8 @@ impl Screen {
                         !busy,
                         crate::icons::ph::CLOUD_ARROW_DOWN,
                         crate::icons::Tone::Go,
-                        "Додати пристрої з Hik-Connect",
-                        "Зачекайте: йде підключення",
+                        tr("Додати пристрої з Hik-Connect", "Add devices from Hik-Connect"),
+                        tr("Зачекайте: йде підключення", "Please wait: connecting"),
                     )
                     .clicked()
                         && self.hikconnect.is_none()
@@ -449,7 +485,7 @@ impl Screen {
                 });
                 if let Some(p) = &self.path {
                     ui.add_space(12.0);
-                    ui.small(format!("Файл: {}", p.display()));
+                    ui.small(trf!("Файл: {}", "File: {}", p.display()));
                 }
             });
         let ctx = ui.ctx().clone();
@@ -470,7 +506,10 @@ impl Screen {
 
     fn device_table(&mut self, ui: &mut egui::Ui, busy: bool, actions: &mut Vec<Action>) {
         if self.list.devices.is_empty() {
-            ui.label("Пристроїв ще немає. Додайте реєстратор: адреса, логін і пароль.");
+            ui.label(tr(
+                "Пристроїв ще немає. Додайте реєстратор: адреса, логін і пароль.",
+                "No devices yet. Add a recorder: address, login and password.",
+            ));
             return;
         }
         let mut edit = None;
@@ -482,10 +521,10 @@ impl Screen {
                     .striped(true)
                     .spacing([16.0, 8.0])
                     .show(ui, |ui| {
-                        ui.strong("Назва");
-                        ui.strong("Адреса");
-                        ui.strong("Логін");
-                        ui.strong("Пристрій");
+                        ui.strong(tr("Назва", "Name"));
+                        ui.strong(tr("Адреса", "Address"));
+                        ui.strong(tr("Логін", "User name"));
+                        ui.strong(tr("Пристрій", "Device"));
                         ui.label("");
                         ui.end_row();
                         for d in &self.list.devices {
@@ -505,8 +544,8 @@ impl Screen {
                                     !busy,
                                     crate::icons::ph::PLAY,
                                     crate::icons::Tone::Go,
-                                    "Відкрити: камери пристрою (подвійний клік по назві)",
-                                    "Зачекайте: йде підключення",
+                                    tr("Відкрити: камери пристрою (подвійний клік по назві)", "Open: the device’s cameras (double-click the name)"),
+                                    tr("Зачекайте: йде підключення", "Please wait: connecting"),
                                 )
                                 .clicked()
                                 {
@@ -518,8 +557,8 @@ impl Screen {
                                     writable && !busy,
                                     crate::icons::ph::PENCIL_SIMPLE,
                                     crate::icons::Tone::Nav,
-                                    "Змінити пристрій",
-                                    "Зараз недоступно: файл пристроїв не записується або йде підключення",
+                                    tr("Змінити пристрій", "Edit device"),
+                                    tr("Зараз недоступно: файл пристроїв не записується або йде підключення", "Not available now: the device file cannot be written or a connection is in progress"),
                                 )
                                 .clicked()
                                 {
@@ -530,8 +569,8 @@ impl Screen {
                                     writable && !busy,
                                     crate::icons::ph::TRASH,
                                     crate::icons::Tone::Danger,
-                                    "Видалити пристрій",
-                                    "Зараз недоступно: файл пристроїв не записується або йде підключення",
+                                    tr("Видалити пристрій", "Remove device"),
+                                    tr("Зараз недоступно: файл пристроїв не записується або йде підключення", "Not available now: the device file cannot be written or a connection is in progress"),
                                 )
                                 .clicked()
                                 {
@@ -594,9 +633,9 @@ impl Screen {
         let Some(e) = &mut self.editor else { return };
         let hc = e.hikconnect();
         let title = match (&e.id, hc) {
-            (Some(_), true) => "Змінити пристрій Hik-Connect",
-            (Some(_), false) => "Змінити пристрій",
-            (None, _) => "Новий пристрій",
+            (Some(_), true) => tr("Змінити пристрій Hik-Connect", "Edit Hik-Connect device"),
+            (Some(_), false) => tr("Змінити пристрій", "Edit device"),
+            (None, _) => tr("Новий пристрій", "New device"),
         };
         let mut close = false;
         egui::Window::new(title)
@@ -621,9 +660,10 @@ impl Screen {
                         if hc {
                             let base = e.base.as_ref();
                             ui.label("Hik-Connect");
-                            ui.label(format!(
+                            ui.label(trf!(
                                 "акаунт {}, пристрій {}",
-                                account.as_deref().unwrap_or("не додано"),
+                                "account {}, device {}",
+                                account.as_deref().unwrap_or(tr("не додано", "not added")),
                                 hikview_hikconnect::mask_tail(
                                     base.and_then(|d| d.serial.as_deref()).unwrap_or(""),
                                     4
@@ -631,26 +671,40 @@ impl Screen {
                             ));
                             ui.end_row();
                         }
-                        field(ui, "Назва", &mut e.name, "Офіс");
+                        field(ui, tr("Назва", "Name"), &mut e.name, tr("Офіс", "Office"));
                         if hc {
                             field(
                                 ui,
-                                "Адреса в мережі",
+                                tr("Адреса в мережі", "Local address"),
                                 &mut e.host,
-                                "необов'язково: IP у локальній мережі",
+                                tr(
+                                    "необов'язково: IP у локальній мережі",
+                                    "optional: IP on the local network",
+                                ),
                             );
                             if let Some(r) = e.base.as_ref().and_then(|d| d.remote_host.as_ref()) {
-                                ui.label("Зовнішня адреса");
-                                ui.label(format!("{r} (з Hik-Connect, запасна)"));
+                                ui.label(tr("Зовнішня адреса", "External address"));
+                                ui.label(trf!(
+                                    "{r} (з Hik-Connect, запасна)",
+                                    "{r} (from Hik-Connect, fallback)"
+                                ));
                                 ui.end_row();
                             }
                         } else {
-                            field(ui, "Адреса", &mut e.host, "IP або ім'я, без http://");
+                            field(
+                                ui,
+                                tr("Адреса", "Address"),
+                                &mut e.host,
+                                tr(
+                                    "IP або ім'я, без http://",
+                                    "IP or host name, without http://",
+                                ),
+                            );
                         }
-                        field(ui, "Логін", &mut e.user, "admin");
-                        ui.label("Пароль");
+                        field(ui, tr("Логін", "User name"), &mut e.user, "admin");
+                        ui.label(tr("Пароль", "Password"));
                         let hint = if e.id.is_some() {
-                            "не змінювати"
+                            tr("не змінювати", "unchanged")
                         } else {
                             ""
                         };
@@ -662,42 +716,64 @@ impl Screen {
                         );
                         ui.end_row();
                         if e.hikconnect() {
-                            ui.label("Код перевірки");
+                            ui.label(tr("Код перевірки", "Verification code"));
                             ui.add_enabled(
                                 !e.verify_remove,
                                 egui::TextEdit::singleline(&mut e.verify)
                                     .password(true)
-                                    .hint_text("не змінювати")
+                                    .hint_text(tr("не змінювати", "unchanged"))
                                     .desired_width(260.0),
                             )
-                            .on_hover_text(
+                            .on_hover_text(tr(
                                 "Код перевірки пристрою (шифрування відео) з наклейки або \
                                  налаштувань Hik-Connect. Потрібен для відео через Hik-Connect.",
+                                "The device verification code (video encryption) from its label or \
+                                 Hik-Connect settings. Needed for video through Hik-Connect.",
+                            ));
+                            ui.end_row();
+                            ui.label("");
+                            ui.checkbox(
+                                &mut e.verify_remove,
+                                tr(
+                                    "Видалити збережений код перевірки",
+                                    "Remove the saved verification code",
+                                ),
                             );
                             ui.end_row();
                             ui.label("");
-                            ui.checkbox(&mut e.verify_remove, "Видалити збережений код перевірки");
-                            ui.end_row();
-                            ui.label("");
-                            ui.checkbox(&mut e.relay_only, "Завжди через Hik-Connect")
-                                .on_hover_text(
-                                    "Не пробувати адресу: реєстратор за NAT. Без позначки \
+                            ui.checkbox(
+                                &mut e.relay_only,
+                                tr("Завжди через Hik-Connect", "Always through Hik-Connect"),
+                            )
+                            .on_hover_text(tr(
+                                "Не пробувати адресу: реєстратор за NAT. Без позначки \
                                      спершу пробується адреса, а якщо вона не відповідає — \
                                      Hik-Connect.",
-                                );
+                                "Do not try the address: the recorder is behind NAT. Without this, \
+                                     the address is tried first, and if it does not answer — \
+                                     Hik-Connect.",
+                            ));
                             ui.end_row();
                         }
-                        field(ui, "Порт RTSP", &mut e.rtsp_port, "554");
-                        field(ui, "Порт HTTP", &mut e.http_port, "80 або 443 з HTTPS");
+                        field(ui, tr("Порт RTSP", "RTSP port"), &mut e.rtsp_port, "554");
+                        field(
+                            ui,
+                            tr("Порт HTTP", "HTTP port"),
+                            &mut e.http_port,
+                            tr("80 або 443 з HTTPS", "80, or 443 with HTTPS"),
+                        );
                         ui.label("");
-                        ui.checkbox(&mut e.https, "HTTPS для ISAPI");
+                        ui.checkbox(&mut e.https, tr("HTTPS для ISAPI", "HTTPS for ISAPI"));
                         ui.end_row();
                         ui.label("");
                         ui.add_enabled(
                             e.https,
                             egui::Checkbox::new(
                                 &mut e.insecure_tls,
-                                "Не перевіряти сертифікат (самопідписаний)",
+                                tr(
+                                    "Не перевіряти сертифікат (самопідписаний)",
+                                    "Do not verify the certificate (self-signed)",
+                                ),
                             ),
                         );
                         ui.end_row();
@@ -712,8 +788,11 @@ impl Screen {
                 // через Hik-Connect.
                 let rows: [(&str, &Check); 2] = if hc {
                     [
-                        ("За адресою", &e.check),
-                        ("Через Hik-Connect", &e.relay_check),
+                        (tr("За адресою", "By address"), &e.check),
+                        (
+                            tr("Через Hik-Connect", "Through Hik-Connect"),
+                            &e.relay_check,
+                        ),
                     ]
                 } else {
                     [("", &e.check), ("", &Check::Idle)]
@@ -729,11 +808,11 @@ impl Screen {
                         Check::Running(_) => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(format!("{prefix}перевірка…"));
+                                ui.label(trf!("{prefix}перевірка…", "{prefix}checking…"));
                             });
                         }
                         Check::Done(Ok(t)) if label.is_empty() => {
-                            ui.label(format!("Підключено: {t}"));
+                            ui.label(trf!("Підключено: {t}", "Connected: {t}"));
                         }
                         Check::Done(Ok(t)) => {
                             ui.label(format!("{prefix}{t}"));
@@ -741,7 +820,7 @@ impl Screen {
                         Check::Done(Err(t)) => {
                             ui.colored_label(
                                 ui.visuals().error_fg_color,
-                                format!("{prefix}не вдалося: {t}"),
+                                trf!("{prefix}не вдалося: {t}", "{prefix}failed: {t}"),
                             );
                         }
                     }
@@ -754,8 +833,8 @@ impl Screen {
                         !running,
                         crate::icons::ph::PLUGS_CONNECTED,
                         crate::icons::Tone::Nav,
-                        "Перевірити підключення",
-                        "Перевірка вже йде",
+                        tr("Перевірити підключення", "Test connection"),
+                        tr("Перевірка вже йде", "A check is already running"),
                     )
                     .clicked()
                     {
@@ -768,13 +847,17 @@ impl Screen {
                                 e.check = if by_address {
                                     Check::Running(token)
                                 } else if device.relay_only {
-                                    Check::Done(Ok(
-                                        "не перевіряється: «Завжди через Hik-Connect»".into()
-                                    ))
+                                    Check::Done(Ok(tr(
+                                        "не перевіряється: «Завжди через Hik-Connect»",
+                                        "not checked: “Always through Hik-Connect”",
+                                    )
+                                    .into()))
                                 } else {
-                                    Check::Done(Err(
-                                        "адреси немає, перевіряється лише Hik-Connect".into()
-                                    ))
+                                    Check::Done(Err(tr(
+                                        "адреси немає, перевіряється лише Hik-Connect",
+                                        "no address, only Hik-Connect is checked",
+                                    )
+                                    .into()))
                                 };
                                 e.relay_check = if relay.is_some() {
                                     Check::Running(token)
@@ -802,7 +885,7 @@ impl Screen {
                         ui,
                         crate::icons::ph::FLOPPY_DISK,
                         crate::icons::Tone::Go,
-                        "Зберегти",
+                        tr("Зберегти", "Save"),
                     )
                     .clicked()
                     {
@@ -823,7 +906,7 @@ impl Screen {
                         ui,
                         crate::icons::ph::X,
                         crate::icons::Tone::Nav,
-                        "Скасувати",
+                        tr("Скасувати", "Cancel"),
                     )
                     .clicked()
                     {
@@ -842,14 +925,15 @@ impl Screen {
         };
         let name = self.list.get(&id).map_or(id.clone(), |d| d.name.clone());
         let mut close = false;
-        egui::Window::new("Видалити пристрій")
+        egui::Window::new(tr("Видалити пристрій", "Remove device"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
             .show(ctx, |ui| {
-                ui.label(format!(
+                ui.label(trf!(
                     "Видалити «{name}» зі списку? Його пароль і код перевірки теж буде видалено \
-                     зі сховища паролів."
+                     зі сховища паролів.", "Remove “{name}” from the list? Its password and verification code will also be removed \
+                     from the password store."
                 ));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -857,7 +941,7 @@ impl Screen {
                         ui,
                         crate::icons::ph::TRASH,
                         crate::icons::Tone::Danger,
-                        "Видалити",
+                        tr("Видалити", "Remove"),
                     )
                     .clicked()
                     {
@@ -868,7 +952,7 @@ impl Screen {
                         ui,
                         crate::icons::ph::X,
                         crate::icons::Tone::Nav,
-                        "Скасувати",
+                        tr("Скасувати", "Cancel"),
                     )
                     .clicked()
                     {
@@ -888,7 +972,7 @@ impl Screen {
             .get(&p.id)
             .map_or(p.id.clone(), |d| d.name.clone());
         let mut close = false;
-        egui::Window::new(format!("Пароль для «{name}»"))
+        egui::Window::new(trf!("Пароль для «{name}»", "Password for “{name}”"))
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
@@ -901,7 +985,10 @@ impl Screen {
                         .password(true)
                         .desired_width(260.0),
                 );
-                ui.checkbox(&mut p.remember, "Зберегти в сховищі паролів");
+                ui.checkbox(
+                    &mut p.remember,
+                    tr("Зберегти в сховищі паролів", "Save in the password store"),
+                );
                 let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -910,8 +997,8 @@ impl Screen {
                         !p.password.is_empty(),
                         crate::icons::ph::SIGN_IN,
                         crate::icons::Tone::Go,
-                        "Підключитися (Enter)",
-                        "Введіть пароль",
+                        tr("Підключитися (Enter)", "Connect (Enter)"),
+                        tr("Введіть пароль", "Enter the password"),
                     )
                     .clicked();
                     if (ok || enter) && !p.password.is_empty() {
@@ -926,7 +1013,7 @@ impl Screen {
                         ui,
                         crate::icons::ph::X,
                         crate::icons::Tone::Nav,
-                        "Скасувати",
+                        tr("Скасувати", "Cancel"),
                     )
                     .clicked()
                     {
@@ -952,14 +1039,17 @@ impl Editor {
             match t.parse::<u16>() {
                 Ok(p) if p > 0 => Some(p),
                 _ => {
-                    errors.push(format!("{name}: число від 1 до 65535"));
+                    errors.push(trf!(
+                        "{name}: число від 1 до 65535",
+                        "{name}: a number from 1 to 65535"
+                    ));
                     None
                 }
             }
         };
-        let http_port = port(&self.http_port, "порт HTTP", &mut errors);
-        let rtsp_port =
-            port(&self.rtsp_port, "порт RTSP", &mut errors).unwrap_or(DEFAULT_RTSP_PORT);
+        let http_port = port(&self.http_port, tr("порт HTTP", "HTTP port"), &mut errors);
+        let rtsp_port = port(&self.rtsp_port, tr("порт RTSP", "RTSP port"), &mut errors)
+            .unwrap_or(DEFAULT_RTSP_PORT);
         // Новий пристрій отримає ідентифікатор під час збереження; тут — лише для перевірки
         // полів (`is_new` в `Action::Save` вирішує, що це новий пристрій).
         let mut d = match &self.base {
@@ -1019,7 +1109,7 @@ fn address(d: &Device) -> String {
         format!("{} (RTSP {})", d.host, d.rtsp_port)
     };
     if let Some(r) = &d.remote_host {
-        s.push_str(&format!(", запасна {r}"));
+        s.push_str(&trf!(", запасна {r}", ", fallback {r}"));
     }
     s
 }

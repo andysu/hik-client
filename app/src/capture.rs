@@ -1,5 +1,6 @@
 //! Збереження стоп-кадрів і фрагментів архіву: теки, назви файлів, запис у фоні.
 
+use hikview_core::lang::tr;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -164,7 +165,10 @@ pub fn create_free(dir: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs:
             Err(e) => return Err(e),
         }
     }
-    Err(std::io::Error::other("забагато файлів з такою назвою"))
+    Err(std::io::Error::other(tr(
+        "забагато файлів з такою назвою",
+        "too many files with this name",
+    )))
 }
 
 /// Тимчасові файли збереження відео (`.<назва>.download`, `.<назва>.part.mp4`), що

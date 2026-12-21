@@ -6,6 +6,8 @@
 //! разу на добу (галка «Перевіряти автоматично» в меню, `update_check` в `ui.toml`), з
 //! меню — будь-коли.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -151,13 +153,26 @@ struct LatestAsset {
 
 /// Розібрати відповідь `releases/latest`.
 pub fn parse_latest(json: &str) -> Result<Release, String> {
-    let latest: Latest =
-        serde_json::from_str(json).map_err(|e| format!("незрозуміла відповідь GitHub: {e}"))?;
-    let version = Version::parse(&latest.tag_name)
-        .ok_or_else(|| format!("тег релізу «{}» не має вигляду vX.Y.Z", latest.tag_name))?;
+    let latest: Latest = serde_json::from_str(json).map_err(|e| {
+        trf!(
+            "незрозуміла відповідь GitHub: {e}",
+            "unexpected GitHub response: {e}"
+        )
+    })?;
+    let version = Version::parse(&latest.tag_name).ok_or_else(|| {
+        trf!(
+            "тег релізу «{}» не має вигляду vX.Y.Z",
+            "release tag “{}” is not of the form vX.Y.Z",
+            latest.tag_name
+        )
+    })?;
     // Відкривається в переглядачі — лише сторінка на github.com.
     if !latest.html_url.starts_with("https://github.com/") {
-        return Err("адреса релізу не на github.com".into());
+        return Err(tr(
+            "адреса релізу не на github.com",
+            "the release address is not on github.com",
+        )
+        .into());
     }
     let mut notes = latest.body.unwrap_or_default().replace("\r\n", "\n");
     if let Some((cut, _)) = notes.char_indices().nth(NOTES_MAX) {
@@ -222,23 +237,47 @@ pub fn fetch() -> Result<Release, String> {
         .header("Accept", "application/vnd.github+json")
         .header("X-GitHub-Api-Version", "2022-11-28")
         .send()
-        .map_err(|e| format!("немає зв'язку з GitHub ({e})"))?;
+        .map_err(|e| trf!("немає зв'язку з GitHub ({e})", "cannot reach GitHub ({e})"))?;
     match resp.status().as_u16() {
         200 => {}
-        404 => return Err("на GitHub ще немає релізів".into()),
-        403 | 429 => return Err("GitHub тимчасово обмежив запити, спробуйте пізніше".into()),
-        s => return Err(format!("GitHub відповів кодом {s}")),
+        404 => {
+            return Err(tr(
+                "на GitHub ще немає релізів",
+                "there are no releases on GitHub yet",
+            )
+            .into());
+        }
+        403 | 429 => {
+            return Err(tr(
+                "GitHub тимчасово обмежив запити, спробуйте пізніше",
+                "GitHub is rate-limiting requests, try again later",
+            )
+            .into());
+        }
+        s => {
+            return Err(trf!(
+                "GitHub відповів кодом {s}",
+                "GitHub answered with code {s}"
+            ));
+        }
     }
-    let text = resp
-        .text()
-        .map_err(|e| format!("відповідь GitHub не прочитано ({e})"))?;
+    let text = resp.text().map_err(|e| {
+        trf!(
+            "відповідь GitHub не прочитано ({e})",
+            "the GitHub response could not be read ({e})"
+        )
+    })?;
     parse_latest(&text)
 }
 
 /// Перевірити оновлення (блокує до [`TIMEOUT`]; викликати не з потоку інтерфейсу).
 pub fn check() -> Outcome {
     let Some(current) = Version::current() else {
-        return Outcome::Failed(format!("версія збірки «{}» не X.Y.Z", version::VERSION));
+        return Outcome::Failed(trf!(
+            "версія збірки «{}» не X.Y.Z",
+            "build version “{}” is not X.Y.Z",
+            version::VERSION
+        ));
     };
     match fetch() {
         Ok(latest) => compare(current, latest),
@@ -286,7 +325,7 @@ pub fn window(ctx: &egui::Context, offer: &Offer) -> Option<WindowAction> {
     let mut out = None;
     let busy = matches!(offer.stage, Stage::Downloading(_));
     let mut open = true;
-    let mut win = egui::Window::new("Оновлення")
+    let mut win = egui::Window::new(tr("Оновлення", "Update"))
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
@@ -296,8 +335,8 @@ pub fn window(ctx: &egui::Context, offer: &Offer) -> Option<WindowAction> {
     }
     win.show(ctx, |ui| {
         ui.set_max_width(460.0);
-        ui.heading(format!("Доступна версія {}", release.version));
-        ui.weak(format!("Встановлено {}", version::VERSION));
+        ui.heading(trf!("Доступна версія {}", "Version {} is available", release.version));
+        ui.weak(trf!("Встановлено {}", "Installed {}", version::VERSION));
         if !release.notes.is_empty() {
             ui.add_space(6.0);
             egui::ScrollArea::vertical()
@@ -315,30 +354,30 @@ pub fn window(ctx: &egui::Context, offer: &Offer) -> Option<WindowAction> {
                 ui.horizontal(|ui| {
                     if let Some(p) = package {
                         let text = match (&offer.stage, cfg!(target_os = "macos")) {
-                            (Stage::Failed(_), _) => "Спробувати ще раз",
-                            (_, true) => "Завантажити",
-                            (_, false) => "Завантажити й встановити",
+                            (Stage::Failed(_), _) => tr("Спробувати ще раз", "Try again"),
+                            (_, true) => tr("Завантажити", "Download"),
+                            (_, false) => tr("Завантажити й встановити", "Download and install"),
                         };
-                        let hint = format!(
-                            "{} ({} МБ) з GitHub, перевірка суми SHA-256; {}",
+                        let hint = trf!(
+                            "{} ({} МБ) з GitHub, перевірка суми SHA-256; {}", "{} ({} MB) from GitHub, SHA-256 check; {}",
                             p.name,
                             mb(p.size),
                             if cfg!(target_os = "macos") {
-                                "потім відкриється образ диска"
+                                tr("потім відкриється образ диска", "then the disk image opens")
                             } else {
-                                "потім — перезапуск HikView"
+                                tr("потім — перезапуск HikView", "then HikView restarts")
                             }
                         );
                         if ui.button(text).on_hover_text(hint).clicked() {
                             out = Some(WindowAction::Install);
                         }
                     }
-                    ui.hyperlink_to("Сторінка релізу", &release.url)
+                    ui.hyperlink_to(tr("Сторінка релізу", "Release page"), &release.url)
                         .on_hover_text(&release.url);
                 });
                 if package.is_none() {
                     ui.weak(
-                        "У релізі немає пакета для цієї системи — завантажте зі сторінки релізу",
+                        tr("У релізі немає пакета для цієї системи — завантажте зі сторінки релізу", "The release has no package for this system — download from the release page"),
                     );
                 }
             }
@@ -350,35 +389,36 @@ pub fn window(ctx: &egui::Context, offer: &Offer) -> Option<WindowAction> {
                 } else {
                     0.0
                 };
-                ui.add(egui::ProgressBar::new(fraction).text(format!(
-                    "Завантаження: {} з {} МБ",
+                ui.add(egui::ProgressBar::new(fraction).text(trf!(
+                    "Завантаження: {} з {} МБ", "Downloading: {} of {} MB",
                     mb(done),
                     mb(total)
                 )));
-                if ui.button("Скасувати").clicked() {
+                if ui.button(tr("Скасувати", "Cancel")).clicked() {
                     out = Some(WindowAction::Cancel);
                 }
             }
             Stage::Installed(_) => {
-                ui.label(format!(
-                    "Версію {} встановлено. Вона запуститься після перезапуску HikView.",
+                ui.label(trf!(
+                    "Версію {} встановлено. Вона запуститься після перезапуску HikView.", "Version {} is installed. It starts after HikView restarts.",
                     release.version
                 ));
                 ui.horizontal(|ui| {
-                    if ui.button("Перезапустити").clicked() {
+                    if ui.button(tr("Перезапустити", "Restart")).clicked() {
                         out = Some(WindowAction::Restart);
                     }
-                    if ui.button("Пізніше").clicked() {
+                    if ui.button(tr("Пізніше", "Later")).clicked() {
                         out = Some(WindowAction::Close);
                     }
                 });
             }
             Stage::Opened => {
                 ui.label(
-                    "Образ диска відкрито. Закрийте HikView, перетягніть HikView з образу в \
-                     «Програми» із заміною і запустіть знову.",
+                    tr("Образ диска відкрито. Закрийте HikView, перетягніть HikView з образу в \
+                     «Програми» із заміною і запустіть знову.", "The disk image is open. Quit HikView, drag HikView from the image to \
+                     Applications, replacing the old one, and start it again."),
                 );
-                if ui.button("Закрити").clicked() {
+                if ui.button(tr("Закрити", "Close")).clicked() {
                     out = Some(WindowAction::Close);
                 }
             }

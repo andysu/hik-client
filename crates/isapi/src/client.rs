@@ -1,5 +1,6 @@
 //! Синхронний клієнт ISAPI: автентифікація, запити, канали.
 
+use hikview_core::lang::tr;
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::Mutex;
@@ -264,7 +265,11 @@ impl Client {
         Err(match status {
             301 | 302 | 303 | 307 | 308 => IsapiError::Http {
                 status,
-                message: "перенаправлення (можливо, реєстратор приймає лише HTTPS: --https)".into(),
+                message: tr(
+                    "перенаправлення (можливо, реєстратор приймає лише HTTPS: --https)",
+                    "redirect (the recorder may accept only HTTPS: --https)",
+                )
+                .into(),
             },
             404 => IsapiError::NotSupported(path),
             403 | 400 if not_supported => IsapiError::NotSupported(path),

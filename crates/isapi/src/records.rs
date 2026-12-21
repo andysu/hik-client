@@ -1,5 +1,6 @@
 //! Пошук і завантаження записів: `ContentMgmt/search`, `ContentMgmt/download`.
 
+use hikview_core::lang::tr;
 use std::fmt;
 use std::io::{Read, Write};
 use std::sync::atomic::Ordering;
@@ -60,9 +61,9 @@ impl RecordType {
 impl fmt::Display for RecordType {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Continuous => f.write_str("постійний"),
-            Self::Motion => f.write_str("рух"),
-            Self::Alarm => f.write_str("тривога"),
+            Self::Continuous => f.write_str(tr("постійний", "continuous")),
+            Self::Motion => f.write_str(tr("рух", "motion")),
+            Self::Alarm => f.write_str(tr("тривога", "alarm")),
             Self::Other(s) => f.write_str(s),
             Self::Unknown => f.write_str("—"),
         }

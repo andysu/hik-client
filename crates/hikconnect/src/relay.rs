@@ -7,6 +7,8 @@
 //! надсилає keepalive, перевіряє код перевірки на першому зашифрованому наборі параметрів (VPS або SPS) і віддає
 //! розшифровані NAL з мітками часу 90 кГц.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -120,17 +122,38 @@ pub fn relay_channels(res: &Value, serial: &str) -> Vec<RelayChannel> {
 /// Значення кодів відмови з довідника кодів помилок EZVIZ (не перевірено для Hik-Connect).
 pub fn result_hint(code: u64) -> &'static str {
     match code {
-        5402 => " (немає запису за цей час)",
-        5404 => " (пристрій не підключений до ретранслятора)",
-        5405 => " (ретранслятор не дочекався відповіді пристрою)",
-        5406 => " (токен VTDU недійсний)",
-        5409 => " (на пристрої ввімкнено захист приватності)",
-        5411 => " (немає прав для токена)",
-        5415 => " (неправильний канал)",
-        5451 => " (пристрій не підтримує цей потік)",
-        5452 | 5458 => " (пристрій не зміг з'єднатися з ретранслятором)",
-        5454 | 5455 | 5457 => " (час з'єднання пристрою з ретранслятором вичерпано)",
-        5456 => " (камера каналу недоступна; трапляється на порожніх каналах)",
+        5402 => tr(" (немає запису за цей час)", " (no recording at this time)"),
+        5404 => tr(
+            " (пристрій не підключений до ретранслятора)",
+            " (the device is not connected to the relay)",
+        ),
+        5405 => tr(
+            " (ретранслятор не дочекався відповіді пристрою)",
+            " (the relay got no answer from the device in time)",
+        ),
+        5406 => tr(" (токен VTDU недійсний)", " (invalid VTDU token)"),
+        5409 => tr(
+            " (на пристрої ввімкнено захист приватності)",
+            " (privacy mode is on for the device)",
+        ),
+        5411 => tr(" (немає прав для токена)", " (no rights for the token)"),
+        5415 => tr(" (неправильний канал)", " (wrong channel)"),
+        5451 => tr(
+            " (пристрій не підтримує цей потік)",
+            " (the device does not support this stream)",
+        ),
+        5452 | 5458 => tr(
+            " (пристрій не зміг з'єднатися з ретранслятором)",
+            " (the device could not connect to the relay)",
+        ),
+        5454 | 5455 | 5457 => tr(
+            " (час з'єднання пристрою з ретранслятором вичерпано)",
+            " (the device timed out connecting to the relay)",
+        ),
+        5456 => tr(
+            " (камера каналу недоступна; трапляється на порожніх каналах)",
+            " (the channel camera is unavailable; happens on empty channels)",
+        ),
         _ => "",
     }
 }
@@ -139,15 +162,30 @@ pub fn result_hint(code: u64) -> &'static str {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RelayError {
     /// Ретранслятор відмовив: код `result` з `StreamInfoRsp`.
-    #[error("ретранслятор відмовив: код {0}{hint}", hint = result_hint(*.0))]
+    #[error("{}", hikview_core::trf!("ретранслятор відмовив: код {0}{hint}", "the relay refused: code {0}{hint}", .0, hint = result_hint(*.0)))]
     Refused(u64),
-    #[error("відео зашифроване: потрібен код перевірки пристрою")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr(
+            "відео зашифроване: потрібен код перевірки пристрою",
+            "the video is encrypted: the device verification code is needed"
+        )
+    )]
     NeedCode,
-    #[error("код перевірки не підійшов")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr("код перевірки не підійшов", "the verification code is wrong")
+    )]
     WrongCode,
-    #[error("у Hik-Connect немає каналу {0} цього пристрою")]
+    #[error("{}", hikview_core::trf!("у Hik-Connect немає каналу {0} цього пристрою", "Hik-Connect has no channel {0} for this device", .0))]
     NoChannel(u32),
-    #[error("Hik-Connect не дав адреси сервера ретранслятора")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr(
+            "Hik-Connect не дав адреси сервера ретранслятора",
+            "Hik-Connect gave no relay server address"
+        )
+    )]
     NoServer,
     #[error(transparent)]
     Api(#[from] HikConnectError),
@@ -622,8 +660,9 @@ impl Relay {
                 continue;
             }
             if queries >= RECORDS_MAX_QUERIES {
-                incomplete = Some(format!(
-                    "записів забагато: після {RECORDS_MAX_QUERIES} запитів пошук зупинено"
+                incomplete = Some(trf!(
+                    "записів забагато: після {RECORDS_MAX_QUERIES} запитів пошук зупинено",
+                    "too many recordings: search stopped after {RECORDS_MAX_QUERIES} requests"
                 ));
                 break;
             }
@@ -704,7 +743,11 @@ impl Relay {
             Request::Playback { begin, end } => {
                 let bad = || {
                     RelayError::Api(HikConnectError::Invalid(
-                        "час архіву: очікується YYYY-MM-DDTHH:MM:SS".into(),
+                        tr(
+                            "час архіву: очікується YYYY-MM-DDTHH:MM:SS",
+                            "archive time: YYYY-MM-DDTHH:MM:SS expected",
+                        )
+                        .into(),
                     ))
                 };
                 (
@@ -791,31 +834,48 @@ impl CheckResult {
     pub fn describe(&self) -> String {
         match *self {
             CheckResult::Video { channel, verdict } => match verdict {
-                Verdict::CodeOk => format!("відео є (канал {channel}), код перевірки підійшов"),
-                Verdict::CodeWrong => format!(
-                    "відео є (канал {channel}), але код перевірки не підійшов: перевірте код \
-                     на наклейці або в налаштуваннях Hik-Connect пристрою"
+                Verdict::CodeOk => trf!(
+                    "відео є (канал {channel}), код перевірки підійшов",
+                    "video works (channel {channel}), the verification code is correct"
                 ),
-                Verdict::NeedCode => format!(
-                    "відео є (канал {channel}), але зашифроване: введіть код перевірки пристрою"
+                Verdict::CodeWrong => trf!(
+                    "відео є (канал {channel}), але код перевірки не підійшов: перевірте код \
+                     на наклейці або в налаштуваннях Hik-Connect пристрою",
+                    "video works (channel {channel}), but the verification code is wrong: check the code \
+                     on the label or in the device’s Hik-Connect settings"
+                ),
+                Verdict::NeedCode => trf!(
+                    "відео є (канал {channel}), але зашифроване: введіть код перевірки пристрою",
+                    "video works (channel {channel}), but it is encrypted: enter the device verification code"
                 ),
                 Verdict::NotEncrypted => {
-                    format!("відео є (канал {channel}), не зашифроване; код не потрібен")
+                    trf!(
+                        "відео є (канал {channel}), не зашифроване; код не потрібен",
+                        "video works (channel {channel}), not encrypted; no code needed"
+                    )
                 }
             },
-            CheckResult::Refused { channel, code } => format!(
+            CheckResult::Refused { channel, code } => trf!(
                 "ретранслятор відмовив (канал {channel}): код {code}{}",
+                "the relay refused (channel {channel}): code {code}{}",
                 result_hint(code)
             ),
             CheckResult::NoVideo { channel } => {
-                format!("потік відкрито (канал {channel}), але відео не надійшло вчасно")
+                trf!(
+                    "потік відкрито (канал {channel}), але відео не надійшло вчасно",
+                    "the stream opened (channel {channel}), but no video arrived in time"
+                )
             }
-            CheckResult::NoChannels => {
-                "у Hik-Connect немає каналів цього пристрою для ретранслятора".into()
-            }
-            CheckResult::NoServer => {
-                "канали є, але Hik-Connect не дав адреси сервера ретранслятора".into()
-            }
+            CheckResult::NoChannels => tr(
+                "у Hik-Connect немає каналів цього пристрою для ретранслятора",
+                "Hik-Connect has no channels of this device for the relay",
+            )
+            .into(),
+            CheckResult::NoServer => tr(
+                "канали є, але Hik-Connect не дав адреси сервера ретранслятора",
+                "there are channels, but Hik-Connect gave no relay server address",
+            )
+            .into(),
         }
     }
 }

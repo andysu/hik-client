@@ -98,9 +98,9 @@ impl Theme {
 
     pub fn label(self) -> &'static str {
         match self {
-            Theme::System => "Як у системі",
-            Theme::Light => "Світла",
-            Theme::Dark => "Темна",
+            Theme::System => crate::lang::tr("Як у системі", "System default"),
+            Theme::Light => crate::lang::tr("Світла", "Light"),
+            Theme::Dark => crate::lang::tr("Темна", "Dark"),
         }
     }
 
@@ -143,7 +143,7 @@ impl Graphics {
 
     pub fn label(self) -> &'static str {
         match self {
-            Graphics::Auto => "Авто",
+            Graphics::Auto => crate::lang::tr("Авто", "Auto"),
             Graphics::Vulkan => "Vulkan",
             Graphics::Dx12 => "DirectX 12",
             Graphics::Metal => "Metal",
@@ -202,6 +202,13 @@ pub struct UiState {
         deserialize_with = "graphics_or_auto"
     )]
     pub graphics: Graphics,
+    /// Мова інтерфейсу (14.L); діє з наступного запуску. Невідоме значення — як у системі.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::lang::Language::is_system",
+        deserialize_with = "crate::lang::language_or_system"
+    )]
+    pub language: crate::lang::Language,
     /// Перевіряти оновлення під час запуску; невідоме значення — так.
     #[serde(
         default,
@@ -415,6 +422,23 @@ mod tests {
         assert_eq!(back.view_of("D1"), DeviceView::default());
         assert_eq!(back.view_of("d3"), DeviceView::default());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn language_round_trip_and_fallback() {
+        use crate::lang::Language;
+        let mut s = UiState::default();
+        assert!(!toml::to_string(&s).unwrap().contains("language"));
+        for l in [Language::Uk, Language::En] {
+            s.language = l;
+            let back: UiState = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+            assert_eq!(back.language, l);
+        }
+        for bad in ["language = \"de\"", "language = 1"] {
+            let back: UiState = toml::from_str(&format!("{bad}\ntheme = \"dark\"\n")).unwrap();
+            assert_eq!(back.language, Language::System, "{bad}");
+            assert_eq!(back.theme, Theme::Dark, "{bad}");
+        }
     }
 
     #[test]

@@ -3,6 +3,8 @@
 use ffmpeg::format::Pixel;
 use ffmpeg::software::scaling;
 use ffmpeg_next as ffmpeg;
+use hikview_core::lang::tr;
+use hikview_core::trf;
 
 use crate::frame::{ColorRange, Frame, PixelFormat};
 
@@ -17,19 +19,23 @@ pub fn encode(frame: &Frame) -> Result<Vec<u8>, String> {
     let (w, h) = (frame.width, frame.height);
     let input = to_yuvj420p(frame)?;
 
-    let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MJPEG)
-        .ok_or("у FFmpeg немає кодера JPEG (mjpeg): потрібна новіша збірка FFmpeg")?;
+    let codec = ffmpeg::encoder::find(ffmpeg::codec::Id::MJPEG).ok_or(tr(
+        "у FFmpeg немає кодера JPEG (mjpeg): потрібна новіша збірка FFmpeg",
+        "FFmpeg has no JPEG encoder (mjpeg): a newer FFmpeg build is needed",
+    ))?;
     let mut enc = ffmpeg::codec::context::Context::new_with_codec(codec)
         .encoder()
         .video()
-        .map_err(|e| format!("кодер JPEG: {e}"))?;
+        .map_err(|e| trf!("кодер JPEG: {e}", "JPEG encoder: {e}"))?;
     enc.set_width(w);
     enc.set_height(h);
     enc.set_format(Pixel::YUVJ420P);
     enc.set_time_base((1, 25));
     enc.set_flags(ffmpeg::codec::Flags::QSCALE);
     enc.set_global_quality(QSCALE * QP2LAMBDA);
-    let mut enc = enc.open_as(codec).map_err(|e| format!("кодер JPEG: {e}"))?;
+    let mut enc = enc
+        .open_as(codec)
+        .map_err(|e| trf!("кодер JPEG: {e}", "JPEG encoder: {e}"))?;
     let mut input = input;
     input.set_pts(Some(0));
     // SAFETY: вказівник на кадр, яким володіє `input`; поле `quality` — звичайне ціле.
@@ -37,15 +43,16 @@ pub fn encode(frame: &Frame) -> Result<Vec<u8>, String> {
         (*input.as_mut_ptr()).quality = QSCALE * QP2LAMBDA;
     }
     enc.send_frame(&input)
-        .map_err(|e| format!("кодування JPEG: {e}"))?;
-    enc.send_eof().map_err(|e| format!("кодування JPEG: {e}"))?;
+        .map_err(|e| trf!("кодування JPEG: {e}", "JPEG encoding: {e}"))?;
+    enc.send_eof()
+        .map_err(|e| trf!("кодування JPEG: {e}", "JPEG encoding: {e}"))?;
     let mut packet = ffmpeg::Packet::empty();
     enc.receive_packet(&mut packet)
-        .map_err(|e| format!("кодування JPEG: {e}"))?;
+        .map_err(|e| trf!("кодування JPEG: {e}", "JPEG encoding: {e}"))?;
     packet
         .data()
         .map(<[u8]>::to_vec)
-        .ok_or_else(|| "кодер JPEG не дав даних".into())
+        .ok_or_else(|| tr("кодер JPEG не дав даних", "the JPEG encoder gave no data").into())
 }
 
 /// Кадр у `yuvj420p` (повний діапазон) того самого розміру.
@@ -60,9 +67,19 @@ fn to_yuvj420p(frame: &Frame) -> Result<ffmpeg::frame::Video, String> {
     let mut src = ffmpeg::frame::Video::new(src_format, w, h);
     let sizes = frame.format.plane_sizes(w, h);
     if frame.planes.len() != sizes.len() {
-        return Err("кадр без потрібних площин".into());
+        return Err(tr(
+            "кадр без потрібних площин",
+            "the frame lacks the needed planes",
+        )
+        .into());
     }
-    let short = || "площина кадру коротша за розмір".to_string();
+    let short = || {
+        tr(
+            "площина кадру коротша за розмір",
+            "a frame plane is shorter than its size",
+        )
+        .to_string()
+    };
     for (i, (plane, size)) in frame.planes.iter().zip(&sizes).enumerate() {
         for row in 0..size.rows {
             let from = row * plane.stride;
@@ -96,11 +113,11 @@ fn to_yuvj420p(frame: &Frame) -> Result<ffmpeg::frame::Video, String> {
             h,
             scaling::Flags::BICUBIC,
         )
-        .map_err(|e| format!("перетворення кадру: {e}"))?;
+        .map_err(|e| trf!("перетворення кадру: {e}", "frame conversion: {e}"))?;
         let mut out = ffmpeg::frame::Video::empty();
         scaler
             .run(&src, &mut out)
-            .map_err(|e| format!("перетворення кадру: {e}"))?;
+            .map_err(|e| trf!("перетворення кадру: {e}", "frame conversion: {e}"))?;
         Ok(out)
     }
 }

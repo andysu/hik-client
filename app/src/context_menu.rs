@@ -3,6 +3,7 @@
 //! Пункти залежать від режиму (живе відео чи архів) і стану плитки; внизу — ті самі
 //! пункти, що в кнопці «Меню» (тема, діагностика, про програму).
 
+use hikview_core::lang::tr;
 use hikview_stream::step::Step;
 
 use crate::UiAction;
@@ -56,71 +57,96 @@ pub fn items(s: &State) -> Vec<Option<Item>> {
         vec![
             item(
                 if s.paused {
-                    "Відтворити"
+                    tr("Відтворити", "Play")
                 } else {
-                    "Пауза"
+                    tr("Пауза", "Pause")
                 },
-                "пробіл",
+                tr("пробіл", "Space"),
                 UiAction::ArchivePause,
                 !s.stepping,
             ),
-            item("Назад на 10 с", "←", UiAction::Jump(-10_000), true),
-            item("Вперед на 10 с", "→", UiAction::Jump(10_000), true),
+            item(
+                tr("Назад на 10 с", "Back 10 s"),
+                "←",
+                UiAction::Jump(-10_000),
+                true,
+            ),
+            item(
+                tr("Вперед на 10 с", "Forward 10 s"),
+                "→",
+                UiAction::Jump(10_000),
+                true,
+            ),
             None,
             item(
-                "Назад на 1 с, пауза",
+                tr("Назад на 1 с, пауза", "Back 1 s, pause"),
                 ",",
                 UiAction::ArchiveStep(Step::FrameBack),
                 s.steps,
             ),
             item(
-                "Кадр вперед",
+                tr("Кадр вперед", "Next frame"),
                 ".",
                 UiAction::ArchiveStep(Step::FrameForward),
                 s.steps,
             ),
             item(
-                "Наступний ключовий кадр",
+                tr("Наступний ключовий кадр", "Next keyframe"),
                 "Shift+.",
                 UiAction::ArchiveStep(Step::KeyForward),
                 s.steps,
             ),
             None,
-            item("Стоп-кадр", "S", UiAction::Snapshot, true),
+            item(tr("Стоп-кадр", "Snapshot"), "S", UiAction::Snapshot, true),
             item(
-                "Зберегти фрагмент відео",
+                tr("Зберегти фрагмент відео", "Save video clip"),
                 "",
                 UiAction::SaveClip,
                 !s.relay && !s.clip_busy,
             ),
             item(
                 if s.records_open {
-                    "Сховати записи за добу"
+                    tr("Сховати записи за добу", "Hide the day’s recordings")
                 } else {
-                    "Записи за добу"
+                    tr("Записи за добу", "Recordings for the day")
                 },
                 "L",
                 UiAction::ToggleRecords,
                 true,
             ),
-            item("Закрити архів", "Esc", UiAction::ExitArchive, true),
+            item(
+                tr("Закрити архів", "Close archive"),
+                "Esc",
+                UiAction::ExitArchive,
+                true,
+            ),
         ]
     } else {
         vec![
             item(
                 if s.maximized {
-                    "Повернути сітку"
+                    tr("Повернути сітку", "Back to grid")
                 } else {
-                    "Розгорнути (основний потік)"
+                    tr("Розгорнути (основний потік)", "Expand (main stream)")
                 },
                 "Enter",
                 UiAction::ToggleMaximize,
                 s.can_maximize || s.maximized,
             ),
-            item("Повний екран", "F11", UiAction::Fullscreen, true),
+            item(
+                tr("Повний екран", "Full screen"),
+                "F11",
+                UiAction::Fullscreen,
+                true,
+            ),
             None,
-            item("Стоп-кадр", "S", UiAction::Snapshot, true),
-            item("Архів", "A", UiAction::Archive(s.tile), s.has_archive),
+            item(tr("Стоп-кадр", "Snapshot"), "S", UiAction::Snapshot, true),
+            item(
+                tr("Архів", "Archive"),
+                "A",
+                UiAction::Archive(s.tile),
+                s.has_archive,
+            ),
         ]
     }
 }

@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::lang::tr;
+use crate::trf;
+
 /// Поточна версія формату файлу.
 /// Версії: 1 — Фаза 8; 2 — розділ `[hikconnect]` і запасна адреса `remote_*` (Фаза 11).
 /// Файл версії 1 читається без змін; старіша збірка на файлі версії 2 просить оновитись.
@@ -190,18 +193,42 @@ impl Device {
         if !valid_id(&self.id) {
             bad(
                 Field::Id,
-                "ідентифікатор: лише латинські літери, цифри, «-» і «_», до 64 символів",
+                tr(
+                    "ідентифікатор: лише латинські літери, цифри, «-» і «_», до 64 символів",
+                    "identifier: only Latin letters, digits, “-” and “_”, up to 64 characters",
+                ),
             );
         }
         let name = self.name.as_str();
         if name.trim().is_empty() {
-            bad(Field::Name, "назва не може бути порожньою");
+            bad(
+                Field::Name,
+                tr("назва не може бути порожньою", "the name cannot be empty"),
+            );
         } else if name.chars().count() > MAX_NAME {
-            bad(Field::Name, "назва довша за 64 символи");
+            bad(
+                Field::Name,
+                tr(
+                    "назва довша за 64 символи",
+                    "the name is longer than 64 characters",
+                ),
+            );
         } else if name.chars().any(char::is_control) {
-            bad(Field::Name, "назва містить службові символи");
+            bad(
+                Field::Name,
+                tr(
+                    "назва містить службові символи",
+                    "the name contains control characters",
+                ),
+            );
         } else if name != name.trim() {
-            bad(Field::Name, "назва з пробілами на початку чи в кінці");
+            bad(
+                Field::Name,
+                tr(
+                    "назва з пробілами на початку чи в кінці",
+                    "the name has spaces at the start or end",
+                ),
+            );
         }
         // Пристрій з Hik-Connect може бути без адреси: відео тоді йде через ретранслятор.
         let no_host_ok = self.source == Source::Hikconnect && self.host.is_empty();
@@ -213,31 +240,67 @@ impl Device {
         if let Some(h) = &self.remote_host
             && let Err(m) = check_host(h)
         {
-            bad(Field::RemoteHost, &format!("запасна адреса: {m}"));
+            bad(
+                Field::RemoteHost,
+                &trf!("запасна адреса: {m}", "fallback address: {m}"),
+            );
         }
         if self.remote_http_port == Some(0) || self.remote_rtsp_port == Some(0) {
             bad(
                 Field::RemoteHost,
-                "порт запасної адреси має бути від 1 до 65535",
+                tr(
+                    "порт запасної адреси має бути від 1 до 65535",
+                    "the fallback address port must be from 1 to 65535",
+                ),
             );
         }
         if self.http_port == Some(0) {
-            bad(Field::HttpPort, "порт HTTP має бути від 1 до 65535");
+            bad(
+                Field::HttpPort,
+                tr(
+                    "порт HTTP має бути від 1 до 65535",
+                    "the HTTP port must be from 1 to 65535",
+                ),
+            );
         }
         if self.rtsp_port == 0 {
-            bad(Field::RtspPort, "порт RTSP має бути від 1 до 65535");
+            bad(
+                Field::RtspPort,
+                tr(
+                    "порт RTSP має бути від 1 до 65535",
+                    "the RTSP port must be from 1 to 65535",
+                ),
+            );
         }
         if self.user.is_empty() {
-            bad(Field::User, "логін не може бути порожнім");
+            bad(
+                Field::User,
+                tr("логін не може бути порожнім", "the login cannot be empty"),
+            );
         } else if self.user.chars().any(|c| c.is_control() || c == ':') {
-            bad(Field::User, "логін не може містити «:» і службові символи");
+            bad(
+                Field::User,
+                tr(
+                    "логін не може містити «:» і службові символи",
+                    "the login cannot contain “:” or control characters",
+                ),
+            );
         } else if self.user != self.user.trim() {
-            bad(Field::User, "логін з пробілами на початку чи в кінці");
+            bad(
+                Field::User,
+                tr(
+                    "логін з пробілами на початку чи в кінці",
+                    "the login has spaces at the start or end",
+                ),
+            );
         }
         if self.insecure_tls && !self.https {
             bad(
                 Field::Https,
-                "«не перевіряти сертифікат» має сенс лише з HTTPS",
+                tr(
+                    "«не перевіряти сертифікат» має сенс лише з HTTPS",
+                    "“do not verify the certificate” only makes sense with HTTPS",
+                ),
             );
         }
         if self.source == Source::Hikconnect
@@ -245,15 +308,30 @@ impl Device {
         {
             bad(
                 Field::Serial,
-                "для пристрою з Hik-Connect потрібен серійний номер",
+                tr(
+                    "для пристрою з Hik-Connect потрібен серійний номер",
+                    "a Hik-Connect device needs a serial number",
+                ),
             );
         }
         let mut numbers = HashSet::new();
         for c in &self.channels {
             if c.number == 0 {
-                bad(Field::Channels, "номер каналу має бути від 1");
+                bad(
+                    Field::Channels,
+                    tr(
+                        "номер каналу має бути від 1",
+                        "the channel number must be 1 or more",
+                    ),
+                );
             } else if !numbers.insert(c.number) {
-                bad(Field::Channels, "канал повторюється в списку");
+                bad(
+                    Field::Channels,
+                    tr(
+                        "канал повторюється в списку",
+                        "the channel is repeated in the list",
+                    ),
+                );
             }
             if let Some(n) = &c.name
                 && (n.trim().is_empty()
@@ -262,7 +340,10 @@ impl Device {
             {
                 bad(
                     Field::Channels,
-                    "назва каналу порожня, довша за 64 символи або зі службовими символами",
+                    tr(
+                        "назва каналу порожня, довша за 64 символи або зі службовими символами",
+                        "the channel name is empty, longer than 64 characters or has control characters",
+                    ),
                 );
             }
         }
@@ -301,30 +382,42 @@ fn valid_id(id: &str) -> bool {
 /// Адреса: ім'я хоста, IPv4 або IPv6 (у квадратних дужках чи без), без схеми, порту і шляху.
 pub fn check_host(host: &str) -> Result<(), &'static str> {
     if host.is_empty() {
-        return Err("адреса не може бути порожньою");
+        return Err(tr(
+            "адреса не може бути порожньою",
+            "the address cannot be empty",
+        ));
     }
     if host.contains("://") {
-        return Err("адреса без http:// чи rtsp://, лише IP або ім'я");
+        return Err(tr(
+            "адреса без http:// чи rtsp://, лише IP або ім'я",
+            "enter only an IP or host name, without http:// or rtsp://",
+        ));
     }
     if host.len() > 253 {
-        return Err("адреса задовга");
+        return Err(tr("адреса задовга", "the address is too long"));
     }
     let inner = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
     if let Some(v6) = inner {
         return if v6.parse::<std::net::Ipv6Addr>().is_ok() {
             Ok(())
         } else {
-            Err("неправильна адреса IPv6")
+            Err(tr("неправильна адреса IPv6", "invalid IPv6 address"))
         };
     }
     if host.contains('%') {
-        return Err("адреса IPv6 із зоною (%) не підтримується");
+        return Err(tr(
+            "адреса IPv6 із зоною (%) не підтримується",
+            "an IPv6 address with a zone (%) is not supported",
+        ));
     }
     if host.contains(':') {
         return if host.parse::<std::net::Ipv6Addr>().is_ok() {
             Ok(())
         } else {
-            Err("порт задається окремим полем, не через «:»")
+            Err(tr(
+                "порт задається окремим полем, не через «:»",
+                "the port goes in its own field, not after “:”",
+            ))
         };
     }
     // Лише цифри і крапки — це IPv4, і вона має бути правильною.
@@ -332,7 +425,10 @@ pub fn check_host(host: &str) -> Result<(), &'static str> {
         return if host.parse::<std::net::Ipv4Addr>().is_ok() {
             Ok(())
         } else {
-            Err("неправильна адреса IPv4: чотири числа від 0 до 255 через крапку")
+            Err(tr(
+                "неправильна адреса IPv4: чотири числа від 0 до 255 через крапку",
+                "invalid IPv4 address: four numbers from 0 to 255 separated by dots",
+            ))
         };
     }
     let ok = host.split('.').all(|l| {
@@ -345,7 +441,10 @@ pub fn check_host(host: &str) -> Result<(), &'static str> {
     if ok {
         Ok(())
     } else {
-        Err("адреса може містити лише латинські літери, цифри, крапки і дефіси")
+        Err(tr(
+            "адреса може містити лише латинські літери, цифри, крапки і дефіси",
+            "the address can contain only Latin letters, digits, dots and hyphens",
+        ))
     }
 }
 
@@ -418,19 +517,43 @@ impl HikConnectAccount {
         let mut out = Vec::new();
         let account = self.account.as_str();
         if account.trim().is_empty() {
-            out.push("логін акаунта Hik-Connect порожній".to_owned());
+            out.push(
+                tr(
+                    "логін акаунта Hik-Connect порожній",
+                    "the Hik-Connect account login is empty",
+                )
+                .to_owned(),
+            );
         } else if account.chars().count() > 128 || account.chars().any(char::is_control) {
-            out.push("логін акаунта Hik-Connect задовгий або містить службові символи".to_owned());
+            out.push(
+                tr(
+                    "логін акаунта Hik-Connect задовгий або містить службові символи",
+                    "the Hik-Connect account login is too long or has control characters",
+                )
+                .to_owned(),
+            );
         }
         if let Some(api) = &self.api
             && !api.starts_with("https://")
         {
-            out.push("адреса API Hik-Connect має починатися з https://".to_owned());
+            out.push(
+                tr(
+                    "адреса API Hik-Connect має починатися з https://",
+                    "the Hik-Connect API address must start with https://",
+                )
+                .to_owned(),
+            );
         }
         if self.feature_code.len() != 32
             || !self.feature_code.bytes().all(|b| b.is_ascii_hexdigit())
         {
-            out.push("ідентифікатор установки Hik-Connect: 32 шістнадцяткові цифри".to_owned());
+            out.push(
+                tr(
+                    "ідентифікатор установки Hik-Connect: 32 шістнадцяткові цифри",
+                    "Hik-Connect installation id: 32 hexadecimal digits",
+                )
+                .to_owned(),
+            );
         }
         out
     }
@@ -528,7 +651,7 @@ impl DeviceList {
                 .collect();
             if !errors.is_empty() {
                 return Err(Error::Invalid {
-                    device: "акаунт Hik-Connect".to_owned(),
+                    device: tr("акаунт Hik-Connect", "Hik-Connect account").to_owned(),
                     errors,
                 });
             }
@@ -574,20 +697,16 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Io { path, source } => write!(f, "файл пристроїв {}: {source}", path.display()),
+            Error::Io { path, source } => f.write_str(&trf!("файл пристроїв {}: {source}", "device file {}: {source}", path.display())),
             Error::Parse { path, message } => {
-                write!(f, "файл пристроїв {} пошкоджено: {message}", path.display())
+                f.write_str(&trf!("файл пристроїв {} пошкоджено: {message}", "device file {} is damaged: {message}", path.display()))
             }
-            Error::Newer { path, version } => write!(
-                f,
-                "файл пристроїв {} має версію формату {version}, новішу за підтримувану ({FORMAT_VERSION}): оновіть застосунок",
-                path.display()
-            ),
+            Error::Newer { path, version } => f.write_str(&trf!("файл пристроїв {} має версію формату {version}, новішу за підтримувану ({FORMAT_VERSION}): оновіть застосунок", "device file {} has format version {version}, newer than supported ({FORMAT_VERSION}): update the program", path.display())),
             Error::Invalid { device, errors } => {
                 let list: Vec<String> = errors.iter().map(ToString::to_string).collect();
-                write!(f, "пристрій «{device}»: {}", list.join("; "))
+                f.write_str(&trf!("пристрій «{device}»: {}", "device “{device}”: {}", list.join("; ")))
             }
-            Error::DuplicateId(id) => write!(f, "ідентифікатор пристрою «{id}» повторюється"),
+            Error::DuplicateId(id) => f.write_str(&trf!("ідентифікатор пристрою «{id}» повторюється", "device identifier “{id}” is repeated")),
         }
     }
 }

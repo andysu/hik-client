@@ -6,37 +6,48 @@ use std::time::Duration;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum IsapiError {
     /// 401 після повторної спроби з новим викликом автентифікації.
-    #[error("невірний логін або пароль (HIK_PASS)")]
+    #[error(
+        "{}",
+        hikview_core::lang::tr(
+            "невірний логін або пароль (HIK_PASS)",
+            "wrong login or password (HIK_PASS)"
+        )
+    )]
     Unauthorized,
     /// 401 без схеми, яку підтримує клієнт; пароль не надсилався.
-    #[error("реєстратор не пропонує підтримуваної автентифікації{}", detail(.0))]
+    #[error("{}", hikview_core::trf!("реєстратор не пропонує підтримуваної автентифікації{}", "the recorder offers no supported authentication{}", detail(.0)))]
     UnsupportedAuth(String),
     /// Реєстратор пропонує лише Basic, а з'єднання без TLS.
     #[error(
-        "реєстратор пропонує лише автентифікацію Basic: через HTTP пароль пішов би відкритим \
-         текстом, тому його не надіслано; використайте HTTPS (--https)"
+        "{}",
+        hikview_core::lang::tr(
+            "реєстратор пропонує лише автентифікацію Basic: через HTTP пароль пішов би відкритим \
+         текстом, тому його не надіслано; використайте HTTPS (--https)",
+            "the recorder offers only Basic authentication: over HTTP the password would go in plain \
+         text, so it was not sent; use HTTPS (--https)"
+        )
     )]
     InsecureBasic,
     /// 403: користувачу бракує прав.
-    #[error("доступ заборонено{}", detail(.0))]
+    #[error("{}", hikview_core::trf!("доступ заборонено{}", "access denied{}", detail(.0)))]
     Forbidden(String),
     /// 404 або «notSupport» у відповіді: ендпоінт не підтримує ця модель чи прошивка.
-    #[error("не підтримується: {0}")]
+    #[error("{}", hikview_core::trf!("не підтримується: {0}", "not supported: {0}", .0))]
     NotSupported(String),
-    #[error("немає відповіді довше {} мс", .0.as_millis())]
+    #[error("{}", hikview_core::trf!("немає відповіді довше {} мс", "no response for more than {} ms", .0.as_millis()))]
     Timeout(Duration),
-    #[error("мережа: {0}")]
+    #[error("{}", hikview_core::trf!("мережа: {0}", "network: {0}", .0))]
     Network(String),
     /// Інший код HTTP; у повідомленні — опис помилки від реєстратора, якщо він є.
     #[error("HTTP {status}{}", detail(.message))]
     Http { status: u16, message: String },
-    #[error("некоректна відповідь XML: {0}")]
+    #[error("{}", hikview_core::trf!("некоректна відповідь XML: {0}", "invalid XML response: {0}", .0))]
     Xml(String),
     /// Пошук дав більше сторінок, ніж клієнт запитує за раз.
-    #[error("забагато відрізків: показано перші {0}; звузьте період")]
+    #[error("{}", hikview_core::trf!("забагато відрізків: показано перші {0}; звузьте період", "too many segments: the first {0} are shown; narrow the period", .0))]
     Truncated(usize),
     /// Невірні параметри запиту (до звернення до реєстратора).
-    #[error("невірний запит: {0}")]
+    #[error("{}", hikview_core::trf!("невірний запит: {0}", "invalid request: {0}", .0))]
     Invalid(String),
 }
 

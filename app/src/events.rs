@@ -6,6 +6,8 @@
 //! `videoloss inactive` без каналу кожні ≈9,3 с. Подія руху приходить, лише якщо в діях на
 //! подію реєстратора ввімкнено «Сповістити центр спостереження» (`center`).
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -114,25 +116,25 @@ impl Journal {
 /// Тип події українською.
 pub fn kind_label(kind: &str) -> String {
     match kind.to_ascii_lowercase().as_str() {
-        "vmd" => "Рух".into(),
-        "linedetection" => "Перетин лінії".into(),
-        "fielddetection" => "Вторгнення в зону".into(),
-        "regionentrance" => "Вхід у зону".into(),
-        "regionexiting" => "Вихід із зони".into(),
-        "scenechangedetection" => "Зміна сцени".into(),
-        "tamperdetection" | "shelteralarm" => "Закриття камери".into(),
-        "facedetection" => "Обличчя".into(),
-        "audioexception" => "Звук".into(),
-        "videoloss" => "Втрата відео".into(),
-        "io" => "Тривожний вхід".into(),
-        "diskfull" => "Диск заповнено".into(),
-        "diskerror" => "Помилка диска".into(),
-        "recordingfailure" => "Збій запису".into(),
-        "illaccess" => "Невірний вхід".into(),
-        "ipconflict" => "Конфлікт IP".into(),
-        "nicbroken" => "Мережа відключена".into(),
-        "videomismatch" => "Невідповідність відео".into(),
-        "badvideo" => "Погане відео".into(),
+        "vmd" => tr("Рух", "Motion").into(),
+        "linedetection" => tr("Перетин лінії", "Line crossing").into(),
+        "fielddetection" => tr("Вторгнення в зону", "Intrusion").into(),
+        "regionentrance" => tr("Вхід у зону", "Region entrance").into(),
+        "regionexiting" => tr("Вихід із зони", "Region exit").into(),
+        "scenechangedetection" => tr("Зміна сцени", "Scene change").into(),
+        "tamperdetection" | "shelteralarm" => tr("Закриття камери", "Video tampering").into(),
+        "facedetection" => tr("Обличчя", "Face").into(),
+        "audioexception" => tr("Звук", "Audio").into(),
+        "videoloss" => tr("Втрата відео", "Video loss").into(),
+        "io" => tr("Тривожний вхід", "Alarm input").into(),
+        "diskfull" => tr("Диск заповнено", "Disk full").into(),
+        "diskerror" => tr("Помилка диска", "Disk error").into(),
+        "recordingfailure" => tr("Збій запису", "Recording failure").into(),
+        "illaccess" => tr("Невірний вхід", "Illegal login").into(),
+        "ipconflict" => tr("Конфлікт IP", "IP conflict").into(),
+        "nicbroken" => tr("Мережа відключена", "Network disconnected").into(),
+        "videomismatch" => tr("Невідповідність відео", "Video standard mismatch").into(),
+        "badvideo" => tr("Погане відео", "Bad video").into(),
         _ => kind.to_string(),
     }
 }
@@ -151,10 +153,14 @@ pub enum Link {
 impl Link {
     pub fn text(&self) -> String {
         match self {
-            Link::Connecting => "Підключення до подій…".into(),
-            Link::Connected => "Події: підключено".into(),
-            Link::Lost(e, wait) => format!("Події: обрив ({e}), повтор через {} с", wait.as_secs()),
-            Link::Failed(e) => format!("Події недоступні: {e}"),
+            Link::Connecting => tr("Підключення до подій…", "Connecting to events…").into(),
+            Link::Connected => tr("Події: підключено", "Events: connected").into(),
+            Link::Lost(e, wait) => trf!(
+                "Події: обрив ({e}), повтор через {} с",
+                "Events: disconnected ({e}), retry in {} s",
+                wait.as_secs()
+            ),
+            Link::Failed(e) => trf!("Події недоступні: {e}", "Events unavailable: {e}"),
         }
     }
 }
@@ -206,7 +212,7 @@ fn guarded(cfg: Config, stop: &AtomicBool, send: &dyn Fn(Message) -> bool) {
             return;
         };
         if !send(Message::Link(Link::Lost(
-            format!("внутрішня помилка: {p}"),
+            trf!("внутрішня помилка: {p}", "internal error: {p}"),
             PANIC_WAIT,
         ))) {
             return;
@@ -274,9 +280,13 @@ fn run(cfg: Config, stop: &AtomicBool, send: &dyn Fn(Message) -> bool) {
             }
             // Таймаут підключення чи обрив (TCP keepalive) — той самий тип помилки, але
             // текст з тривалістю STREAM_MAX тут неправдивий.
-            Err(IsapiError::Timeout(_)) => "немає відповіді".into(),
+            Err(IsapiError::Timeout(_)) => tr("немає відповіді", "no response").into(),
             Err(e) => e.to_string(),
-            Ok(()) => "реєстратор закрив з'єднання".into(),
+            Ok(()) => tr(
+                "реєстратор закрив з'єднання",
+                "the recorder closed the connection",
+            )
+            .into(),
         };
         tracing::info!("події: {reason}; повтор через {} с", wait.as_secs());
         if !send(Message::Link(Link::Lost(reason, wait))) {

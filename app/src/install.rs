@@ -8,6 +8,8 @@
 //!
 //! Архіви розпаковує системний `tar` (на Windows 10 і новіших — `tar.exe`, він читає й zip).
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,7 +28,9 @@ const SUMS_MAX: u64 = 64 * 1024;
 /// Як часто повідомляти про прогрес.
 const PROGRESS_EVERY: Duration = Duration::from_millis(150);
 /// Текст помилки, коли завантаження скасовано.
-pub const CANCELLED: &str = "завантаження скасовано";
+pub fn cancelled() -> &'static str {
+    tr("завантаження скасовано", "download cancelled")
+}
 
 /// Прогрес завантаження і прапорець скасування (спільні з інтерфейсом).
 #[derive(Debug, Default)]
@@ -54,10 +58,14 @@ pub fn run(
     progress: &Arc<Progress>,
     on_progress: impl Fn(),
 ) -> Result<Done, String> {
-    let package = release
-        .package()
-        .ok_or("у релізі немає пакета для цієї системи — завантажте його зі сторінки релізу")?;
-    let sums = release.sums().ok_or("у релізі немає файла SHA256SUMS")?;
+    let package = release.package().ok_or(tr(
+        "у релізі немає пакета для цієї системи — завантажте його зі сторінки релізу",
+        "the release has no package for this system — download it from the release page",
+    ))?;
+    let sums = release.sums().ok_or(tr(
+        "у релізі немає файла SHA256SUMS",
+        "the release has no SHA256SUMS file",
+    ))?;
     // Куди встановлювати — до завантаження, щоб не завантажувати марно.
     let target = Target::current()?;
     let http = reqwest::blocking::Client::builder()
@@ -69,8 +77,13 @@ pub fn run(
         .build()
         .map_err(|e| e.to_string())?;
     let sums_text = get_text(&http, &sums.url, SUMS_MAX)?;
-    let want = crate::update::sum_of(&sums_text, &package.name)
-        .ok_or_else(|| format!("у SHA256SUMS немає суми для {}", package.name))?;
+    let want = crate::update::sum_of(&sums_text, &package.name).ok_or_else(|| {
+        trf!(
+            "у SHA256SUMS немає суми для {}",
+            "SHA256SUMS has no sum for {}",
+            package.name
+        )
+    })?;
 
     let dir = work_dir(&release.version.to_string())?;
     let result = (|| {
@@ -117,11 +130,12 @@ fn work_dir(version: &str) -> Result<PathBuf, String> {
         match builder.create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(format!("тека {}: {e}", dir.display())),
+            Err(e) => return Err(trf!("тека {}: {e}", "folder {}: {e}", dir.display())),
         }
     }
-    Err(format!(
+    Err(trf!(
         "не вдалося створити тимчасову теку в {}",
+        "could not create a temporary folder in {}",
         base.display()
     ))
 }
@@ -131,10 +145,11 @@ fn get_text(http: &reqwest::blocking::Client, url: &str, max: u64) -> Result<Str
     let resp = http
         .get(url)
         .send()
-        .map_err(|e| format!("немає зв'язку з GitHub ({e})"))?;
+        .map_err(|e| trf!("немає зв'язку з GitHub ({e})", "cannot reach GitHub ({e})"))?;
     if !resp.status().is_success() {
-        return Err(format!(
+        return Err(trf!(
             "GitHub відповів кодом {} на {url}",
+            "GitHub answered with code {} for {url}",
             resp.status().as_u16()
         ));
     }
@@ -143,7 +158,10 @@ fn get_text(http: &reqwest::blocking::Client, url: &str, max: u64) -> Result<Str
         .read_to_string(&mut text)
         .map_err(|e| format!("{url}: {e}"))?;
     if text.len() as u64 > max {
-        return Err(format!("{url}: файл більший за {max} байтів"));
+        return Err(trf!(
+            "{url}: файл більший за {max} байтів",
+            "{url}: the file is larger than {max} bytes"
+        ));
     }
     Ok(text)
 }
@@ -159,10 +177,11 @@ fn download(
     let resp = http
         .get(url)
         .send()
-        .map_err(|e| format!("немає зв'язку з GitHub ({e})"))?;
+        .map_err(|e| trf!("немає зв'язку з GitHub ({e})", "cannot reach GitHub ({e})"))?;
     if !resp.status().is_success() {
-        return Err(format!(
+        return Err(trf!(
             "GitHub відповів кодом {} на завантаження",
+            "GitHub answered with code {} to the download",
             resp.status().as_u16()
         ));
     }
@@ -199,9 +218,11 @@ fn download_checked(
         let name = file
             .file_name()
             .map_or_else(Default::default, |n| n.to_string_lossy());
-        return Err(format!(
+        return Err(trf!(
             "контрольна сума {name} не збігається з SHA256SUMS: файл пошкоджено під час \
-             завантаження або підмінено; нічого не встановлено"
+             завантаження або підмінено; нічого не встановлено",
+            "the checksum of {name} does not match SHA256SUMS: the file was damaged during \
+             download or replaced; nothing was installed"
         ));
     }
     Ok(())
@@ -220,24 +241,30 @@ fn copy_hashing(
     progress.done.store(0, Ordering::Relaxed);
     loop {
         if progress.cancel.load(Ordering::Relaxed) {
-            return Err(CANCELLED.into());
+            return Err(cancelled().into());
         }
         let n = match src.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => n,
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(format!("завантаження перервано ({e})")),
+            Err(e) => {
+                return Err(trf!(
+                    "завантаження перервано ({e})",
+                    "download interrupted ({e})"
+                ));
+            }
         };
         hasher.update(&buf[..n]);
         dst.write_all(&buf[..n])
-            .map_err(|e| format!("запис на диск: {e}"))?;
+            .map_err(|e| trf!("запис на диск: {e}", "writing to disk: {e}"))?;
         progress.done.fetch_add(n as u64, Ordering::Relaxed);
         if last.elapsed() >= PROGRESS_EVERY {
             last = Instant::now();
             on_progress();
         }
     }
-    dst.flush().map_err(|e| format!("запис на диск: {e}"))?;
+    dst.flush()
+        .map_err(|e| trf!("запис на диск: {e}", "writing to disk: {e}"))?;
     on_progress();
     Ok(hex(&hasher.finalize()))
 }
@@ -269,16 +296,21 @@ impl Target {
     /// невідомо, що й куди замінювати.
     #[cfg(all(unix, not(target_os = "macos")))]
     fn current() -> Result<Self, String> {
-        let home = std::env::var_os("HOME").ok_or("невідомий домашній каталог (HOME)")?;
+        let home = std::env::var_os("HOME").ok_or(tr(
+            "невідомий домашній каталог (HOME)",
+            "unknown home folder (HOME)",
+        ))?;
         let app_dir = PathBuf::from(home).join(".local/lib/hikview");
         let exe = std::env::current_exe()
             .and_then(|p| p.canonicalize())
-            .map_err(|e| format!("шлях до програми: {e}"))?;
+            .map_err(|e| trf!("шлях до програми: {e}", "program path: {e}"))?;
         let canonical = app_dir.canonicalize().ok();
         if canonical.is_none() || exe.parent() != canonical.as_deref() {
-            return Err(format!(
+            return Err(trf!(
                 "HikView запущено з {}, а не з {} (встановлення пакетом через install.sh) — \
                  оновіть вручну: завантажте пакет зі сторінки релізу",
+                "HikView is running from {}, not from {} (installed by the package’s install.sh) — \
+                 update by hand: download the package from the release page",
                 exe.display(),
                 app_dir.display()
             ));
@@ -288,13 +320,18 @@ impl Target {
 
     #[cfg(windows)]
     fn current() -> Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("шлях до програми: {e}"))?;
-        let dir = exe.parent().ok_or("невідома тека програми")?.to_path_buf();
+        let exe = std::env::current_exe()
+            .map_err(|e| trf!("шлях до програми: {e}", "program path: {e}"))?;
+        let dir = exe
+            .parent()
+            .ok_or(tr("невідома тека програми", "unknown program folder"))?
+            .to_path_buf();
         // Тека має бути доступна на запис (наприклад, не Program Files без прав адміністратора).
         let probe = dir.join(".hikview-write-test");
         std::fs::write(&probe, b"").map_err(|e| {
-            format!(
+            trf!(
                 "тека {} недоступна на запис ({e}) — оновіть вручну",
+                "folder {} is not writable ({e}) — update by hand",
                 dir.display()
             )
         })?;
@@ -312,7 +349,11 @@ impl Target {
                     .status()
                     .map_err(|e| format!("open: {e}"))?;
                 if !status.success() {
-                    return Err(format!("образ диска {} не відкрився", package.display()));
+                    return Err(trf!(
+                        "образ диска {} не відкрився",
+                        "disk image {} did not open",
+                        package.display()
+                    ));
                 }
                 Ok(Done::Opened)
             }
@@ -324,8 +365,9 @@ impl Target {
                     .output()
                     .map_err(|e| format!("{}: {e}", script.display()))?;
                 if !out.status.success() {
-                    return Err(format!(
+                    return Err(trf!(
                         "install.sh не встановив оновлення: {}",
+                        "install.sh did not install the update: {}",
                         String::from_utf8_lossy(&out.stderr).trim()
                     ));
                 }
@@ -336,7 +378,11 @@ impl Target {
                 let unpacked = unpack(package, work)?;
                 let src = only_dir(&unpacked)?;
                 if !src.join("hikview.exe").is_file() {
-                    return Err("у пакеті немає hikview.exe".into());
+                    return Err(tr(
+                        "у пакеті немає hikview.exe",
+                        "the package has no hikview.exe",
+                    )
+                    .into());
                 }
                 replace_files(&src, dir)?;
                 Ok(Done::Restart(dir.join("hikview.exe")))
@@ -367,8 +413,9 @@ fn unpack(archive: &Path, work: &Path) -> Result<PathBuf, String> {
         .output()
         .map_err(|e| format!("{}: {e}", tar.display()))?;
     if !result.status.success() {
-        return Err(format!(
+        return Err(trf!(
             "архів не розпаковано: {}",
+            "the archive was not unpacked: {}",
             String::from_utf8_lossy(&result.stderr).trim()
         ));
     }
@@ -385,7 +432,11 @@ fn only_dir(unpacked: &Path) -> Result<PathBuf, String> {
         .map(|e| e.path());
     match (dirs.next(), dirs.next()) {
         (Some(d), None) => Ok(d),
-        _ => Err("у пакеті очікувалась одна тека верхнього рівня".into()),
+        _ => Err(tr(
+            "у пакеті очікувалась одна тека верхнього рівня",
+            "the package should have one top-level folder",
+        )
+        .into()),
     }
 }
 
@@ -453,8 +504,9 @@ fn free_old_name(path: &Path) -> Result<PathBuf, String> {
             return Ok(old);
         }
     }
-    Err(format!(
+    Err(trf!(
         "{}: забагато старих копій *.old — перезапустіть HikView і спробуйте ще раз",
+        "{}: too many old *.old copies — restart HikView and try again",
         path.display()
     ))
 }
@@ -529,7 +581,7 @@ mod tests {
         let progress = Progress::default();
         progress.cancel.store(true, Ordering::Relaxed);
         let err = copy_hashing(&[1u8; 10][..], Vec::new(), &progress, || {}).unwrap_err();
-        assert_eq!(err, CANCELLED);
+        assert_eq!(err, cancelled());
     }
 
     /// HTTP-сервер на 127.0.0.1 з однією відповіддю; повертає адресу.

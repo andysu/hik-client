@@ -18,6 +18,7 @@ mod hc_check;
 mod hikconnect_ui;
 mod icons;
 mod install;
+mod locale;
 mod log;
 mod menu;
 mod palette;
@@ -36,8 +37,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use hikview_core::lang::tr;
 use hikview_core::rtsp;
 use hikview_core::time::RecTime;
+use hikview_core::trf;
 use hikview_render::{Rect, grid as grid_cells};
 use hikview_stream::{
     Archive, Control, FrameSlot, NalInput, SourceConfig, SourceEvent, Speed, Step, StreamError,
@@ -361,12 +364,20 @@ fn hikconnect_sync(req: HcRequest) -> HcEvent {
             token,
             match e {
                 E::VerificationRequired => HcFailure::NeedCode(
-                    "Hik-Connect надіслав код підтвердження (SMS або e-mail): введіть його і \
-                 натисніть «Увійти»."
-                        .into(),
+                    tr(
+                        "Hik-Connect надіслав код підтвердження (SMS або e-mail): введіть його і \
+                 натисніть «Увійти».",
+                        "Hik-Connect sent a confirmation code (SMS or e-mail): enter it and \
+                 press “Sign in”.",
+                    )
+                    .into(),
                 ),
                 E::WrongCredentials if !typed => HcFailure::NeedPassword(
-                    "Збережений пароль акаунта не підходить: введіть пароль.".into(),
+                    tr(
+                        "Збережений пароль акаунта не підходить: введіть пароль.",
+                        "The saved account password does not work: enter the password.",
+                    )
+                    .into(),
                 ),
                 E::WrongCredentials => HcFailure::NeedPassword(e.to_string()),
                 e => HcFailure::Other(e.to_string()),
@@ -406,8 +417,8 @@ fn hikconnect_sync(req: HcRequest) -> HcEvent {
     }
     let Some(p) = req.stored_password else {
         let text = match req.store_error {
-            Some(e) => format!("Сховище паролів недоступне ({e}): введіть пароль акаунта."),
-            None => "Сесія закінчилась, пароль акаунта не збережено: введіть пароль.".into(),
+            Some(e) => trf!("Сховище паролів недоступне ({e}): введіть пароль акаунта.", "The password store is unavailable ({e}): enter the account password."),
+            None => tr("Сесія закінчилась, пароль акаунта не збережено: введіть пароль.", "The session has expired and the account password is not saved: enter the password.").into(),
         };
         return HcEvent::Failed(token, HcFailure::NeedPassword(text));
     };
@@ -963,7 +974,10 @@ impl App {
         tracing::info!("{}: запит основного потоку", self.tiles[i].spec.label);
         // Потік воркера не запустився: подій від нього не буде.
         if let Some(State::Failed(e)) = self.tiles[i].main.as_ref().map(|m| m.state.clone()) {
-            self.tiles[i].main_notice = Some(format!("Основний потік недоступний: {e}"));
+            self.tiles[i].main_notice = Some(trf!(
+                "Основний потік недоступний: {e}",
+                "Main stream unavailable: {e}"
+            ));
             self.main_action(i, MainAction::GiveUp);
         }
     }
@@ -999,7 +1013,11 @@ impl App {
             MainAction::ReleaseSub if !self.tiles[i].sub.restartable() => {
                 let t = &mut self.tiles[i];
                 t.main_notice = Some(
-                    "Основний потік недоступний: реєстратор відмовив: немає вільних сесій".into(),
+                    tr(
+                        "Основний потік недоступний: реєстратор відмовив: немає вільних сесій",
+                        "Main stream unavailable: the recorder refused: no free sessions",
+                    )
+                    .into(),
                 );
                 self.main_action(i, MainAction::GiveUp);
             }
@@ -1230,13 +1248,15 @@ impl App {
     fn update_title(&self) {
         let Some(gpu) = &self.gpu else { return };
         if self.devices.is_some() || self.tiles.is_empty() {
-            gpu.window.set_title("HikView — пристрої");
+            gpu.window
+                .set_title(tr("HikView — пристрої", "HikView — devices"));
             return;
         }
         if let Some(a) = &self.archive {
             let pos = a.position().map(clock).unwrap_or_default();
-            gpu.window.set_title(&format!(
+            gpu.window.set_title(&trf!(
                 "HikView — архів · {} · {} {pos}",
+                "HikView — archive · {} · {} {pos}",
                 self.tiles[a.tile].spec.label,
                 a.day_time().isapi().get(..10).unwrap_or_default()
             ));
@@ -1245,17 +1265,17 @@ impl App {
         let t = &self.tiles[self.selected];
         let mut parts = Vec::new();
         if self.tiles.len() > 1 {
-            parts.push(format!("{} плиток", self.tiles.len()));
+            parts.push(trf!("{} плиток", "{} tiles", self.tiles.len()));
         }
         parts.push(t.spec.label.clone());
         let feed = t.shown_feed();
         if t.shown_kind() == Kind::Main {
-            parts.push("основний потік".into());
+            parts.push(tr("основний потік", "main stream").into());
         }
         if let Some(i) = &feed.info {
             parts.push(format!("{}x{} {}", i.width, i.height, i.codec));
-            parts.push(format!("декодування {}", feed.decode_mode()));
-            parts.push(format!("{:.1} к/с", t.fps));
+            parts.push(trf!("декодування {}", "decoding {}", feed.decode_mode()));
+            parts.push(trf!("{:.1} к/с", "{:.1} fps", t.fps));
         }
         gpu.window
             .set_title(&format!("HikView — {}", parts.join(" · ")));
@@ -2316,7 +2336,13 @@ impl App {
                     let _ = proxy.send_event(UserEvent::Search(generation, r));
                 });
             if !started {
-                a.search = Search::Failed("потік пошуку не запустився".into());
+                a.search = Search::Failed(
+                    tr(
+                        "потік пошуку не запустився",
+                        "the search thread did not start",
+                    )
+                    .into(),
+                );
             }
             return started;
         }
@@ -2330,7 +2356,13 @@ impl App {
             let _ = proxy.send_event(UserEvent::Search(generation, r));
         });
         if !started {
-            a.search = Search::Failed("потік пошуку не запустився".into());
+            a.search = Search::Failed(
+                tr(
+                    "потік пошуку не запустився",
+                    "the search thread did not start",
+                )
+                .into(),
+            );
         }
         started
     }
@@ -2436,11 +2468,23 @@ impl App {
             return;
         };
         let Some(image) = t.image.clone() else {
-            self.notify("Стоп-кадр: камера ще не показала кадру".into());
+            self.notify(
+                tr(
+                    "Стоп-кадр: камера ще не показала кадру",
+                    "Snapshot: the camera has not shown a frame yet",
+                )
+                .into(),
+            );
             return;
         };
         let Some(dir) = capture::dir(capture::Kind::Picture) else {
-            self.notify("Стоп-кадр не збережено: не знайдено домашньої теки".into());
+            self.notify(
+                tr(
+                    "Стоп-кадр не збережено: не знайдено домашньої теки",
+                    "Snapshot not saved: home folder not found",
+                )
+                .into(),
+            );
             return;
         };
         let at = image
@@ -2454,7 +2498,7 @@ impl App {
             let saved = hikview_core::panic::catch(|| {
                 hikview_stream::jpeg::encode(&image.frame).and_then(|jpeg| {
                     std::fs::create_dir_all(&dir)
-                        .map_err(|e| format!("тека {}: {e}", dir.display()))?;
+                        .map_err(|e| trf!("тека {}: {e}", "folder {}: {e}", dir.display()))?;
                     let (path, mut file) = capture::create_free(&dir, &name)
                         .map_err(|e| format!("{}: {e}", dir.join(&name).display()))?;
                     if let Err(e) = std::io::Write::write_all(&mut file, &jpeg) {
@@ -2464,10 +2508,10 @@ impl App {
                     Ok(path)
                 })
             })
-            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
+            .unwrap_or_else(|p| Err(trf!("внутрішня помилка: {p}", "internal error: {p}")));
             let text = match saved {
-                Ok(p) => format!("Стоп-кадр збережено: {}", p.display()),
-                Err(e) => format!("Стоп-кадр не збережено: {e}"),
+                Ok(p) => trf!("Стоп-кадр збережено: {}", "Snapshot saved: {}", p.display()),
+                Err(e) => trf!("Стоп-кадр не збережено: {e}", "Snapshot not saved: {e}"),
             };
             tracing::info!("{text}");
             let _ = proxy.send_event(UserEvent::Notice(text));
@@ -2484,29 +2528,65 @@ impl App {
             return;
         };
         if a.relay {
-            self.notify("Через Hik-Connect збереження відео поки немає".into());
+            self.notify(
+                tr(
+                    "Через Hik-Connect збереження відео поки немає",
+                    "Saving video through Hik-Connect is not available yet",
+                )
+                .into(),
+            );
             return;
         }
         let Some(pos) = a.position() else {
-            self.notify("Відео не збережено: позиція відтворення ще невідома".into());
+            self.notify(
+                tr(
+                    "Відео не збережено: позиція відтворення ще невідома",
+                    "Video not saved: the playback position is not known yet",
+                )
+                .into(),
+            );
             return;
         };
         let Search::Done(found) = &a.search else {
-            self.notify("Відео не збережено: список записів ще не отримано".into());
+            self.notify(
+                tr(
+                    "Відео не збережено: список записів ще не отримано",
+                    "Video not saved: the recording list has not been received yet",
+                )
+                .into(),
+            );
             return;
         };
         let Some((file, from, to)) = capture::clip_range(&found.records, &found.files, pos) else {
-            self.notify("Відео не збережено: у цій точці немає файла запису".into());
+            self.notify(
+                tr(
+                    "Відео не збережено: у цій точці немає файла запису",
+                    "Video not saved: there is no recording file at this point",
+                )
+                .into(),
+            );
             return;
         };
         let (uri, file_start) = (file.uri.clone(), file.start);
         let label = self.tiles[a.tile].spec.label.clone();
         let Some(cfg) = self.isapi_config() else {
-            self.notify("Відео не збережено: немає доступу до ISAPI реєстратора".into());
+            self.notify(
+                tr(
+                    "Відео не збережено: немає доступу до ISAPI реєстратора",
+                    "Video not saved: no access to the recorder’s ISAPI",
+                )
+                .into(),
+            );
             return;
         };
         let Some(dir) = capture::dir(capture::Kind::Video) else {
-            self.notify("Відео не збережено: не знайдено домашньої теки".into());
+            self.notify(
+                tr(
+                    "Відео не збережено: не знайдено домашньої теки",
+                    "Video not saved: home folder not found",
+                )
+                .into(),
+            );
             return;
         };
         let name = capture::file_name(
@@ -2542,7 +2622,7 @@ impl App {
                 let saved = hikview_core::panic::catch(
                     || -> Result<(std::path::PathBuf, hikview_stream::clip::ClipInfo), String> {
                         std::fs::create_dir_all(&dir)
-                            .map_err(|e| format!("тека {}: {e}", dir.display()))?;
+                            .map_err(|e| trf!("тека {}: {e}", "folder {}: {e}", dir.display()))?;
                         let client = hikview_isapi::Client::new(cfg).map_err(|e| e.to_string())?;
                         let file = std::fs::File::create(&part)
                             .map_err(|e| format!("{}: {e}", part.display()))?;
@@ -2557,12 +2637,12 @@ impl App {
                                 }
                                 !cancel.load(Relaxed)
                             })
-                            .map_err(|e| format!("завантаження: {e}"))?;
+                            .map_err(|e| trf!("завантаження: {e}", "download: {e}"))?;
                         std::io::Write::flush(&mut out)
                             .map_err(|e| format!("{}: {e}", part.display()))?;
                         drop(out);
                         if cancel.load(Relaxed) {
-                            return Err("скасовано".into());
+                            return Err(tr("скасовано", "cancelled").into());
                         }
                         remuxing.store(true, Relaxed);
                         let _ = proxy.send_event(UserEvent::ClipProgress);
@@ -2577,17 +2657,18 @@ impl App {
                         Ok((path, info))
                     },
                 )
-                .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
+                .unwrap_or_else(|p| Err(trf!("внутрішня помилка: {p}", "internal error: {p}")));
                 let _ = std::fs::remove_file(&part);
                 let text = match saved {
-                    Ok((path, info)) => format!(
+                    Ok((path, info)) => trf!(
                         "Відео збережено ({} с): {}",
+                        "Video saved ({} s): {}",
                         info.duration_ms / 1000,
                         path.display()
                     ),
                     Err(e) => {
                         let _ = std::fs::remove_file(&tmp);
-                        format!("Відео не збережено: {e}")
+                        trf!("Відео не збережено: {e}", "Video not saved: {e}")
                     }
                 };
                 tracing::info!("{text}");
@@ -2598,7 +2679,7 @@ impl App {
                 self.clip = Some(job);
                 self.redraw_window();
             }
-            Err(e) => self.notify(format!("Відео не збережено: {e}")),
+            Err(e) => self.notify(trf!("Відео не збережено: {e}", "Video not saved: {e}")),
         }
     }
 
@@ -2615,7 +2696,13 @@ impl App {
             return;
         };
         if a.relay {
-            self.notify("Через Hik-Connect покрокового перегляду немає".into());
+            self.notify(
+                tr(
+                    "Через Hik-Connect покрокового перегляду немає",
+                    "Frame stepping is not available through Hik-Connect",
+                )
+                .into(),
+            );
             return;
         }
         let Some(source) = a.feed.source() else {
@@ -2864,7 +2951,10 @@ impl App {
             .selected_text(current)
             .show_ui(ui, |ui| {
                 if ui
-                    .selectable_label(self.layout == Layout::Auto, "Авто: усі відмічені")
+                    .selectable_label(
+                        self.layout == Layout::Auto,
+                        tr("Авто: усі відмічені", "Auto: all ticked"),
+                    )
                     .clicked()
                 {
                     actions.push(UiAction::SetLayout(Layout::Auto));
@@ -2880,12 +2970,18 @@ impl App {
                 }
             })
             .response
-            .on_hover_text("Розкладка сітки; камер більше, ніж клітинок, — сторінки");
+            .on_hover_text(tr(
+                "Розкладка сітки; камер більше, ніж клітинок, — сторінки",
+                "Grid layout; with more cameras than cells — pages",
+            ));
         if icons::button(
             ui,
             icons::ph::MAGIC_WAND,
             icons::Tone::Nav,
-            "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
+            tr(
+                "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
+                "Arrange: all ticked cameras on one screen with the largest video area",
+            ),
         )
         .clicked()
         {
@@ -2923,7 +3019,7 @@ impl App {
                                     ui,
                                     icons::ph::HARD_DRIVES,
                                     icons::Tone::Nav,
-                                    "Пристрої: назад до списку",
+                                    tr("Пристрої: назад до списку", "Devices: back to the list"),
                                 )
                                 .clicked()
                             {
@@ -2934,7 +3030,7 @@ impl App {
                                 self.list_open,
                                 icons::ph::VIDEO_CAMERA,
                                 icons::Tone::Nav,
-                                "Список камер (C)",
+                                tr("Список камер (C)", "Camera list (C)"),
                             )
                             .clicked()
                             {
@@ -2956,7 +3052,7 @@ impl App {
                                     } else {
                                         icons::Tone::Nav
                                     },
-                                    "Події (E)",
+                                    tr("Події (E)", "Events (E)"),
                                 )
                                 .clicked()
                                 {
@@ -2971,8 +3067,8 @@ impl App {
                                     self.page > 0,
                                     icons::ph::CARET_LEFT,
                                     icons::Tone::Nav,
-                                    "Попередня сторінка (PageUp)",
-                                    "Це перша сторінка",
+                                    tr("Попередня сторінка (PageUp)", "Previous page (PageUp)"),
+                                    tr("Це перша сторінка", "This is the first page"),
                                 )
                                 .clicked()
                                 {
@@ -2984,8 +3080,8 @@ impl App {
                                     self.page + 1 < pages,
                                     icons::ph::CARET_RIGHT,
                                     icons::Tone::Nav,
-                                    "Наступна сторінка (PageDown)",
-                                    "Це остання сторінка",
+                                    tr("Наступна сторінка (PageDown)", "Next page (PageDown)"),
+                                    tr("Це остання сторінка", "This is the last page"),
                                 )
                                 .clicked()
                                 {
@@ -2999,7 +3095,7 @@ impl App {
                                     self.maximized.is_some(),
                                     icons::ph::CORNERS_OUT,
                                     icons::Tone::Nav,
-                                    "Розгорнути вибрану камеру на все вікно (Enter, подвійний клік)",
+                                    tr("Розгорнути вибрану камеру на все вікно (Enter, подвійний клік)", "Expand the selected camera to the whole window (Enter, double-click)"),
                                 )
                                 .clicked()
                             {
@@ -3010,8 +3106,8 @@ impl App {
                                 can_archive,
                                 icons::ph::CLOCK_COUNTER_CLOCKWISE,
                                 icons::Tone::Media,
-                                "Архів: запис вибраної камери (A)",
-                                "Архів є лише для камер реєстратора чи Hik-Connect",
+                                tr("Архів: запис вибраної камери (A)", "Archive: recordings of the selected camera (A)"),
+                                tr("Архів є лише для камер реєстратора чи Hik-Connect", "Archive is only available for recorder or Hik-Connect cameras"),
                             )
                             .clicked()
                             {
@@ -3021,7 +3117,7 @@ impl App {
                                 ui,
                                 icons::ph::CAMERA,
                                 icons::Tone::Media,
-                                "Знімок: стоп-кадр вибраної камери в JPEG (S)",
+                                tr("Знімок: стоп-кадр вибраної камери в JPEG (S)", "Snapshot: a JPEG still of the selected camera (S)"),
                             )
                             .clicked()
                             {
@@ -3035,7 +3131,7 @@ impl App {
                                 self.info_overlay,
                                 icons::ph::INFO,
                                 icons::Tone::Nav,
-                                "Технічна інформація на плитках (I)",
+                                tr("Технічна інформація на плитках (I)", "Technical info on tiles (I)"),
                             )
                             .clicked()
                             {
@@ -3046,7 +3142,7 @@ impl App {
                                 fullscreen,
                                 icons::ph::ARROWS_OUT,
                                 icons::Tone::Nav,
-                                "Повний екран (F, F11)",
+                                tr("Повний екран (F, F11)", "Full screen (F, F11)"),
                             )
                             .clicked()
                             {
@@ -3096,8 +3192,8 @@ impl App {
                                     has_prev,
                                     icons::ph::CARET_LEFT,
                                     icons::Tone::Nav,
-                                    "Попередня камера (←)",
-                                    "Це перша камера",
+                                    tr("Попередня камера (←)", "Previous camera (←)"),
+                                    tr("Це перша камера", "This is the first camera"),
                                 )
                                 .clicked()
                                 {
@@ -3108,8 +3204,8 @@ impl App {
                                     has_next,
                                     icons::ph::CARET_RIGHT,
                                     icons::Tone::Nav,
-                                    "Наступна камера (→)",
-                                    "Це остання камера",
+                                    tr("Наступна камера (→)", "Next camera (→)"),
+                                    tr("Це остання камера", "This is the last camera"),
                                 )
                                 .clicked()
                                 {
@@ -3119,7 +3215,7 @@ impl App {
                                     ui,
                                     icons::ph::CORNERS_IN,
                                     icons::Tone::Nav,
-                                    "До сітки (Esc)",
+                                    tr("До сітки (Esc)", "Back to grid (Esc)"),
                                 )
                                 .clicked()
                                 {
@@ -3130,7 +3226,10 @@ impl App {
                                     ui,
                                     icons::ph::CORNERS_OUT,
                                     icons::Tone::Nav,
-                                    "Розгорнути на все вікно (Enter, подвійний клік)",
+                                    tr(
+                                        "Розгорнути на все вікно (Enter, подвійний клік)",
+                                        "Expand to the whole window (Enter, double-click)",
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -3141,7 +3240,10 @@ impl App {
                                     ui,
                                     icons::ph::CLOCK_COUNTER_CLOCKWISE,
                                     icons::Tone::Media,
-                                    "Архів: запис цієї камери (A)",
+                                    tr(
+                                        "Архів: запис цієї камери (A)",
+                                        "Archive: recordings of this camera (A)",
+                                    ),
                                 )
                                 .clicked()
                             {
@@ -3152,7 +3254,7 @@ impl App {
                                 self.info_overlay,
                                 icons::ph::INFO,
                                 icons::Tone::Nav,
-                                "Технічна інформація (I)",
+                                tr("Технічна інформація (I)", "Technical info (I)"),
                             )
                             .clicked()
                             {
@@ -3198,16 +3300,16 @@ impl App {
                                 !in_archive,
                                 icons::ph::MAGIC_WAND,
                                 icons::Tone::Nav,
-                                "Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео",
-                                "В архіві сітка не змінюється",
+                                tr("Розмістити: усі відмічені камери на одному екрані з найбільшою площею відео", "Arrange: all ticked cameras on one screen with the largest video area"),
+                                tr("В архіві сітка не змінюється", "The grid does not change in the archive"),
                             )
                             .clicked()
                             {
                                 actions.push(UiAction::SetLayout(Layout::Auto));
                             }
                             ui.label(
-                                egui::RichText::new(format!(
-                                    "показано {} з {}",
+                                egui::RichText::new(trf!(
+                                    "показано {} з {}", "{} of {} shown",
                                     self.view.shown().len(),
                                     self.tiles.len()
                                 ))
@@ -3225,9 +3327,9 @@ impl App {
                                         if ui
                                             .add_enabled(!in_archive, egui::Checkbox::without_text(&mut on))
                                             .on_hover_text(
-                                                "Показувати камеру; без галки потік не запускається",
+                                                tr("Показувати камеру; без галки потік не запускається", "Show the camera; unticked, its stream does not start"),
                                             )
-                                            .on_disabled_hover_text("В архіві галки не змінюються")
+                                            .on_disabled_hover_text(tr("В архіві галки не змінюються", "Ticks do not change in the archive"))
                                             .changed()
                                         {
                                             actions.push(UiAction::SetOn(i, on));
@@ -3238,7 +3340,7 @@ impl App {
                                                 format!("{}. {}", i + 1, t.spec.label),
                                             )
                                             .on_hover_text(
-                                                "Клік — вибрати, подвійний клік — розгорнути",
+                                                tr("Клік — вибрати, подвійний клік — розгорнути", "Click — select, double-click — expand"),
                                             );
                                         if name.double_clicked() {
                                             actions.push(UiAction::Maximize(i));
@@ -3263,7 +3365,7 @@ impl App {
                                                 ui,
                                                 icons::ph::CLOCK_COUNTER_CLOCKWISE,
                                                 icons::Tone::Media,
-                                                "Архів: запис цієї камери",
+                                                tr("Архів: запис цієї камери", "Archive: recordings of this camera"),
                                             )
                                             .clicked()
                                         {
@@ -3315,19 +3417,28 @@ impl App {
                             .filter(|r| r.kind == archive::RowKind::Record)
                             .collect();
                         let header = match &a.search {
-                            Search::Running => "Пошук записів…".to_string(),
-                            Search::Done(_) if rows.is_empty() => "Записів за добу немає".into(),
+                            Search::Running => {
+                                tr("Пошук записів…", "Searching recordings…").to_string()
+                            }
+                            Search::Done(_) if rows.is_empty() => {
+                                tr("Записів за добу немає", "No recordings for the day").into()
+                            }
                             Search::Done(_) => {
                                 let total: i64 = records.iter().map(|r| r.span.len()).sum();
-                                format!(
+                                trf!(
                                     "Записів: {} · {} год {:02} хв",
+                                    "Recordings: {} · {} h {:02} min",
                                     records.len(),
                                     total / 3_600_000,
                                     total / 60_000 % 60
                                 )
                             }
-                            Search::Failed(_) => "Пошук не вдався".into(),
-                            Search::Unavailable => "Список недоступний (без ISAPI)".into(),
+                            Search::Failed(_) => tr("Пошук не вдався", "Search failed").into(),
+                            Search::Unavailable => tr(
+                                "Список недоступний (без ISAPI)",
+                                "List unavailable (no ISAPI)",
+                            )
+                            .into(),
                         };
                         ui.label(egui::RichText::new(header).strong().color(pal.text));
                         ui.add_space(2.0);
@@ -3341,7 +3452,10 @@ impl App {
                                     }
                                     let resp = ui
                                         .selectable_label(current == Some(i), text)
-                                        .on_hover_text("Відтворити з початку");
+                                        .on_hover_text(tr(
+                                            "Відтворити з початку",
+                                            "Play from the start",
+                                        ));
                                     if resp.clicked() {
                                         actions.push(UiAction::Seek(row.span.start));
                                     }
@@ -3666,24 +3780,24 @@ impl App {
                     |area: timeline::Area, icon: &str, tone: Tone, hint: &str, enabled: bool| {
                         icons::put(ui, at(area), enabled, icon, tone, hint).clicked()
                     };
-                if button(l.prev, ph::CARET_LEFT, Tone::Nav, "Доба назад (PageUp)", true) {
+                if button(l.prev, ph::CARET_LEFT, Tone::Nav, tr("Доба назад (PageUp)", "Previous day (PageUp)"), true) {
                     actions.push(UiAction::Day(-1));
                 }
-                if button(l.next, ph::CARET_RIGHT, Tone::Nav, "Доба вперед (PageDown)", !a.today) {
+                if button(l.next, ph::CARET_RIGHT, Tone::Nav, tr("Доба вперед (PageDown)", "Next day (PageDown)"), !a.today) {
                     actions.push(UiAction::Day(1));
                 }
                 if button(
                     l.today,
                     ph::CALENDAR_DOT,
                     Tone::Nav,
-                    "Сьогодні (Home)",
+                    tr("Сьогодні (Home)", "Today (Home)"),
                     !a.today,
                 ) {
                     actions.push(UiAction::Today);
                 }
                 let (zoom_icon, zoom_hint) = match a.zoom {
-                    timeline::Zoom::Day => (ph::MAGNIFYING_GLASS_PLUS, "Масштаб: година (Z); зараз — доба"),
-                    timeline::Zoom::Hour => (ph::MAGNIFYING_GLASS_MINUS, "Масштаб: доба (Z); зараз — година"),
+                    timeline::Zoom::Day => (ph::MAGNIFYING_GLASS_PLUS, tr("Масштаб: година (Z); зараз — доба", "Scale: hour (Z); now — day")),
+                    timeline::Zoom::Hour => (ph::MAGNIFYING_GLASS_MINUS, tr("Масштаб: доба (Z); зараз — година", "Scale: day (Z); now — hour")),
                 };
                 if button(l.zoom, zoom_icon, Tone::Nav, zoom_hint, true) {
                     actions.push(UiAction::Zoom);
@@ -3700,7 +3814,7 @@ impl App {
                         l.cam_prev,
                         ph::ARROW_CIRCLE_LEFT,
                         Tone::Nav,
-                        "Попередня камера, той самий час (цифри 1–9 — камера за номером)",
+                        tr("Попередня камера, той самий час (цифри 1–9 — камера за номером)", "Previous camera, same time (digits 1–9 — camera by number)"),
                         many,
                     ) {
                         actions.push(UiAction::ArchiveCamera(-1));
@@ -3709,12 +3823,12 @@ impl App {
                         l.cam_next,
                         ph::ARROW_CIRCLE_RIGHT,
                         Tone::Nav,
-                        "Наступна камера, той самий час",
+                        tr("Наступна камера, той самий час", "Next camera, same time"),
                         many,
                     ) {
                         actions.push(UiAction::ArchiveCamera(1));
                     }
-                    if button(l.live, ph::BROADCAST, Tone::Nav, "Наживо: вийти з архіву (Esc)", true) {
+                    if button(l.live, ph::BROADCAST, Tone::Nav, tr("Наживо: вийти з архіву (Esc)", "Live: leave the archive (Esc)"), true) {
                         actions.push(UiAction::ExitArchive);
                     }
                     // Перейти до часу: `ГГ:ХХ[:СС]` і Enter.
@@ -3722,12 +3836,12 @@ impl App {
                     let mut text: String = ui.ctx().data(|d| d.get_temp(id)).unwrap_or_default();
                     let bad = !text.trim().is_empty() && timeline::parse_clock(&text).is_none();
                     let edit = egui::TextEdit::singleline(&mut text)
-                        .hint_text("ГГ:ХХ")
+                        .hint_text(tr("ГГ:ХХ", "HH:MM"))
                         .char_limit(8)
                         .text_color(if bad { pal.warn } else { pal.text });
                     let resp = ui
                         .put(at(l.goto).shrink2(egui::vec2(0.0, 2.0)), edit)
-                        .on_hover_text("Перейти до часу цієї доби: ГГ:ХХ або ГГ:ХХ:СС, Enter");
+                        .on_hover_text(tr("Перейти до часу цієї доби: ГГ:ХХ або ГГ:ХХ:СС, Enter", "Go to a time of this day: HH:MM or HH:MM:SS, Enter"));
                     if resp.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter))
                         && let Some(ms) = timeline::parse_clock(&text)
@@ -3752,13 +3866,13 @@ impl App {
                                 actions.push(UiAction::Jump(delta));
                             }
                         };
-                        jump(ui, ph::CARET_DOUBLE_LEFT, "Назад на 1 хв (Shift+←)", -60_000, actions);
-                        jump(ui, ph::CLOCK_COUNTER_CLOCKWISE, "Назад на 10 с (←)", -10_000, actions);
+                        jump(ui, ph::CARET_DOUBLE_LEFT, tr("Назад на 1 хв (Shift+←)", "Back 1 min (Shift+←)"), -60_000, actions);
+                        jump(ui, ph::CLOCK_COUNTER_CLOCKWISE, tr("Назад на 10 с (←)", "Back 10 s (←)"), -10_000, actions);
                         let paused = a.paused || a.pending_pause;
                         let (icon, tone, hint) = if paused {
-                            (ph::PLAY, Tone::Go, "Відтворити (пробіл)")
+                            (ph::PLAY, Tone::Go, tr("Відтворити (пробіл)", "Play (Space)"))
                         } else {
-                            (ph::PAUSE, Tone::Hold, "Пауза (пробіл)")
+                            (ph::PAUSE, Tone::Hold, tr("Пауза (пробіл)", "Pause (Space)"))
                         };
                         if icons::button_enabled(
                             ui,
@@ -3766,20 +3880,20 @@ impl App {
                             icon,
                             tone,
                             hint,
-                            "Зачекайте: виконується крок",
+                            tr("Зачекайте: виконується крок", "Please wait: a step is running"),
                         )
                         .clicked()
                         {
                             actions.push(UiAction::ArchivePause);
                         }
-                        jump(ui, ph::CLOCK_CLOCKWISE, "Вперед на 10 с (→)", 10_000, actions);
-                        jump(ui, ph::CARET_DOUBLE_RIGHT, "Вперед на 1 хв (Shift+→)", 60_000, actions);
+                        jump(ui, ph::CLOCK_CLOCKWISE, tr("Вперед на 10 с (→)", "Forward 10 s (→)"), 10_000, actions);
+                        jump(ui, ph::CARET_DOUBLE_RIGHT, tr("Вперед на 1 хв (Shift+→)", "Forward 1 min (Shift+→)"), 60_000, actions);
                         ui.add_space(8.0);
                         for (icon, hint, step) in [
-                            (ph::REWIND, "Назад на 10 с, пауза (Shift+,)", Step::KeyBack),
-                            (ph::CARET_LINE_LEFT, "Назад на 1 с, пауза (,)", Step::FrameBack),
-                            (ph::CARET_LINE_RIGHT, "Кадр вперед (.)", Step::FrameForward),
-                            (ph::SKIP_FORWARD, "Наступний ключовий кадр (Shift+.)", Step::KeyForward),
+                            (ph::REWIND, tr("Назад на 10 с, пауза (Shift+,)", "Back 10 s, pause (Shift+,)"), Step::KeyBack),
+                            (ph::CARET_LINE_LEFT, tr("Назад на 1 с, пауза (,)", "Back 1 s, pause (,)"), Step::FrameBack),
+                            (ph::CARET_LINE_RIGHT, tr("Кадр вперед (.)", "Next frame (.)"), Step::FrameForward),
+                            (ph::SKIP_FORWARD, tr("Наступний ключовий кадр (Shift+.)", "Next keyframe (Shift+.)"), Step::KeyForward),
                         ] {
                             if icons::button_enabled(
                                 ui,
@@ -3788,11 +3902,11 @@ impl App {
                                 Tone::Nav,
                                 hint,
                                 if a.relay {
-                                    "Через Hik-Connect покрокового перегляду немає"
+                                    tr("Через Hik-Connect покрокового перегляду немає", "Frame stepping is not available through Hik-Connect")
                                 } else if stepping {
-                                    "Зачекайте: виконується крок"
+                                    tr("Зачекайте: виконується крок", "Please wait: a step is running")
                                 } else {
-                                    "Доступно, коли йде відтворення чи пауза"
+                                    tr("Доступно, коли йде відтворення чи пауза", "Available while playing or paused")
                                 },
                             )
                             .clicked()
@@ -3808,11 +3922,11 @@ impl App {
                             ph::GAUGE,
                             Tone::Nav,
                             if half {
-                                "Швидкість x0,5; натисніть — x1 (])"
+                                tr("Швидкість x0,5; натисніть — x1 (])", "Speed x0.5; press for x1 (])")
                             } else {
-                                "Повільно: x0,5 ([)"
+                                tr("Повільно: x0,5 ([)", "Slow: x0.5 ([)")
                             },
-                            "Через Hik-Connect — лише x1",
+                            tr("Через Hik-Connect — лише x1", "Through Hik-Connect — x1 only"),
                         )
                         .clicked()
                         {
@@ -3828,13 +3942,13 @@ impl App {
                             a.list_open,
                             ph::LIST_BULLETS,
                             Tone::Media,
-                            "Записи за добу (L)",
+                            tr("Записи за добу (L)", "Recordings for the day (L)"),
                         )
                         .clicked()
                         {
                             actions.push(UiAction::ToggleRecords);
                         }
-                        if icons::button(ui, ph::CAMERA, Tone::Media, "Знімок: стоп-кадр у JPEG (S)")
+                        if icons::button(ui, ph::CAMERA, Tone::Media, tr("Знімок: стоп-кадр у JPEG (S)", "Snapshot: a JPEG still (S)"))
                             .clicked()
                         {
                             actions.push(UiAction::Snapshot);
@@ -3843,10 +3957,10 @@ impl App {
                             Some(job) => {
                                 use std::sync::atomic::Ordering::Relaxed;
                                 let text = if job.remuxing.load(Relaxed) {
-                                    "Відео: запис MP4…".to_string()
+                                    tr("Відео: запис MP4…", "Video: writing MP4…").to_string()
                                 } else {
-                                    format!(
-                                        "Відео: завантаження {:.1} МБ",
+                                    trf!(
+                                        "Відео: завантаження {:.1} МБ", "Video: downloading {:.1} MB",
                                         job.bytes.load(Relaxed) as f64 / 1_048_576.0
                                     )
                                 };
@@ -3855,7 +3969,7 @@ impl App {
                                     ui,
                                     ph::X,
                                     Tone::Nav,
-                                    "Скасувати збереження відео",
+                                    tr("Скасувати збереження відео", "Cancel saving the video"),
                                 )
                                 .clicked()
                                 {
@@ -3868,8 +3982,8 @@ impl App {
                                     !a.relay,
                                     ph::FILM_STRIP,
                                     Tone::Media,
-                                    "Зберегти відео: фрагмент до 3 хв — цілком, довший — 3 хв навколо позиції",
-                                    "Через Hik-Connect збереження відео поки немає",
+                                    tr("Зберегти відео: фрагмент до 3 хв — цілком, довший — 3 хв навколо позиції", "Save video: a recording up to 3 min in full; for a longer one, 3 min around the position"),
+                                    tr("Через Hik-Connect збереження відео поки немає", "Saving video through Hik-Connect is not available yet"),
                                 )
                                 .clicked()
                                 {
@@ -3899,10 +4013,10 @@ impl App {
                     parts.push("x0.5".into());
                 }
                 if a.relay {
-                    parts.push("Hik-Connect, лише x1".into());
+                    parts.push(tr("Hik-Connect, лише x1", "Hik-Connect, x1 only").into());
                 }
                 if a.paused || a.pending_pause {
-                    parts.push("пауза".into());
+                    parts.push(tr("пауза", "paused").into());
                 }
                 parts.push(a.search_text());
                 let status = at(l.status);
@@ -3924,7 +4038,7 @@ impl App {
                     },
                 );
                 if stepping {
-                    job.append(" (крок…)", 0.0, format(pal.muted));
+                    job.append(tr(" (крок…)", " (step…)"), 0.0, format(pal.muted));
                 }
                 job.append(&format!(" · {}", parts.join(" · ")), 0.0, format(white));
                 job.wrap = egui::text::TextWrapping::truncate_at_width(status.width().max(1.0));
@@ -4069,7 +4183,7 @@ impl App {
                 }
                 let hint = at(l.hint);
                 let mut job = egui::text::LayoutJob::simple_singleline(
-                    "Пробіл — пауза · , — назад 1 с (Shift — 10 с) · . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · 1–9, C — камера · S — знімок · PageUp/PageDown — доба · Z — масштаб · L — записи · Esc — живе відео".into(),
+                    tr("Пробіл — пауза · , — назад 1 с (Shift — 10 с) · . — кадр (Shift — ключовий) · ←/→ — 10 с (Shift — 1 хв) · [ ] — швидкість · 1–9, C — камера · S — знімок · PageUp/PageDown — доба · Z — масштаб · L — записи · Esc — живе відео", "Space — pause · , — back 1 s (Shift — 10 s) · . — frame (Shift — keyframe) · ←/→ — 10 s (Shift — 1 min) · [ ] — speed · 1–9, C — camera · S — snapshot · PageUp/PageDown — day · Z — scale · L — recordings · Esc — live video").into(),
                     small,
                     pal.muted,
                 );
@@ -4095,16 +4209,17 @@ fn clock_ms(ms: i64) -> String {
 fn info_text(t: &Tile) -> String {
     let feed = t.shown_feed();
     let stream = match t.shown_kind() {
-        Kind::Main => "основний потік",
-        Kind::Sub if t.main.is_some() => "субпотік",
-        Kind::Sub => "потік",
+        Kind::Main => tr("основний потік", "main stream"),
+        Kind::Sub if t.main.is_some() => tr("субпотік", "sub stream"),
+        Kind::Sub => tr("потік", "stream"),
     };
     let format = feed.info.as_ref().map_or_else(
-        || "формат невідомий".to_string(),
+        || tr("формат невідомий", "format unknown").to_string(),
         |i| format!("{}x{} {}", i.width, i.height, i.codec),
     );
-    format!(
+    trf!(
         "{stream}: {format}\n{:.1} к/с · {:.0} кбіт/с\nдекодування {}\nвідкинуто кадрів {}",
+        "{stream}: {format}\n{:.1} fps · {:.0} kbit/s\ndecoding {}\ndropped frames {}",
         t.fps,
         t.kbps,
         feed.decode_mode(),
@@ -4244,14 +4359,14 @@ impl App {
             } => match screen.store(device, is_new) {
                 Ok(d) => {
                     screen.saved();
-                    screen.set_status(format!("Збережено «{}»", d.name), false);
+                    screen.set_status(trf!("Збережено «{}»", "Saved “{}”", d.name), false);
                     if password.is_some() || verify != devices_ui::VerifyChange::Keep {
                         self.secret_job(move |passwords, proxy| {
                             if let Some(p) = password {
                                 let saved = passwords.save(&d.id, &p);
                                 let _ =
                                     proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
-                                        what: "Пароль",
+                                        what: tr("Пароль", "Password"),
                                         saved,
                                         name: d.name.clone(),
                                     }));
@@ -4264,7 +4379,7 @@ impl App {
                                     let _ = proxy.send_event(UserEvent::Devices(
                                         DevEvent::SecretSaved {
                                             saved,
-                                            what: "Код перевірки",
+                                            what: tr("Код перевірки", "Verification code"),
                                             name: d.name,
                                         },
                                     ));
@@ -4274,7 +4389,11 @@ impl App {
                                     let _ = proxy.send_event(UserEvent::Devices(
                                         DevEvent::SecretRemoved {
                                             result,
-                                            name: format!("{}: код перевірки", d.name),
+                                            name: trf!(
+                                                "{}: код перевірки",
+                                                "{}: verification code",
+                                                d.name
+                                            ),
                                         },
                                     ));
                                 }
@@ -4288,7 +4407,7 @@ impl App {
                 Ok(d) => {
                     let list = &screen.list;
                     self.ui_state.retain_devices(|id| list.get(id).is_some());
-                    screen.set_status(format!("Видалено «{}»", d.name), false);
+                    screen.set_status(trf!("Видалено «{}»", "Removed “{}”", d.name), false);
                     self.secret_job(move |passwords, proxy| {
                         let result =
                             secrets::remove_device(passwords, &d.id).map_err(|e| e.to_string());
@@ -4298,7 +4417,7 @@ impl App {
                         }));
                     });
                 }
-                Err(m) => screen.set_status(format!("Не видалено: {m}"), true),
+                Err(m) => screen.set_status(trf!("Не видалено: {m}", "Not removed: {m}"), true),
             },
             devices_ui::Action::HikConnect(a) => self.hikconnect_action(a),
             devices_ui::Action::Check {
@@ -4336,9 +4455,11 @@ impl App {
                     std::thread::spawn(move || {
                         let result = hikview_core::panic::catch(|| match password {
                             Some(p) => check_with_fallback(&device, &p, timeout),
-                            None => Err("введіть пароль".into()),
+                            None => Err(tr("введіть пароль", "enter the password").into()),
                         })
-                        .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
+                        .unwrap_or_else(|p| {
+                            Err(trf!("внутрішня помилка: {p}", "internal error: {p}"))
+                        });
                         let _ = proxy.send_event(UserEvent::Devices(DevEvent::Checked {
                             token,
                             id: stored,
@@ -4383,12 +4504,22 @@ impl App {
         let (Some(account), Some(serial)) = (account, device.serial.clone()) else {
             screen.opening = None;
             let why = if screen.list.hikconnect.is_none() {
-                "акаунт Hik-Connect не додано: увійдіть у вікні «Додати з Hik-Connect»"
+                tr(
+                    "акаунт Hik-Connect не додано: увійдіть у вікні «Додати з Hik-Connect»",
+                    "no Hik-Connect account added: sign in using the “Add devices from Hik-Connect” window",
+                )
             } else {
-                "немає серійного номера: додайте пристрій заново через «Додати з Hik-Connect»"
+                tr(
+                    "немає серійного номера: додайте пристрій заново через «Додати з Hik-Connect»",
+                    "no serial number: add the device again through “Add devices from Hik-Connect”",
+                )
             };
             let text = match address {
-                Some(a) => format!("«{}» не відповідає за адресою: {a}; {why}", device.name),
+                Some(a) => trf!(
+                    "«{}» не відповідає за адресою: {a}; {why}",
+                    "“{}” does not answer at its address: {a}; {why}",
+                    device.name
+                ),
                 None => format!("«{}»: {why}", device.name),
             };
             screen.set_status(text, true);
@@ -4449,7 +4580,7 @@ impl App {
                 })
                 .unwrap_or_else(|p| DevEvent::RelayFailed {
                     id: failed_id,
-                    message: format!("внутрішня помилка: {p}"),
+                    message: trf!("внутрішня помилка: {p}", "internal error: {p}"),
                     address: None,
                     session: None,
                 });
@@ -4471,9 +4602,13 @@ impl App {
                 .proxy
                 .send_event(UserEvent::Devices(DevEvent::RelayChecked {
                     token,
-                    result: Err("акаунт Hik-Connect не додано: увійдіть у вікні «Додати з \
-                                 Hik-Connect»"
-                        .into()),
+                    result: Err(tr(
+                        "акаунт Hik-Connect не додано: увійдіть у вікні «Додати з \
+                                 Hik-Connect»",
+                        "no Hik-Connect account added: sign in using the “Add devices from \
+                                 Hik-Connect” window",
+                    )
+                    .into()),
                     session: None,
                 }));
             return;
@@ -4521,7 +4656,10 @@ impl App {
                             out.result,
                             out.session.map(|s| (name.clone(), s.to_secret(&name))),
                         ),
-                        Err(p) => (Err(format!("внутрішня помилка: {p}")), None),
+                        Err(p) => (
+                            Err(trf!("внутрішня помилка: {p}", "internal error: {p}")),
+                            None,
+                        ),
                     };
                 let _ = proxy.send_event(UserEvent::Devices(DevEvent::RelayChecked {
                     token,
@@ -4555,7 +4693,9 @@ impl App {
                     .is_some_and(|a| a.account.eq_ignore_ascii_case(&account));
                 if password.is_none() && !same {
                     if let Some(w) = screen.hikconnect.as_mut().filter(|w| w.waits_for(token)) {
-                        w.failed(HcFailure::NeedPassword("Введіть пароль акаунта.".into()));
+                        w.failed(HcFailure::NeedPassword(
+                            tr("Введіть пароль акаунта.", "Enter the account password.").into(),
+                        ));
                     }
                     return;
                 }
@@ -4595,8 +4735,9 @@ impl App {
                             .unwrap_or_else(|p| {
                                 HcEvent::Failed(
                                     token,
-                                    hikconnect_ui::HcFailure::Other(format!(
-                                        "внутрішня помилка: {p}"
+                                    hikconnect_ui::HcFailure::Other(trf!(
+                                        "внутрішня помилка: {p}",
+                                        "internal error: {p}"
                                     )),
                                 )
                             });
@@ -4619,11 +4760,12 @@ impl App {
                     screen.update_list(|l| hikview_hikconnect::sync::apply(l, &cloud, &refs));
                 let note = match &result {
                     Ok(r) => (
-                        hikconnect_ui::report_text(r, &screen.list)
-                            .unwrap_or_else(|| "Нічого не додано.".into()),
+                        hikconnect_ui::report_text(r, &screen.list).unwrap_or_else(|| {
+                            tr("Нічого не додано.", "Nothing was added.").into()
+                        }),
                         false,
                     ),
-                    Err(m) => (format!("Не додано: {m}"), true),
+                    Err(m) => (trf!("Не додано: {m}", "Not added: {m}"), true),
                 };
                 // Коди перевірки — у сховище за ідентифікатором доданого пристрою.
                 let codes: Vec<(String, String, String)> = chosen
@@ -4641,7 +4783,7 @@ impl App {
                         for (id, name, code) in codes {
                             let saved = passwords.save(&secrets::verify_code_key(&id), &code);
                             let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
-                                what: "Код перевірки",
+                                what: tr("Код перевірки", "Verification code"),
                                 name,
                                 saved,
                             }));
@@ -4662,7 +4804,13 @@ impl App {
                 if let Some(w) = &mut screen.hikconnect {
                     w.forgotten(&code);
                     if let Err(m) = result {
-                        w.set_note(format!("Акаунт не прибрано з файлу: {m}"), true);
+                        w.set_note(
+                            trf!(
+                                "Акаунт не прибрано з файлу: {m}",
+                                "The account was not removed from the file: {m}"
+                            ),
+                            true,
+                        );
                     }
                 }
             }
@@ -4713,7 +4861,13 @@ impl App {
                 });
                 let (note, error) = match &result {
                     Ok(r) => (hikconnect_ui::report_text(r, &screen.list), None),
-                    Err(m) => (None, Some(format!("Акаунт не записано у файл: {m}"))),
+                    Err(m) => (
+                        None,
+                        Some(trf!(
+                            "Акаунт не записано у файл: {m}",
+                            "The account was not written to the file: {m}"
+                        )),
+                    ),
                 };
                 let written = error.is_none();
                 if let Some(w) = &mut screen.hikconnect {
@@ -4734,9 +4888,9 @@ impl App {
                         Some((p, true)) => {
                             let saved = passwords.save(secrets::HIKCONNECT_PASSWORD, &p);
                             let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
-                                what: "Пароль",
+                                what: tr("Пароль", "Password"),
                                 saved,
-                                name: "акаунт Hik-Connect".into(),
+                                name: tr("акаунт Hik-Connect", "Hik-Connect account").into(),
                             }));
                         }
                         Some((p, false)) => {
@@ -4790,13 +4944,17 @@ impl App {
                     secrets::Lookup::Missing => {
                         return send(DevEvent::NeedPassword {
                             id,
-                            reason: "Пароль ще не збережено.".into(),
+                            reason: tr("Пароль ще не збережено.", "The password is not saved yet.")
+                                .into(),
                         });
                     }
                     secrets::Lookup::Unavailable(e) => {
                         return send(DevEvent::NeedPassword {
                             id,
-                            reason: format!("{e}. Пароль діятиме до закриття застосунку."),
+                            reason: trf!(
+                                "{e}. Пароль діятиме до закриття застосунку.",
+                                "{e}. The password will work until the program closes."
+                            ),
                         });
                     }
                 },
@@ -4815,7 +4973,10 @@ impl App {
                                 DevEvent::Unreachable { id, message: m2 } => {
                                     DevEvent::Unreachable {
                                         id,
-                                        message: format!("{message}; запасна адреса: {m2}"),
+                                        message: trf!(
+                                            "{message}; запасна адреса: {m2}",
+                                            "{message}; fallback address: {m2}"
+                                        ),
                                     }
                                 }
                                 other => other,
@@ -4826,7 +4987,7 @@ impl App {
                 })
                 .unwrap_or_else(|p| DevEvent::Unreachable {
                     id: failed_id,
-                    message: format!("внутрішня помилка: {p}"),
+                    message: trf!("внутрішня помилка: {p}", "internal error: {p}"),
                 });
                 let _ = proxy.send_event(UserEvent::Devices(event));
             });
@@ -4839,7 +5000,7 @@ fn query_device(id: String, mut args: Args, password: String, remember: Remember
     match recorder::query(&mut args, Some(&password)) {
         Err(hikview_isapi::IsapiError::Unauthorized) => DevEvent::NeedPassword {
             id,
-            reason: "Невірний логін або пароль.".into(),
+            reason: tr("Невірний логін або пароль.", "Wrong login or password.").into(),
         },
         // Хост недоступний: сітка з каналом 1 нічого б не показала.
         Err(
@@ -4895,7 +5056,7 @@ impl App {
                         self.secret_job(move |passwords, proxy| {
                             let saved = passwords.save(&pid, &pw);
                             let _ = proxy.send_event(UserEvent::Devices(DevEvent::SecretSaved {
-                                what: "Пароль",
+                                what: tr("Пароль", "Password"),
                                 saved,
                                 name: n,
                             }));
@@ -4949,7 +5110,13 @@ impl App {
                 }
                 screen.opening = None;
                 let name = device.map(|d| d.name.clone()).unwrap_or(id);
-                screen.set_status(format!("«{name}» не відповідає: {message}"), true);
+                screen.set_status(
+                    trf!(
+                        "«{name}» не відповідає: {message}",
+                        "“{name}” does not answer: {message}"
+                    ),
+                    true,
+                );
             }
             DevEvent::OpenedRelay {
                 id,
@@ -4975,7 +5142,10 @@ impl App {
                     .unwrap_or_default();
                 if channels.is_empty() {
                     screen.set_status(
-                        format!("«{name}»: у Hik-Connect немає каналів цього пристрою"),
+                        trf!(
+                            "«{name}»: у Hik-Connect немає каналів цього пристрою",
+                            "“{name}”: Hik-Connect has no channels for this device"
+                        ),
                         true,
                     );
                     return;
@@ -5028,10 +5198,14 @@ impl App {
                     screen.opening = None;
                     let name = screen.list.get(&id).map(|d| d.name.clone()).unwrap_or(id);
                     let text = match address {
-                        Some(a) => format!(
-                            "«{name}» не відкрито: за адресою — {a}; через Hik-Connect — {message}"
+                        Some(a) => trf!(
+                            "«{name}» не відкрито: за адресою — {a}; через Hik-Connect — {message}",
+                            "“{name}” not opened: by address — {a}; through Hik-Connect — {message}"
                         ),
-                        None => format!("«{name}» не відкрито через Hik-Connect: {message}"),
+                        None => trf!(
+                            "«{name}» не відкрито через Hik-Connect: {message}",
+                            "“{name}” not opened through Hik-Connect: {message}"
+                        ),
                     };
                     screen.set_status(text, true);
                 }
@@ -5057,8 +5231,9 @@ impl App {
             DevEvent::SecretSaved { what, name, saved } => {
                 let text = match saved {
                     secrets::Saved::Stored => None,
-                    secrets::Saved::SessionOnly(e) => Some(format!(
-                        "{what} «{name}» не збережено ({e}); він діятиме до закриття застосунку"
+                    secrets::Saved::SessionOnly(e) => Some(trf!(
+                        "{what} «{name}» не збережено ({e}); він діятиме до закриття застосунку",
+                        "{what} for “{name}” not saved ({e}); it will work until the program closes"
                     )),
                 };
                 if let Some(text) = text {
@@ -5072,7 +5247,13 @@ impl App {
                 if let Err(e) = result
                     && let Some(s) = self.devices.as_mut().or(self.devices_hidden.as_mut())
                 {
-                    s.set_status(format!("«{name}»: секрет лишився в сховищі: {e}"), true);
+                    s.set_status(
+                        trf!(
+                            "«{name}»: секрет лишився в сховищі: {e}",
+                            "“{name}”: the secret stayed in the store: {e}"
+                        ),
+                        true,
+                    );
                 }
             }
         }
@@ -5284,10 +5465,12 @@ impl App {
                         }));
                         if self.journal.episodes.is_empty() {
                             ui.label(
-                                egui::RichText::new(
+                                egui::RichText::new(tr(
                                     "Подій поки немає. Рух надходить, якщо в реєстраторі для \
                                      нього ввімкнено «Сповістити центр спостереження».",
-                                )
+                                    "No events yet. Motion arrives if the recorder has \
+                                     “Notify Surveillance Center” enabled for it.",
+                                ))
                                 .color(pal.muted),
                             );
                             return;
@@ -5300,15 +5483,20 @@ impl App {
                                     let tile = e.channel.and_then(tile_of);
                                     let camera = match (tile, e.channel) {
                                         (Some(i), _) => self.tiles[i].spec.label.clone(),
-                                        (None, Some(c)) => format!("Канал {c}"),
-                                        (None, None) => "Реєстратор".into(),
+                                        (None, Some(c)) => trf!("Канал {c}", "Channel {c}"),
+                                        (None, None) => tr("Реєстратор", "Recorder").into(),
                                     };
                                     let active = e.active(now);
                                     let secs = e.duration().as_secs();
                                     let length = if secs >= 60 {
-                                        format!("{} хв {:02} с", secs / 60, secs % 60)
+                                        trf!(
+                                            "{} хв {:02} с",
+                                            "{} min {:02} s",
+                                            secs / 60,
+                                            secs % 60
+                                        )
                                     } else {
-                                        format!("{secs} с")
+                                        trf!("{secs} с", "{secs} s")
                                     };
                                     let text = format!(
                                         "{}{:02}:{:02}:{:02}  {}  {}  {}",
@@ -5327,7 +5515,10 @@ impl App {
                                                 ui,
                                                 icons::ph::CORNERS_OUT,
                                                 icons::Tone::Nav,
-                                                "Камера наживо на все вікно",
+                                                tr(
+                                                    "Камера наживо на все вікно",
+                                                    "Live camera in the whole window",
+                                                ),
                                             )
                                             .clicked()
                                         {
@@ -5345,7 +5536,10 @@ impl App {
                                             egui::Button::selectable(false, rich),
                                         );
                                         let resp = if can {
-                                            resp.on_hover_text("Архів камери з моменту події")
+                                            resp.on_hover_text(tr(
+                                                "Архів камери з моменту події",
+                                                "Camera archive from the event time",
+                                            ))
                                         } else {
                                             resp
                                         };
@@ -5433,6 +5627,9 @@ impl App {
             update_auto: self
                 .devices_mode
                 .then_some(self.ui_state.update_check == ui_state::UpdateCheck::Auto),
+            // Як і галка оновлень — лише з екраном пристроїв: лише там зберігається `ui.toml`.
+            language: self.devices_mode.then_some(self.ui_state.language),
+            lang_running: hikview_core::lang::current(),
         }
     }
 
@@ -5448,9 +5645,28 @@ impl App {
                 self.ui_state.graphics = g;
                 self.save_ui_state();
                 self.notify(if g == self.graphics {
-                    "Графіка: як зараз".into()
+                    tr("Графіка: як зараз", "Graphics: unchanged").into()
                 } else {
-                    format!("Графіка «{}» — після перезапуску HikView", g.label())
+                    trf!(
+                        "Графіка «{}» — після перезапуску HikView",
+                        "Graphics “{}” — after restarting HikView",
+                        g.label()
+                    )
+                });
+            }
+            menu::MenuAction::SetLanguage(l) => {
+                self.ui_state.language = l;
+                self.save_ui_state();
+                let next = l.resolve(locale::system_language().as_deref());
+                self.notify(if next == hikview_core::lang::current() {
+                    tr("Мова: як зараз", "Language: unchanged").into()
+                } else {
+                    // Повідомлення — мовою, яка буде після перезапуску.
+                    match next {
+                        hikview_core::lang::Lang::Uk => "Українська — після перезапуску HikView",
+                        hikview_core::lang::Lang::En => "English — after restarting HikView",
+                    }
+                    .into()
                 });
             }
             menu::MenuAction::Diagnose => {
@@ -5462,7 +5678,13 @@ impl App {
                 let text = diagnose::text(gpu);
                 tracing::info!("діагностика:\n{text}");
                 self.egui.copy_text(text);
-                self.notify("Діагностику скопійовано в буфер обміну".into());
+                self.notify(
+                    tr(
+                        "Діагностику скопійовано в буфер обміну",
+                        "Diagnostics copied to the clipboard",
+                    )
+                    .into(),
+                );
             }
             menu::MenuAction::CheckUpdates => self.check_updates(true),
             menu::MenuAction::SetUpdateAuto(on) => {
@@ -5473,9 +5695,17 @@ impl App {
                 };
                 self.save_ui_state();
                 self.notify(if on {
-                    "Оновлення перевірятимуться раз на добу під час запуску".into()
+                    tr(
+                        "Оновлення перевірятимуться раз на добу під час запуску",
+                        "Updates will be checked once a day at startup",
+                    )
+                    .into()
                 } else {
-                    "Автоматичну перевірку оновлень вимкнено".into()
+                    tr(
+                        "Автоматичну перевірку оновлень вимкнено",
+                        "Automatic update check is off",
+                    )
+                    .into()
                 });
             }
             menu::MenuAction::About => {
@@ -5634,7 +5864,13 @@ impl App {
             // Перевірка під час запуску ще йде: її результат показати як для меню.
             if manual {
                 *wanted = true;
-                self.notify("Перевірка оновлень уже йде".into());
+                self.notify(
+                    tr(
+                        "Перевірка оновлень уже йде",
+                        "An update check is already running",
+                    )
+                    .into(),
+                );
             }
             return;
         }
@@ -5643,12 +5879,13 @@ impl App {
         self.save_ui_state();
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let outcome = hikview_core::panic::catch(update::check)
-                .unwrap_or_else(|p| update::Outcome::Failed(format!("внутрішня помилка: {p}")));
+            let outcome = hikview_core::panic::catch(update::check).unwrap_or_else(|p| {
+                update::Outcome::Failed(trf!("внутрішня помилка: {p}", "internal error: {p}"))
+            });
             let _ = proxy.send_event(UserEvent::Update(manual, outcome));
         });
         if manual {
-            self.notify("Перевірка оновлень…".into());
+            self.notify(tr("Перевірка оновлень…", "Checking for updates…").into());
         }
     }
 
@@ -5672,13 +5909,19 @@ impl App {
             update::Outcome::Current(v) => {
                 tracing::info!("оновлення: встановлено останню версію {v}");
                 if manual {
-                    self.notify(format!("Встановлено останню версію {v}"));
+                    self.notify(trf!(
+                        "Встановлено останню версію {v}",
+                        "The latest version {v} is installed"
+                    ));
                 }
             }
             update::Outcome::Failed(e) => {
                 tracing::warn!("оновлення не перевірено: {e}");
                 if manual {
-                    self.notify(format!("Оновлення не перевірено: {e}"));
+                    self.notify(trf!(
+                        "Оновлення не перевірено: {e}",
+                        "Update not checked: {e}"
+                    ));
                 }
             }
         }
@@ -5733,7 +5976,7 @@ impl App {
                     let _ = tick.send_event(UserEvent::UpdateProgress);
                 })
             })
-            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
+            .unwrap_or_else(|p| Err(trf!("внутрішня помилка: {p}", "internal error: {p}")));
             let _ = proxy.send_event(UserEvent::UpdateInstalled(result));
         });
     }
@@ -5742,8 +5985,14 @@ impl App {
         let stage = match result {
             Ok(install::Done::Restart(exe)) => update::Stage::Installed(exe),
             Ok(install::Done::Opened) => update::Stage::Opened,
-            Err(e) if e == install::CANCELLED => {
-                self.notify("Завантаження оновлення скасовано".into());
+            Err(e) if e == install::cancelled() => {
+                self.notify(
+                    tr(
+                        "Завантаження оновлення скасовано",
+                        "Update download cancelled",
+                    )
+                    .into(),
+                );
                 update::Stage::Ready
             }
             Err(e) => {
@@ -5755,7 +6004,13 @@ impl App {
             offer.stage = stage;
         } else if let update::Stage::Installed(_) = stage {
             // Вікно закрили під час завантаження, а встановлення вже йшло.
-            self.notify("Оновлення встановлено: нова версія — з наступного запуску".into());
+            self.notify(
+                tr(
+                    "Оновлення встановлено: нова версія — з наступного запуску",
+                    "Update installed: the new version starts with the next launch",
+                )
+                .into(),
+            );
         }
         self.redraw_window();
     }
@@ -5781,18 +6036,22 @@ fn check_with_fallback(
     let remote = device.remote();
     if device.host.is_empty() {
         return match remote {
-            Some(r) => {
-                check_device(&r, password, timeout).map(|t| format!("{t} (зовнішня адреса)"))
-            }
-            None => Err("адресу не вказано".into()),
+            Some(r) => check_device(&r, password, timeout)
+                .map(|t| trf!("{t} (зовнішня адреса)", "{t} (external address)")),
+            None => Err(tr("адресу не вказано", "no address given").into()),
         };
     }
     match (check_device(device, password, timeout), remote) {
         (Ok(t), _) => Ok(t),
         (Err(e), None) => Err(e),
         (Err(e), Some(r)) => check_device(&r, password, timeout)
-            .map(|t| format!("{t} (зовнішня адреса; основна: {e})"))
-            .map_err(|e2| format!("{e}; зовнішня адреса: {e2}")),
+            .map(|t| {
+                trf!(
+                    "{t} (зовнішня адреса; основна: {e})",
+                    "{t} (external address; main: {e})"
+                )
+            })
+            .map_err(|e2| trf!("{e}; зовнішня адреса: {e2}", "{e}; external address: {e2}")),
     }
 }
 
@@ -5810,7 +6069,7 @@ fn check_device(
     let info = client.device_info().map_err(|e| e.to_string())?;
     let mut text = recorder::describe(&info);
     if let Ok(found) = client.channels() {
-        text.push_str(&format!(", каналів {}", found.channels.len()));
+        text.push_str(&trf!(", каналів {}", ", {} channels", found.channels.len()));
     }
     Ok(text)
 }
@@ -6239,6 +6498,11 @@ fn main() -> ExitCode {
         let file = log::init();
         tracing::info!("{}", version_line());
         tracing::info!("ОС: {}", diagnose::os());
+        // Мова системи — уже до розбору аргументів і назв плиток режиму командного рядка;
+        // вибір з `ui.toml` (режим пристроїв) ставиться в `run` (14.L).
+        hikview_core::lang::set(
+            hikview_core::lang::Language::System.resolve(locale::system_language().as_deref()),
+        );
         if let Some(w) = diagnose::untested_os_warning() {
             tracing::warn!("{w}");
         }
@@ -6332,8 +6596,6 @@ fn run(
         let tick = proxy.clone();
         stats::spawn(move || tick.send_event(UserEvent::Stats).is_ok());
     }
-    let tiles = build_tiles(&args, &password, &proxy);
-    let close_at = seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let devices_path = devices.clone().flatten();
     let ui_state_path = devices_path.as_deref().map(ui_state::path_near);
     let ui_state = match &ui_state_path {
@@ -6346,6 +6608,17 @@ fn run(
         }
         None => UiState::default(),
     };
+    // Мова інтерфейсу (14.L) — до назв плиток і першого кадру; далі лише читається.
+    let system_lang = locale::system_language();
+    let lang = ui_state.language.resolve(system_lang.as_deref());
+    hikview_core::lang::set(lang);
+    tracing::info!(
+        "мова інтерфейсу: {lang:?} (вибір {:?}, мова системи {})",
+        ui_state.language,
+        system_lang.as_deref().unwrap_or("невідома")
+    );
+    let tiles = build_tiles(&args, &password, &proxy);
+    let close_at = seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let now = Instant::now();
     let n_tiles = tiles.len();
     let mut app = App {

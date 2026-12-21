@@ -1,6 +1,8 @@
 //! Архів однієї камери (Фаза 7.2): стан перегляду, пошук відрізків у фоновому потоці,
 //! місцевий час. Воркер відтворення — той самий [`Feed`], що й у плиток.
 
+use hikview_core::lang::tr;
+use hikview_core::trf;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hikview_core::time::RecTime;
@@ -234,57 +236,74 @@ impl ArchiveView {
         match &self.feed.state {
             State::Running if self.seek.is_none() => None,
             State::Running | State::Connecting { .. } | State::Opened | State::Queued => {
-                Some("Буферизація…".into())
+                Some(tr("Буферизація…", "Buffering…").into())
             }
-            State::Retrying { error, .. } => Some(format!("Перепідключення: {error}")),
+            State::Retrying { error, .. } => {
+                Some(trf!("Перепідключення: {error}", "Reconnecting: {error}"))
+            }
             State::Failed(e) => Some(capitalize(e)),
-            State::Ended => Some("Кінець запису".into()),
-            State::Paused => Some("Вікно приховане: відтворення зупинено".into()),
-            State::Idle if self.waiting.is_some() => Some("Пошук записів…".into()),
-            State::Idle => Some("Немає записів за цю добу".into()),
+            State::Ended => Some(tr("Кінець запису", "End of recording").into()),
+            State::Paused => Some(
+                tr(
+                    "Вікно приховане: відтворення зупинено",
+                    "Window hidden: playback stopped",
+                )
+                .into(),
+            ),
+            State::Idle if self.waiting.is_some() => {
+                Some(tr("Пошук записів…", "Searching recordings…").into())
+            }
+            State::Idle => {
+                Some(tr("Немає записів за цю добу", "No recordings for this day").into())
+            }
         }
     }
 
     /// Рядок стану пошуку для панелі.
     pub fn search_text(&self) -> String {
         match &self.search {
-            Search::Running => "пошук записів…".into(),
+            Search::Running => tr("пошук записів…", "searching recordings…").into(),
             Search::Done(f)
                 if f.records.is_empty() && f.unavailable.is_empty() && f.pending.is_none() =>
             {
-                "записів за добу немає".into()
+                tr("записів за добу немає", "no recordings for the day").into()
             }
             Search::Done(f) => {
                 let mut parts = Vec::new();
                 if !f.records.is_empty() {
                     let total: i64 = f.records.iter().map(Span::len).sum();
-                    parts.push(format!(
+                    parts.push(trf!(
                         "записано {} год {:02} хв",
+                        "recorded {} h {:02} min",
                         total / 3_600_000,
                         total / 60_000 % 60
                     ));
                 }
                 if !f.unavailable.is_empty() {
                     let missing: i64 = f.unavailable.iter().map(Span::len).sum();
-                    parts.push(format!(
-                        "реєстратор не віддав список записів за {} (Device Error), записи можуть бути — клікніть по смузі",
+                    parts.push(trf!(
+                        "реєстратор не віддав список записів за {} (Device Error), записи можуть бути — клікніть по смузі", "the recorder did not return the recording list for {} (Device Error); there may be recordings — click the bar",
                         hours_text(missing)
                     ));
                 }
                 if let Some(p) = f.pending {
-                    parts.push(format!(
-                        "після {} реєстратор ще не перелічив записів — якщо вони є, клікніть по смузі",
+                    parts.push(trf!(
+                        "після {} реєстратор ще не перелічив записів — якщо вони є, клікніть по смузі", "the recorder has not listed recordings after {} yet — if there are any, click the bar",
                         clock(p.start)
                     ));
                 }
                 let mut s = parts.join("; ");
                 if let Some(note) = &f.incomplete {
-                    s += &format!(" (неповно: {note})");
+                    s += &trf!(" (неповно: {note})", " (incomplete: {note})");
                 }
                 s
             }
-            Search::Failed(e) => format!("пошук не вдався: {e}"),
-            Search::Unavailable => "список записів недоступний (без ISAPI)".into(),
+            Search::Failed(e) => trf!("пошук не вдався: {e}", "search failed: {e}"),
+            Search::Unavailable => tr(
+                "список записів недоступний (без ISAPI)",
+                "recording list unavailable (no ISAPI)",
+            )
+            .into(),
         }
     }
 }
@@ -312,8 +331,18 @@ impl Row {
         let (a, b) = (self.span.start, self.span.end);
         match self.kind {
             RowKind::Record => format!("{}–{} · {}", clock_s(a), clock_s(b), duration_text(b - a)),
-            RowKind::Unavailable => format!("{}–{} · список недоступний", clock(a), clock(b)),
-            RowKind::Pending => format!("{}–{} · ще не перелічено", clock(a), clock(b)),
+            RowKind::Unavailable => trf!(
+                "{}–{} · список недоступний",
+                "{}–{} · list unavailable",
+                clock(a),
+                clock(b)
+            ),
+            RowKind::Pending => trf!(
+                "{}–{} · ще не перелічено",
+                "{}–{} · not listed yet",
+                clock(a),
+                clock(b)
+            ),
         }
     }
 }
@@ -357,9 +386,9 @@ fn clock_s(ms: i64) -> String {
 fn duration_text(ms: i64) -> String {
     let s = ms / 1000;
     match (s / 3600, s / 60 % 60, s % 60) {
-        (0, 0, s) => format!("{s} с"),
-        (0, m, s) => format!("{m} хв {s:02} с"),
-        (h, m, _) => format!("{h} год {m:02} хв"),
+        (0, 0, s) => trf!("{s} с", "{s} s"),
+        (0, m, s) => trf!("{m} хв {s:02} с", "{m} min {s:02} s"),
+        (h, m, _) => trf!("{h} год {m:02} хв", "{h} h {m:02} min"),
     }
 }
 
@@ -383,9 +412,9 @@ fn clock(ms: i64) -> String {
 fn hours_text(ms: i64) -> String {
     let (h, m) = (ms / 3_600_000, ms / 60_000 % 60);
     match (h, m) {
-        (0, m) => format!("{m} хв"),
-        (h, 0) => format!("{h} год"),
-        (h, m) => format!("{h} год {m} хв"),
+        (0, m) => trf!("{m} хв", "{m} min"),
+        (h, 0) => trf!("{h} год", "{h} h"),
+        (h, m) => trf!("{h} год {m} хв", "{h} h {m} min"),
     }
 }
 
@@ -457,7 +486,7 @@ pub fn spawn_search(
                     })
                     .map_err(|e| e.to_string())
             })
-            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
+            .unwrap_or_else(|p| Err(trf!("внутрішня помилка: {p}", "internal error: {p}")));
             done(result);
         });
     if let Err(e) = &spawned {
@@ -494,7 +523,7 @@ pub fn spawn_relay_search(
                     })
                     .map_err(|e| e.to_string())
             })
-            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
+            .unwrap_or_else(|p| Err(trf!("внутрішня помилка: {p}", "internal error: {p}")));
             done(result);
         });
     if let Err(e) = &spawned {
