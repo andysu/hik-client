@@ -26,6 +26,7 @@ mod secrets;
 mod stats;
 mod tile;
 mod timeline;
+mod update;
 mod wake;
 
 use std::collections::VecDeque;
@@ -189,6 +190,8 @@ enum UiAction {
     Menu(menu::MenuAction),
     /// Закрито вікно «Про HikView».
     CloseAbout,
+    /// Закрити вікно «Оновлення».
+    CloseUpdate,
     /// Закрито контекстне меню плитки.
     CloseContext,
 }
@@ -231,6 +234,8 @@ enum UserEvent {
     GpuLost(String),
     /// Час записати показники процесу (Фаза 12.7).
     Stats,
+    /// Перевірка оновлень закінчилася (`true` — запущена з меню), 14.U.4.
+    Update(bool, update::Outcome),
 }
 
 /// Фонове збереження фрагмента архіву.
@@ -533,6 +538,10 @@ struct App {
     about_open: bool,
     /// Іконка для «Про HikView» (за темою; створюється, коли вікно відкривають).
     about_icon: Option<egui::TextureHandle>,
+    /// Новіша версія для вікна «Оновлення» (14.U.4).
+    update: Option<update::Release>,
+    /// Перевірка оновлень іде у фоні: `Some(true)` — результат чекають з меню.
+    update_checking: Option<bool>,
     /// Тема, за якою вже поставлено іконку вікна і Dock (`true` — темна).
     icon_dark: Option<bool>,
     /// Тема, вже задана рамці вікна (`Some(None)` — як у системі), 8.7.7.
@@ -1272,6 +1281,11 @@ impl App {
                 && !menu::about_window(ui.ctx(), icon)
             {
                 actions.push(UiAction::CloseAbout);
+            }
+            if let Some(r) = &self.update
+                && !update::window(ui.ctx(), r)
+            {
+                actions.push(UiAction::CloseUpdate);
             }
             if let Some((pos, i)) = self.context.filter(|&(_, i)| i < self.tiles.len()) {
                 let state = self.context_state(i);
@@ -3352,6 +3366,7 @@ impl App {
             UiAction::SaveClip => self.save_clip(),
             UiAction::Menu(a) => self.menu_action(a),
             UiAction::CloseAbout => self.about_open = false,
+            UiAction::CloseUpdate => self.update = None,
             UiAction::CancelClip => {
                 if let Some(c) = &self.clip {
                     c.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4150,6 +4165,7 @@ impl App {
         self.egui.set_theme(self.egui_theme());
         let mut actions = Vec::new();
         let mut closed = false;
+        let mut update_closed = false;
         let mut output = self.egui.run_ui(input, |ui| {
             actions = screen.draw(ui);
             if self.about_open
@@ -4157,10 +4173,19 @@ impl App {
             {
                 closed = !menu::about_window(ui.ctx(), icon);
             }
+            if let Some(r) = &self.update {
+                update_closed = !update::window(ui.ctx(), r);
+            }
+            if let Some((text, _)) = &self.notice {
+                draw_notice(ui.ctx(), text);
+            }
         });
         self.devices = Some(screen);
         if closed {
             self.about_open = false;
+        }
+        if update_closed {
+            self.update = None;
         }
         let overlay = Overlay {
             primitives: self
@@ -5396,6 +5421,11 @@ impl App {
             theme: self.ui_state.theme,
             graphics: self.ui_state.graphics,
             graphics_running: self.graphics,
+            // Галка — лише з екраном пристроїв: лише там зберігається `ui.toml` і йде
+            // перевірка під час запуску.
+            update_auto: self
+                .devices_mode
+                .then_some(self.ui_state.update_check == ui_state::UpdateCheck::Auto),
         }
     }
 
@@ -5426,6 +5456,20 @@ impl App {
                 tracing::info!("діагностика:\n{text}");
                 self.egui.copy_text(text);
                 self.notify("Діагностику скопійовано в буфер обміну".into());
+            }
+            menu::MenuAction::CheckUpdates => self.check_updates(true),
+            menu::MenuAction::SetUpdateAuto(on) => {
+                self.ui_state.update_check = if on {
+                    ui_state::UpdateCheck::Auto
+                } else {
+                    ui_state::UpdateCheck::Off
+                };
+                self.save_ui_state();
+                self.notify(if on {
+                    "Оновлення перевірятимуться раз на добу під час запуску".into()
+                } else {
+                    "Автоматичну перевірку оновлень вимкнено".into()
+                });
             }
             menu::MenuAction::About => {
                 self.about_open = true;
@@ -5576,6 +5620,54 @@ impl App {
         }
     }
 
+    /// Перевірити оновлення у фоні (14.U.4). З меню (`manual`) — повідомлення про будь-який
+    /// результат; під час запуску — лише вікно, коли є новіша версія.
+    fn check_updates(&mut self, manual: bool) {
+        if let Some(wanted) = &mut self.update_checking {
+            // Перевірка під час запуску ще йде: її результат показати як для меню.
+            if manual {
+                *wanted = true;
+                self.notify("Перевірка оновлень уже йде".into());
+            }
+            return;
+        }
+        self.update_checking = Some(manual);
+        self.ui_state.update_checked_at = Some(update::now_secs());
+        self.save_ui_state();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let outcome = hikview_core::panic::catch(update::check)
+                .unwrap_or_else(|p| update::Outcome::Failed(format!("внутрішня помилка: {p}")));
+            let _ = proxy.send_event(UserEvent::Update(manual, outcome));
+        });
+        if manual {
+            self.notify("Перевірка оновлень…".into());
+        }
+    }
+
+    fn update_checked(&mut self, manual: bool, outcome: update::Outcome) {
+        let manual = manual || self.update_checking.take() == Some(true);
+        match outcome {
+            update::Outcome::Newer(r) => {
+                tracing::info!("оновлення: доступна версія {}", r.version);
+                self.update = Some(r);
+                self.redraw_window();
+            }
+            update::Outcome::Current(v) => {
+                tracing::info!("оновлення: встановлено останню версію {v}");
+                if manual {
+                    self.notify(format!("Встановлено останню версію {v}"));
+                }
+            }
+            update::Outcome::Failed(e) => {
+                tracing::warn!("оновлення не перевірено: {e}");
+                if manual {
+                    self.notify(format!("Оновлення не перевірено: {e}"));
+                }
+            }
+        }
+    }
+
     fn save_ui_state(&self) {
         let Some(path) = self.ui_state_path.as_deref().filter(|_| self.devices_mode) else {
             return;
@@ -5707,6 +5799,13 @@ impl ApplicationHandler<UserEvent> for App {
                 if let Some(id) = self.auto_open.take() {
                     self.open_device(id, None, Remember::Stored);
                 }
+                // Під час запуску — лише з екраном пристроїв (там зберігається `ui.toml`).
+                if self.devices_mode
+                    && self.ui_state.update_check == ui_state::UpdateCheck::Auto
+                    && update::due(self.ui_state.update_checked_at, update::now_secs())
+                {
+                    self.check_updates(false);
+                }
             }
             Err(e) => {
                 self.error = Some(format!("вікно або GPU: {e}"));
@@ -5749,6 +5848,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Frame(i, _) | UserEvent::Source(i, ..) if i >= self.tiles.len() => {}
             UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Notice(text) => self.notify(text),
+            UserEvent::Update(manual, outcome) => self.update_checked(manual, outcome),
             UserEvent::Woke(gap) => self.woke(gap),
             UserEvent::Stats => tracing::info!(
                 "{}",
@@ -6198,6 +6298,8 @@ fn run(
         clip: None,
         about_open: false,
         about_icon: None,
+        update: None,
+        update_checking: None,
         icon_dark: None,
         window_theme: None,
         linux_dark: None,

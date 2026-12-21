@@ -12,14 +12,21 @@ pub enum MenuAction {
     About,
     /// Скопіювати діагностику (Фаза 12.6).
     Diagnose,
+    /// Перевірити оновлення зараз (14.U.4).
+    CheckUpdates,
+    /// Перевіряти оновлення під час запуску (14.U.4).
+    SetUpdateAuto(bool),
 }
 
-/// Поточні значення для меню: тема, графіка в налаштуваннях і графіка цього запуску.
+/// Поточні значення для меню: тема, графіка в налаштуваннях і графіка цього запуску,
+/// автоматична перевірка оновлень.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Choice {
     pub theme: Theme,
     pub graphics: Graphics,
     pub graphics_running: Graphics,
+    /// Галка «Перевіряти автоматично»; `None` — не показувати (запуск без списку пристроїв).
+    pub update_auto: Option<bool>,
 }
 
 /// Кнопка меню: тема, графіка, діагностика і «Про HikView».
@@ -36,11 +43,11 @@ pub fn menu_button(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
         }
     })
     .response
-    .on_hover_text("Меню: тема, діагностика, про програму");
+    .on_hover_text("Меню: тема, оновлення, діагностика, про програму");
     out
 }
 
-/// Пункти меню (тема, діагностика, про програму): і в кнопці «Меню», і внизу
+/// Пункти меню (тема, оновлення, діагностика, про програму): і в кнопці «Меню», і внизу
 /// контекстного меню плитки (8.10).
 pub fn menu_items(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
     let mut out = None;
@@ -70,6 +77,25 @@ pub fn menu_items(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
                     .color(ui.visuals().weak_text_color()),
             );
         }
+    }
+    ui.separator();
+    if ui
+        .button("Перевірити оновлення")
+        .on_hover_text("Запитати на GitHub останній реліз HikView")
+        .clicked()
+    {
+        out = Some(MenuAction::CheckUpdates);
+    }
+    if let Some(mut auto) = choice.update_auto
+        && ui
+            .checkbox(&mut auto, "Перевіряти автоматично")
+            .on_hover_text(
+                "Раз на добу під час запуску. На GitHub іде лише запит останнього релізу — \
+             без даних про вас, ваші пристрої й камери",
+            )
+            .changed()
+    {
+        out = Some(MenuAction::SetUpdateAuto(auto));
     }
     ui.separator();
     if ui

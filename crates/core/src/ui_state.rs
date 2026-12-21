@@ -156,6 +156,21 @@ impl Graphics {
     }
 }
 
+/// Перевірка оновлень під час запуску (Фаза 14.U.4): раз на добу або лише з меню.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateCheck {
+    #[default]
+    Auto,
+    Off,
+}
+
+impl UpdateCheck {
+    fn is_auto(&self) -> bool {
+        *self == UpdateCheck::Auto
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
@@ -187,6 +202,24 @@ pub struct UiState {
         deserialize_with = "graphics_or_auto"
     )]
     pub graphics: Graphics,
+    /// Перевіряти оновлення під час запуску; невідоме значення — так.
+    #[serde(
+        default,
+        skip_serializing_if = "UpdateCheck::is_auto",
+        deserialize_with = "update_check_or_auto"
+    )]
+    pub update_check: UpdateCheck,
+    /// Остання перевірка оновлень, секунди Unix.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub update_checked_at: Option<u64>,
+}
+
+fn update_check_or_auto<'de, D: serde::Deserializer<'de>>(d: D) -> Result<UpdateCheck, D::Error> {
+    let value = toml::Value::deserialize(d)?;
+    Ok(match value.as_str().unwrap_or_default() {
+        "off" => UpdateCheck::Off,
+        _ => UpdateCheck::Auto,
+    })
 }
 
 fn graphics_or_auto<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Graphics, D::Error> {
@@ -409,6 +442,30 @@ mod tests {
         };
         let s: UiState = toml::from_str(&format!("graphics = \"{foreign}\"")).unwrap();
         assert_eq!(s.graphics, Graphics::Auto);
+    }
+
+    #[test]
+    fn update_check_default_round_trip_and_unknown() {
+        let s: UiState = toml::from_str("").unwrap();
+        assert_eq!(s.update_check, UpdateCheck::Auto);
+        assert_eq!(s.update_checked_at, None);
+        let text = toml::to_string(&s).unwrap();
+        assert!(
+            !text.contains("update"),
+            "типові значення не пишуться: {text}"
+        );
+        let s = UiState {
+            update_check: UpdateCheck::Off,
+            update_checked_at: Some(1_766_300_000),
+            ..Default::default()
+        };
+        let back: UiState = toml::from_str(&toml::to_string(&s).unwrap()).unwrap();
+        assert_eq!(back, s);
+        for bad in ["update_check = \"weekly\"", "update_check = 1"] {
+            let s: UiState = toml::from_str(&format!("{bad}\ntheme = \"dark\"")).unwrap();
+            assert_eq!(s.update_check, UpdateCheck::Auto);
+            assert_eq!(s.theme, Theme::Dark);
+        }
     }
 
     #[test]
