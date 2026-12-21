@@ -117,7 +117,11 @@ fn backoff_grows_on_refused_connection_and_stop_interrupts_it() {
             })
             .collect();
         for (i, (error, attempt, delay)) in retries.iter().take(4).enumerate() {
-            assert!(matches!(error, StreamError::Network(_)), "{error:?}");
+            // Windows повторює спробу з'єднання із закритим портом, тож FFmpeg за `timeout`
+            // повідомляє таймаут (ETIMEDOUT), а не відмову; обидві помилки повторюються.
+            let refused = matches!(error, StreamError::Network(_))
+                || (cfg!(windows) && matches!(error, StreamError::Timeout(_)));
+            assert!(refused, "{error:?}");
             assert_eq!(*attempt, i as u32 + 1);
             // Межа спроби n: min(160, 40·2ⁿ⁻¹) мс; пауза — від половини межі до межі.
             let cap = Duration::from_millis((40u64 << i).min(160));

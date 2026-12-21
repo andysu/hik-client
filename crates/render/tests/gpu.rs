@@ -8,9 +8,17 @@ use hikview_stream::{ColorMatrix, ColorRange, Frame, PixelFormat, Plane};
 struct Gpu {
     device: wgpu::Device,
     queue: wgpu::Queue,
+    // Звільняється після device і queue (поля звільняються в порядку оголошення).
+    _one_at_a_time: std::sync::MutexGuard<'static, ()>,
 }
 
+/// Тести з GPU — по одному: драйвер AMD на Windows падав (STATUS_ACCESS_VIOLATION), коли
+/// кілька тестів одночасно створювали власні пристрої; послідовно все проходить.
+static GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn gpu() -> Option<Gpu> {
+    // Тест, що впав з паніки, не блокує решту.
+    let lock = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let instance =
         wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
@@ -22,7 +30,11 @@ fn gpu() -> Option<Gpu> {
     .ok()?;
     let (device, queue) =
         pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()?;
-    Some(Gpu { device, queue })
+    Some(Gpu {
+        device,
+        queue,
+        _one_at_a_time: lock,
+    })
 }
 
 /// Кадр одного кольору; `pad` — додаткові байти вирівнювання в кожному рядку.
