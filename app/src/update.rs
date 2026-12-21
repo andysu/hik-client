@@ -1,4 +1,5 @@
-//! Перевірка оновлень (Фаза 14.U.4): останній реліз HikView на GitHub.
+//! Перевірка оновлень (Фаза 14.U.4): останній реліз HikView на GitHub. Завантаження й
+//! встановлення пакета — [`crate::install`] (14.U.5).
 //!
 //! Запит — `GET https://api.github.com/repos/<REPO>/releases/latest` без даних користувача
 //! (у заголовку `User-Agent` лише назва й версія програми). Під час запуску — не частіше
@@ -6,6 +7,9 @@
 //! меню — будь-коли.
 
 use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hikview_core::version;
@@ -57,6 +61,63 @@ pub struct Release {
     pub notes: String,
     /// Сторінка релізу на github.com.
     pub url: String,
+    /// Файли релізу з адресою на github.com.
+    pub assets: Vec<Asset>,
+}
+
+/// Файл релізу.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Asset {
+    pub name: String,
+    pub url: String,
+    pub size: u64,
+}
+
+impl Release {
+    /// Пакет для цієї ОС і процесора.
+    pub fn package(&self) -> Option<&Asset> {
+        self.package_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
+    /// Пакет для ОС і процесора (`std::env::consts`): macOS — образ диска (universal або
+    /// під процесор), Linux x86_64 — `.tar.gz`, Windows x86_64 — `.zip`. Імена — як у
+    /// `scripts/package-*.sh` і `scripts/build.ps1`.
+    pub fn package_for(&self, os: &str, arch: &str) -> Option<&Asset> {
+        let v = self.version;
+        let names = match (os, arch) {
+            ("macos", "aarch64") => vec![
+                format!("HikView-{v}-universal.dmg"),
+                format!("HikView-{v}-arm64.dmg"),
+            ],
+            ("macos", _) => vec![
+                format!("HikView-{v}-universal.dmg"),
+                format!("HikView-{v}-{arch}.dmg"),
+            ],
+            ("linux", "x86_64") => vec![format!("HikView-{v}-linux-x86_64.tar.gz")],
+            ("windows", "x86_64") => vec![format!("HikView-{v}-windows-x64.zip")],
+            _ => Vec::new(),
+        };
+        names
+            .iter()
+            .find_map(|n| self.assets.iter().find(|a| &a.name == n))
+    }
+
+    /// Файл контрольних сум релізу.
+    pub fn sums(&self) -> Option<&Asset> {
+        self.assets.iter().find(|a| a.name == "SHA256SUMS")
+    }
+}
+
+/// Сума SHA-256 файла `name` з `SHA256SUMS` (рядки `<сума>  <ім'я>` або `<сума> *<ім'я>`),
+/// малими літерами.
+pub fn sum_of(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|line| {
+        let (hash, rest) = line.trim().split_once(char::is_whitespace)?;
+        let file = rest.trim_start();
+        let file = file.strip_prefix('*').unwrap_or(file);
+        (file == name && hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then(|| hash.to_ascii_lowercase())
+    })
 }
 
 /// Результат перевірки.
@@ -76,6 +137,16 @@ struct Latest {
     #[serde(default)]
     body: Option<String>,
     html_url: String,
+    #[serde(default)]
+    assets: Vec<LatestAsset>,
+}
+
+#[derive(Deserialize)]
+struct LatestAsset {
+    name: String,
+    browser_download_url: String,
+    #[serde(default)]
+    size: u64,
 }
 
 /// Розібрати відповідь `releases/latest`.
@@ -93,10 +164,22 @@ pub fn parse_latest(json: &str) -> Result<Release, String> {
         notes.truncate(cut);
         notes.push('…');
     }
+    // Завантажуються лише файли з github.com (звідти — перенаправлення на сховище GitHub).
+    let assets = latest
+        .assets
+        .into_iter()
+        .filter(|a| a.browser_download_url.starts_with("https://github.com/"))
+        .map(|a| Asset {
+            name: a.name,
+            url: a.browser_download_url,
+            size: a.size,
+        })
+        .collect();
     Ok(Release {
         version,
         notes: notes.trim().to_string(),
         url: latest.html_url,
+        assets,
     })
 }
 
@@ -163,35 +246,148 @@ pub fn check() -> Outcome {
     }
 }
 
-/// Вікно «Оновлення»; `false` — закрито.
-pub fn window(ctx: &egui::Context, release: &Release) -> bool {
+/// Стан вікна «Оновлення».
+#[derive(Debug)]
+pub enum Stage {
+    /// Можна завантажити.
+    Ready,
+    Downloading(Arc<crate::install::Progress>),
+    /// Встановлено: перезапустити цей файл.
+    Installed(PathBuf),
+    /// Образ диска відкрито (macOS).
+    Opened,
+    Failed(String),
+}
+
+/// Новіша версія і що з нею зараз.
+#[derive(Debug)]
+pub struct Offer {
+    pub release: Release,
+    pub stage: Stage,
+}
+
+/// Вибір у вікні «Оновлення».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowAction {
+    Close,
+    Install,
+    Cancel,
+    Restart,
+}
+
+/// Мегабайти з одним знаком.
+fn mb(bytes: u64) -> String {
+    format!("{:.1}", bytes as f64 / 1_048_576.0).replace('.', ",")
+}
+
+/// Вікно «Оновлення».
+pub fn window(ctx: &egui::Context, offer: &Offer) -> Option<WindowAction> {
+    let release = &offer.release;
+    let mut out = None;
+    let busy = matches!(offer.stage, Stage::Downloading(_));
     let mut open = true;
-    let mut close = false;
-    egui::Window::new("Оновлення")
+    let mut win = egui::Window::new("Оновлення")
         .collapsible(false)
         .resizable(false)
-        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-        .open(&mut open)
-        .show(ctx, |ui| {
-            ui.set_max_width(460.0);
-            ui.heading(format!("Доступна версія {}", release.version));
-            ui.weak(format!("Встановлено {}", version::VERSION));
-            if !release.notes.is_empty() {
-                ui.add_space(6.0);
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| ui.label(&release.notes));
-            }
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.hyperlink_to("Сторінка релізу", &release.url)
-                    .on_hover_text(&release.url);
-                if ui.button("Закрити").clicked() {
-                    close = true;
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO);
+    // Під час завантаження вікно закривається лише через «Скасувати».
+    if !busy {
+        win = win.open(&mut open);
+    }
+    win.show(ctx, |ui| {
+        ui.set_max_width(460.0);
+        ui.heading(format!("Доступна версія {}", release.version));
+        ui.weak(format!("Встановлено {}", version::VERSION));
+        if !release.notes.is_empty() {
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .max_height(200.0)
+                .show(ui, |ui| ui.label(&release.notes));
+        }
+        ui.add_space(8.0);
+        let package = release.package();
+        match &offer.stage {
+            Stage::Ready | Stage::Failed(_) => {
+                if let Stage::Failed(e) = &offer.stage {
+                    ui.colored_label(ui.visuals().error_fg_color, e);
+                    ui.add_space(4.0);
                 }
-            });
-        });
-    open && !close
+                ui.horizontal(|ui| {
+                    if let Some(p) = package {
+                        let text = match (&offer.stage, cfg!(target_os = "macos")) {
+                            (Stage::Failed(_), _) => "Спробувати ще раз",
+                            (_, true) => "Завантажити",
+                            (_, false) => "Завантажити й встановити",
+                        };
+                        let hint = format!(
+                            "{} ({} МБ) з GitHub, перевірка суми SHA-256; {}",
+                            p.name,
+                            mb(p.size),
+                            if cfg!(target_os = "macos") {
+                                "потім відкриється образ диска"
+                            } else {
+                                "потім — перезапуск HikView"
+                            }
+                        );
+                        if ui.button(text).on_hover_text(hint).clicked() {
+                            out = Some(WindowAction::Install);
+                        }
+                    }
+                    ui.hyperlink_to("Сторінка релізу", &release.url)
+                        .on_hover_text(&release.url);
+                });
+                if package.is_none() {
+                    ui.weak(
+                        "У релізі немає пакета для цієї системи — завантажте зі сторінки релізу",
+                    );
+                }
+            }
+            Stage::Downloading(p) => {
+                let done = p.done.load(Ordering::Relaxed);
+                let total = p.total.load(Ordering::Relaxed);
+                let fraction = if total > 0 {
+                    (done as f32 / total as f32).min(1.0)
+                } else {
+                    0.0
+                };
+                ui.add(egui::ProgressBar::new(fraction).text(format!(
+                    "Завантаження: {} з {} МБ",
+                    mb(done),
+                    mb(total)
+                )));
+                if ui.button("Скасувати").clicked() {
+                    out = Some(WindowAction::Cancel);
+                }
+            }
+            Stage::Installed(_) => {
+                ui.label(format!(
+                    "Версію {} встановлено. Вона запуститься після перезапуску HikView.",
+                    release.version
+                ));
+                ui.horizontal(|ui| {
+                    if ui.button("Перезапустити").clicked() {
+                        out = Some(WindowAction::Restart);
+                    }
+                    if ui.button("Пізніше").clicked() {
+                        out = Some(WindowAction::Close);
+                    }
+                });
+            }
+            Stage::Opened => {
+                ui.label(
+                    "Образ диска відкрито. Закрийте HikView, перетягніть HikView з образу в \
+                     «Програми» із заміною і запустіть знову.",
+                );
+                if ui.button("Закрити").clicked() {
+                    out = Some(WindowAction::Close);
+                }
+            }
+        }
+    });
+    if !open {
+        out = Some(WindowAction::Close);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -226,7 +422,13 @@ mod tests {
             "name": "HikView",
             "body": body,
             "html_url": url,
-            "assets": [{"name": "SHA256SUMS", "size": 10}],
+            "assets": [
+                {"name": "SHA256SUMS", "size": 10,
+                 "browser_download_url": "https://github.com/a/b/releases/download/v2.5.0/SHA256SUMS"},
+                {"name": "HikView-2.5.0-linux-x86_64.tar.gz", "size": 100,
+                 "browser_download_url": "https://github.com/a/b/releases/download/v2.5.0/HikView-2.5.0-linux-x86_64.tar.gz"},
+                {"name": "evil.zip", "size": 1, "browser_download_url": "https://example.com/evil.zip"},
+            ],
         })
         .to_string()
     }
@@ -242,6 +444,10 @@ mod tests {
         assert_eq!(r.version, Version(2, 5, 0));
         assert_eq!(r.notes, "Зміни:\nрядок");
         assert!(r.url.ends_with("/v2.5.0"));
+        // Файл не з github.com відкинуто.
+        let names: Vec<_> = r.assets.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["SHA256SUMS", "HikView-2.5.0-linux-x86_64.tar.gz"]);
+        assert_eq!(r.assets[1].size, 100);
         // Без опису.
         let r = parse_latest(
             r#"{"tag_name":"v2.5.0","body":null,"html_url":"https://github.com/a/b"}"#,
@@ -274,6 +480,7 @@ mod tests {
             version: v,
             notes: String::new(),
             url: String::new(),
+            assets: Vec::new(),
         };
         let cur = Version(2, 4, 0);
         assert_eq!(
@@ -282,6 +489,84 @@ mod tests {
         );
         assert_eq!(compare(cur, rel(cur)), Outcome::Current(cur));
         assert_eq!(compare(cur, rel(Version(2, 3, 9))), Outcome::Current(cur));
+    }
+
+    #[test]
+    fn package_for_each_os() {
+        let asset = |name: &str| Asset {
+            name: name.into(),
+            url: format!("https://github.com/a/b/releases/download/v2.5.0/{name}"),
+            size: 1,
+        };
+        let mut r = Release {
+            version: Version(2, 5, 0),
+            notes: String::new(),
+            url: String::new(),
+            assets: [
+                "SHA256SUMS",
+                "HikView-2.5.0-universal.zip",
+                "HikView-2.5.0-universal.dmg",
+                "HikView-2.5.0-linux-x86_64.tar.gz",
+                "HikView-2.5.0-windows-x64.zip",
+                "HikView-2.4.0-windows-x64.zip",
+            ]
+            .map(asset)
+            .to_vec(),
+        };
+        let name = |r: &Release, os, arch| r.package_for(os, arch).map(|a| a.name.clone());
+        assert_eq!(
+            name(&r, "macos", "x86_64").unwrap(),
+            "HikView-2.5.0-universal.dmg"
+        );
+        assert_eq!(
+            name(&r, "macos", "aarch64").unwrap(),
+            "HikView-2.5.0-universal.dmg"
+        );
+        assert_eq!(
+            name(&r, "linux", "x86_64").unwrap(),
+            "HikView-2.5.0-linux-x86_64.tar.gz"
+        );
+        assert_eq!(
+            name(&r, "windows", "x86_64").unwrap(),
+            "HikView-2.5.0-windows-x64.zip"
+        );
+        assert_eq!(name(&r, "linux", "aarch64"), None);
+        assert_eq!(name(&r, "freebsd", "x86_64"), None);
+        assert_eq!(r.sums().unwrap().name, "SHA256SUMS");
+        // Без universal — образ під процесор (arm64 — як `uname -m` на Mac).
+        r.assets = ["HikView-2.5.0-arm64.dmg", "HikView-2.5.0-x86_64.dmg"]
+            .map(asset)
+            .to_vec();
+        assert_eq!(
+            name(&r, "macos", "aarch64").unwrap(),
+            "HikView-2.5.0-arm64.dmg"
+        );
+        assert_eq!(
+            name(&r, "macos", "x86_64").unwrap(),
+            "HikView-2.5.0-x86_64.dmg"
+        );
+        assert_eq!(r.sums(), None);
+    }
+
+    #[test]
+    fn sums_lookup() {
+        let a = "a".repeat(64);
+        let b = "B".repeat(64);
+        let text = format!(
+            "{a}  HikView-2.5.0-universal.dmg\n{b} *HikView-2.5.0-windows-x64.zip\n\
+             1234  short.zip\n{a}  HikView-2.5.0-universal.dmg.extra\n"
+        );
+        assert_eq!(
+            sum_of(&text, "HikView-2.5.0-universal.dmg"),
+            Some(a.clone())
+        );
+        assert_eq!(
+            sum_of(&text, "HikView-2.5.0-windows-x64.zip"),
+            Some(b.to_ascii_lowercase())
+        );
+        assert_eq!(sum_of(&text, "short.zip"), None);
+        assert_eq!(sum_of(&text, "HikView-2.5.0-linux-x86_64.tar.gz"), None);
+        assert_eq!(sum_of("", "x"), None);
     }
 
     #[test]

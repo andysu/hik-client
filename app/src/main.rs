@@ -17,6 +17,7 @@ mod grid;
 mod hc_check;
 mod hikconnect_ui;
 mod icons;
+mod install;
 mod log;
 mod menu;
 mod palette;
@@ -32,7 +33,7 @@ mod wake;
 use std::collections::VecDeque;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use hikview_core::rtsp;
@@ -190,8 +191,8 @@ enum UiAction {
     Menu(menu::MenuAction),
     /// Закрито вікно «Про HikView».
     CloseAbout,
-    /// Закрити вікно «Оновлення».
-    CloseUpdate,
+    /// Вибір у вікні «Оновлення» (14.U.5).
+    Update(update::WindowAction),
     /// Закрито контекстне меню плитки.
     CloseContext,
 }
@@ -236,6 +237,10 @@ enum UserEvent {
     Stats,
     /// Перевірка оновлень закінчилася (`true` — запущена з меню), 14.U.4.
     Update(bool, update::Outcome),
+    /// Завантаження оновлення просунулося (перемалювати вікно).
+    UpdateProgress,
+    /// Завантаження і встановлення оновлення закінчилося (14.U.5).
+    UpdateInstalled(Result<install::Done, String>),
 }
 
 /// Фонове збереження фрагмента архіву.
@@ -538,8 +543,10 @@ struct App {
     about_open: bool,
     /// Іконка для «Про HikView» (за темою; створюється, коли вікно відкривають).
     about_icon: Option<egui::TextureHandle>,
-    /// Новіша версія для вікна «Оновлення» (14.U.4).
-    update: Option<update::Release>,
+    /// Новіша версія для вікна «Оновлення» і її завантаження (14.U.4, 14.U.5).
+    update: Option<update::Offer>,
+    /// Після виходу запустити цей файл (нова версія, 14.U.5).
+    restart: Option<std::path::PathBuf>,
     /// Перевірка оновлень іде у фоні: `Some(true)` — результат чекають з меню.
     update_checking: Option<bool>,
     /// Тема, за якою вже поставлено іконку вікна і Dock (`true` — темна).
@@ -1282,10 +1289,10 @@ impl App {
             {
                 actions.push(UiAction::CloseAbout);
             }
-            if let Some(r) = &self.update
-                && !update::window(ui.ctx(), r)
+            if let Some(offer) = &self.update
+                && let Some(a) = update::window(ui.ctx(), offer)
             {
-                actions.push(UiAction::CloseUpdate);
+                actions.push(UiAction::Update(a));
             }
             if let Some((pos, i)) = self.context.filter(|&(_, i)| i < self.tiles.len()) {
                 let state = self.context_state(i);
@@ -3366,7 +3373,7 @@ impl App {
             UiAction::SaveClip => self.save_clip(),
             UiAction::Menu(a) => self.menu_action(a),
             UiAction::CloseAbout => self.about_open = false,
-            UiAction::CloseUpdate => self.update = None,
+            UiAction::Update(a) => self.update_action(a),
             UiAction::CancelClip => {
                 if let Some(c) = &self.clip {
                     c.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -4165,7 +4172,7 @@ impl App {
         self.egui.set_theme(self.egui_theme());
         let mut actions = Vec::new();
         let mut closed = false;
-        let mut update_closed = false;
+        let mut update_action = None;
         let mut output = self.egui.run_ui(input, |ui| {
             actions = screen.draw(ui);
             if self.about_open
@@ -4173,8 +4180,8 @@ impl App {
             {
                 closed = !menu::about_window(ui.ctx(), icon);
             }
-            if let Some(r) = &self.update {
-                update_closed = !update::window(ui.ctx(), r);
+            if let Some(offer) = &self.update {
+                update_action = update::window(ui.ctx(), offer);
             }
             if let Some((text, _)) = &self.notice {
                 draw_notice(ui.ctx(), text);
@@ -4184,8 +4191,8 @@ impl App {
         if closed {
             self.about_open = false;
         }
-        if update_closed {
-            self.update = None;
+        if let Some(a) = update_action {
+            self.update_action(a);
         }
         let overlay = Overlay {
             primitives: self
@@ -5650,7 +5657,16 @@ impl App {
         match outcome {
             update::Outcome::Newer(r) => {
                 tracing::info!("оновлення: доступна версія {}", r.version);
-                self.update = Some(r);
+                // Завантаження чи встановлення, що вже йде, не перериваємо.
+                let idle = self.update.as_ref().is_none_or(|o| {
+                    matches!(o.stage, update::Stage::Ready | update::Stage::Failed(_))
+                });
+                if idle {
+                    self.update = Some(update::Offer {
+                        release: r,
+                        stage: update::Stage::Ready,
+                    });
+                }
                 self.redraw_window();
             }
             update::Outcome::Current(v) => {
@@ -5666,6 +5682,82 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Вибір у вікні «Оновлення».
+    fn update_action(&mut self, action: update::WindowAction) {
+        match action {
+            update::WindowAction::Close => {
+                if let Some(update::Stage::Downloading(p)) = self.update.as_ref().map(|o| &o.stage)
+                {
+                    p.cancel.store(true, Ordering::Relaxed);
+                }
+                self.update = None;
+            }
+            update::WindowAction::Cancel => {
+                if let Some(update::Stage::Downloading(p)) = self.update.as_ref().map(|o| &o.stage)
+                {
+                    p.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            update::WindowAction::Install => self.install_update(),
+            update::WindowAction::Restart => {
+                if let Some(update::Stage::Installed(exe)) = self.update.as_ref().map(|o| &o.stage)
+                {
+                    tracing::info!("перезапуск з новою версією: {}", exe.display());
+                    self.restart = Some(exe.clone());
+                    // Вихід через звичайний шлях: стан вікна зберігається до запуску нової версії.
+                    self.close_at = Some(Instant::now());
+                }
+            }
+        }
+        self.redraw_window();
+    }
+
+    /// Завантажити й встановити пакет новішої версії у фоні (14.U.5).
+    fn install_update(&mut self) {
+        let Some(offer) = &mut self.update else {
+            return;
+        };
+        if matches!(offer.stage, update::Stage::Downloading(_)) {
+            return;
+        }
+        let progress = Arc::new(install::Progress::default());
+        offer.stage = update::Stage::Downloading(progress.clone());
+        let release = offer.release.clone();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let tick = proxy.clone();
+            let result = hikview_core::panic::catch(|| {
+                install::run(&release, &progress, || {
+                    let _ = tick.send_event(UserEvent::UpdateProgress);
+                })
+            })
+            .unwrap_or_else(|p| Err(format!("внутрішня помилка: {p}")));
+            let _ = proxy.send_event(UserEvent::UpdateInstalled(result));
+        });
+    }
+
+    fn update_installed(&mut self, result: Result<install::Done, String>) {
+        let stage = match result {
+            Ok(install::Done::Restart(exe)) => update::Stage::Installed(exe),
+            Ok(install::Done::Opened) => update::Stage::Opened,
+            Err(e) if e == install::CANCELLED => {
+                self.notify("Завантаження оновлення скасовано".into());
+                update::Stage::Ready
+            }
+            Err(e) => {
+                tracing::warn!("оновлення не встановлено: {e}");
+                update::Stage::Failed(e)
+            }
+        };
+        if let Some(offer) = &mut self.update {
+            offer.stage = stage;
+        } else if let update::Stage::Installed(_) = stage {
+            // Вікно закрили під час завантаження, а встановлення вже йшло.
+            self.notify("Оновлення встановлено: нова версія — з наступного запуску".into());
+        }
+        self.redraw_window();
     }
 
     fn save_ui_state(&self) {
@@ -5849,6 +5941,12 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Devices(e) => self.device_event(e),
             UserEvent::Notice(text) => self.notify(text),
             UserEvent::Update(manual, outcome) => self.update_checked(manual, outcome),
+            UserEvent::UpdateProgress => {
+                if self.update.is_some() {
+                    self.redraw_window();
+                }
+            }
+            UserEvent::UpdateInstalled(result) => self.update_installed(result),
             UserEvent::Woke(gap) => self.woke(gap),
             UserEvent::Stats => tracing::info!(
                 "{}",
@@ -6200,6 +6298,20 @@ fn run(
     devices: Option<Option<std::path::PathBuf>>,
     seconds: Option<u64>,
 ) -> ExitCode {
+    // Після оновлення на Windows у теці програми лишаються `*.old` (14.U.5). Після
+    // «Перезапустити» попередня версія ще кілька секунд працює з ними — тому ще двічі.
+    #[cfg(windows)]
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    {
+        std::thread::spawn(move || {
+            for wait in [0, 3, 10] {
+                std::thread::sleep(Duration::from_secs(wait));
+                install::remove_old_files(&dir);
+            }
+        });
+    }
     let event_loop = match EventLoop::<UserEvent>::with_user_event().build() {
         Ok(l) => l,
         Err(e) => {
@@ -6299,6 +6411,7 @@ fn run(
         about_open: false,
         about_icon: None,
         update: None,
+        restart: None,
         update_checking: None,
         icon_dark: None,
         window_theme: None,
@@ -6316,6 +6429,16 @@ fn run(
         return ExitCode::from(1);
     }
     app.stop_all();
+    // Нова версія (14.U.5): з тими самими аргументами, після збереження стану.
+    if let Some(exe) = app.restart.take() {
+        let argv: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| !a.starts_with("-psn_"))
+            .collect();
+        if let Err(e) = std::process::Command::new(&exe).args(argv).spawn() {
+            tracing::warn!("нова версія не запустилася ({}): {e}", exe.display());
+        }
+    }
     if let Some(e) = &app.error {
         tracing::warn!("помилка: {e}");
         return ExitCode::from(1);

@@ -28,6 +28,8 @@ tracing-subscriber.workspace = true
 reqwest = { workspace = true, features = ["blocking", "rustls"] }
 serde.workspace = true
 serde_json.workspace = true
+# Сума SHA-256 пакета оновлення (14.U.5).
+sha2.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2.workspace = true
