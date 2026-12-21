@@ -3,7 +3,6 @@
 //! Пункти залежать від режиму (живе відео чи архів) і стану плитки; внизу — ті самі
 //! пункти, що в кнопці «Меню» (тема, діагностика, про програму).
 
-use hikview_core::ui_state::Theme;
 use hikview_stream::step::Step;
 
 use crate::UiAction;
@@ -132,7 +131,7 @@ pub fn show(
     ctx: &egui::Context,
     pos: egui::Pos2,
     s: &State,
-    theme: Theme,
+    choice: crate::menu::Choice,
 ) -> (Option<UiAction>, bool) {
     let mut chosen = None;
     let area = egui::Area::new(egui::Id::unique("tile-context-menu"))
@@ -153,7 +152,7 @@ pub fn show(
                     }
                 }
                 ui.separator();
-                if let Some(a) = crate::menu::menu_items(ui, theme) {
+                if let Some(a) = crate::menu::menu_items(ui, choice) {
                     chosen = Some(UiAction::Menu(a));
                 }
             });

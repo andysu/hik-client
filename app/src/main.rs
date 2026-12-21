@@ -519,6 +519,8 @@ struct App {
     /// Стан вікна між запусками (лише зі списком пристроїв).
     ui_state: UiState,
     ui_state_path: Option<std::path::PathBuf>,
+    /// Графічний рушій цього запуску (13.D.1): вибір у меню діє з наступного.
+    graphics: ui_state::Graphics,
     /// Пристрій, чия сітка зараз показана.
     current_device: Option<String>,
     /// Назва відкритого пристрою (для назв збережених файлів).
@@ -1273,8 +1275,7 @@ impl App {
             }
             if let Some((pos, i)) = self.context.filter(|&(_, i)| i < self.tiles.len()) {
                 let state = self.context_state(i);
-                let (chosen, close) =
-                    context_menu::show(ui.ctx(), pos, &state, self.ui_state.theme);
+                let (chosen, close) = context_menu::show(ui.ctx(), pos, &state, self.menu_choice());
                 // Закрити до виконання дії: дія може відкрити інше меню чи вікно.
                 if close {
                     actions.push(UiAction::CloseContext);
@@ -3005,7 +3006,7 @@ impl App {
                             {
                                 actions.push(UiAction::Snapshot);
                             }
-                            if let Some(a) = menu::menu_button(ui, self.ui_state.theme) {
+                            if let Some(a) = menu::menu_button(ui, self.menu_choice()) {
                                 actions.push(UiAction::Menu(a));
                             }
                             if icons::toggle(
@@ -4145,7 +4146,7 @@ impl App {
         input: egui::RawInput,
     ) -> (Overlay, egui::FullOutput, Vec<devices_ui::Action>) {
         let mut screen = self.devices.take().expect("перевірено викликачем");
-        screen.theme = self.ui_state.theme;
+        screen.menu = self.menu_choice();
         self.egui.set_theme(self.egui_theme());
         let mut actions = Vec::new();
         let mut closed = false;
@@ -5389,6 +5390,15 @@ impl App {
         self.ui_state.window = Some(state.clamped());
     }
 
+    /// Позначки в меню: тема, графіка в налаштуваннях і цього запуску.
+    fn menu_choice(&self) -> menu::Choice {
+        menu::Choice {
+            theme: self.ui_state.theme,
+            graphics: self.ui_state.graphics,
+            graphics_running: self.graphics,
+        }
+    }
+
     /// Вибір у «Меню».
     fn menu_action(&mut self, action: menu::MenuAction) {
         match action {
@@ -5396,6 +5406,15 @@ impl App {
                 self.ui_state.theme = theme;
                 self.save_ui_state();
                 self.apply_theme_icons();
+            }
+            menu::MenuAction::SetGraphics(g) => {
+                self.ui_state.graphics = g;
+                self.save_ui_state();
+                self.notify(if g == self.graphics {
+                    "Графіка: як зараз".into()
+                } else {
+                    format!("Графіка «{}» — після перезапуску HikView", g.label())
+                });
             }
             menu::MenuAction::Diagnose => {
                 // `describe` починається з «GPU: » — у звіті назва вже є.
@@ -5448,7 +5467,7 @@ impl App {
 
     fn new_gpu(&self, window: Arc<Window>) -> Result<Gpu, String> {
         let proxy = self.proxy.clone();
-        Gpu::new(window, move |m| {
+        Gpu::new(window, self.graphics, move |m| {
             let _ = proxy.send_event(UserEvent::GpuLost(m));
         })
         .map_err(|e| e.to_string())
@@ -5457,6 +5476,15 @@ impl App {
     /// Підготувати накладку egui до нового [`Gpu`] і зберегти його.
     fn attach_gpu(&mut self, gpu: Gpu) {
         tracing::info!("{}", gpu.describe());
+        // Позначка «цього запуску» в меню — за справжнім рушієм, якщо він інший, ніж у
+        // налаштуваннях («Авто» тут збігається з будь-яким): `WGPU_BACKEND` чи запасний
+        // «Авто» після невдачі вибраного.
+        let actual = gpu::graphics_of(gpu.backend());
+        let env = std::env::var_os("WGPU_BACKEND").is_some_and(|v| !v.is_empty());
+        let auto = self.graphics == ui_state::Graphics::Auto;
+        if (!auto && self.graphics != actual) || (auto && env) {
+            self.graphics = actual;
+        }
         // Масштаб накладки клавішами (Ctrl +/-) зсунув би її відносно відео:
         // комірки плиток переводяться в точки лише за масштабом екрана.
         self.egui.options_mut(|o| o.zoom_with_keyboard = false);
@@ -6161,6 +6189,7 @@ fn run(
         devices_path,
         passwords: Arc::new(secrets::Passwords::os()),
         secret_jobs: secret_queue(),
+        graphics: ui_state.graphics,
         ui_state,
         ui_state_path,
         current_device: None,

@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use hikview_core::ui_state::Graphics;
 use hikview_render::{Rect, VideoRenderer};
 use hikview_stream::{Frame, FrameError};
 use winit::window::Window;
@@ -18,15 +19,65 @@ pub struct Gpu {
     adapter: wgpu::AdapterInfo,
 }
 
+/// Рушії wgpu для налаштування.
+fn backends(graphics: Graphics) -> wgpu::Backends {
+    match graphics {
+        Graphics::Auto => wgpu::Backends::default(),
+        Graphics::Vulkan => wgpu::Backends::VULKAN,
+        Graphics::Dx12 => wgpu::Backends::DX12,
+        Graphics::Metal => wgpu::Backends::METAL,
+        Graphics::Gl => wgpu::Backends::GL,
+    }
+}
+
+/// Рушій зі змінної `WGPU_BACKEND`, якщо її задано: тоді налаштування не діє.
+fn env_backends() -> bool {
+    std::env::var_os("WGPU_BACKEND").is_some_and(|v| !v.is_empty())
+}
+
+/// Налаштування, що відповідає рушію, на якому працює запуск.
+pub fn graphics_of(backend: wgpu::Backend) -> Graphics {
+    match backend {
+        wgpu::Backend::Vulkan => Graphics::Vulkan,
+        wgpu::Backend::Dx12 => Graphics::Dx12,
+        wgpu::Backend::Metal => Graphics::Metal,
+        wgpu::Backend::Gl => Graphics::Gl,
+        _ => Graphics::Auto,
+    }
+}
+
 impl Gpu {
     /// `on_lost` викликається (з будь-якого потоку), коли драйвер втратив пристрій GPU:
     /// тоді [`Gpu`] треба створити заново (Фаза 12.5).
+    /// `graphics` — рушій з налаштувань (13.D.1); змінна `WGPU_BACKEND` має пріоритет.
+    /// Якщо вибраний рушій недоступний — «Авто» із записом у журнал.
     pub fn new(
         window: Arc<Window>,
-        on_lost: impl Fn(String) + Send + 'static,
+        graphics: Graphics,
+        on_lost: impl Fn(String) + Send + Sync + 'static,
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let instance =
-            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let on_lost: Arc<dyn Fn(String) + Send + Sync> = Arc::new(on_lost);
+        // Невдача на будь-якому кроці з вибраним рушієм — повтор з «Авто», щоб вікно
+        // відкрилося і вибір можна було змінити в меню. Зі змінною `WGPU_BACKEND`
+        // повтор нічого не змінить.
+        match Self::open(window.clone(), backends(graphics), on_lost.clone()) {
+            Ok(gpu) => Ok(gpu),
+            Err(e) if graphics != Graphics::Auto && !env_backends() => {
+                tracing::warn!("графіка «{}»: {e}; цей запуск — «Авто»", graphics.label());
+                Self::open(window, backends(Graphics::Auto), on_lost)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn open(
+        window: Arc<Window>,
+        backends: wgpu::Backends,
+        on_lost: Arc<dyn Fn(String) + Send + Sync>,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = backends;
+        let instance = wgpu::Instance::new(desc.with_env());
         let surface = instance.create_surface(window.clone())?;
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::LowPower,
@@ -75,6 +126,11 @@ impl Gpu {
             egui,
             adapter: adapter.get_info(),
         })
+    }
+
+    /// Рушій, на якому працює цей [`Gpu`].
+    pub fn backend(&self) -> wgpu::Backend {
+        self.adapter.backend
     }
 
     pub fn describe(&self) -> String {

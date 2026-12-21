@@ -1,26 +1,36 @@
 //! Меню, тема, іконка за темою і вікно «Про HikView» (Фаза 8.7).
 
-use hikview_core::ui_state::Theme;
+use hikview_core::ui_state::{Graphics, Theme};
 use hikview_core::version;
 
 /// Вибір у меню.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuAction {
     SetTheme(Theme),
+    /// Графічний рушій (13.D.1), з наступного запуску.
+    SetGraphics(Graphics),
     About,
     /// Скопіювати діагностику (Фаза 12.6).
     Diagnose,
 }
 
-/// Кнопка меню: тема і «Про HikView».
-pub fn menu_button(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
+/// Поточні значення для меню: тема, графіка в налаштуваннях і графіка цього запуску.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Choice {
+    pub theme: Theme,
+    pub graphics: Graphics,
+    pub graphics_running: Graphics,
+}
+
+/// Кнопка меню: тема, графіка, діагностика і «Про HikView».
+pub fn menu_button(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
     let mut out = None;
     // Значок зі шрифту Phosphor (8.9); пункти меню — текстом.
     let icon = egui::RichText::new(crate::icons::ph::LIST)
         .size(crate::icons::SIZE)
         .color(crate::icons::Tone::Nav.color(ui.visuals().dark_mode));
     ui.menu_button(icon, |ui| {
-        if let Some(a) = menu_items(ui, theme) {
+        if let Some(a) = menu_items(ui, choice) {
             out = Some(a);
             ui.close();
         }
@@ -32,12 +42,33 @@ pub fn menu_button(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
 
 /// Пункти меню (тема, діагностика, про програму): і в кнопці «Меню», і внизу
 /// контекстного меню плитки (8.10).
-pub fn menu_items(ui: &mut egui::Ui, theme: Theme) -> Option<MenuAction> {
+pub fn menu_items(ui: &mut egui::Ui, choice: Choice) -> Option<MenuAction> {
     let mut out = None;
     ui.label(egui::RichText::new("Тема").strong());
     for t in Theme::ALL {
-        if ui.radio(theme == t, t.label()).clicked() {
+        if ui.radio(choice.theme == t, t.label()).clicked() {
             out = Some(MenuAction::SetTheme(t));
+        }
+    }
+    // Вибір лише на Windows; на Linux і macOS — один рушій.
+    if Graphics::available().len() > 2 {
+        ui.separator();
+        ui.label(egui::RichText::new("Графіка").strong())
+            .on_hover_text(
+                "Рушій виводу на екран; діє після перезапуску. Якщо повний екран білий \
+                 чи вікно не малюється — спробуйте OpenGL",
+            );
+        for &g in Graphics::available() {
+            if ui.radio(choice.graphics == g, g.label()).clicked() {
+                out = Some(MenuAction::SetGraphics(g));
+            }
+        }
+        if choice.graphics != choice.graphics_running {
+            ui.label(
+                egui::RichText::new("Діє після перезапуску")
+                    .small()
+                    .color(ui.visuals().weak_text_color()),
+            );
         }
     }
     ui.separator();

@@ -109,6 +109,53 @@ impl Theme {
     }
 }
 
+/// Графічний рушій (Фаза 13.D.1): «Авто» — вибір wgpu; інший — лише він. Деякі
+/// старі драйвери з Vulkan чи DirectX 12 у повноекранному режимі показують білий екран.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Graphics {
+    #[default]
+    Auto,
+    Vulkan,
+    Dx12,
+    Metal,
+    Gl,
+}
+
+impl Graphics {
+    /// Варіанти для цієї ОС: «Авто» і рушії, які тут можуть бути. На Linux OpenGL
+    /// через EGL з вікном Wayland не відкривається (перевірено 2026-12-21: «gl not
+    /// compatible with provided surface»), на macOS лише Metal — там вибору немає.
+    pub fn available() -> &'static [Graphics] {
+        if cfg!(windows) {
+            &[
+                Graphics::Auto,
+                Graphics::Dx12,
+                Graphics::Vulkan,
+                Graphics::Gl,
+            ]
+        } else if cfg!(target_os = "macos") {
+            &[Graphics::Auto, Graphics::Metal]
+        } else {
+            &[Graphics::Auto, Graphics::Vulkan]
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Graphics::Auto => "Авто",
+            Graphics::Vulkan => "Vulkan",
+            Graphics::Dx12 => "DirectX 12",
+            Graphics::Metal => "Metal",
+            Graphics::Gl => "OpenGL",
+        }
+    }
+
+    fn is_auto(&self) -> bool {
+        *self == Graphics::Auto
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UiState {
     #[serde(default)]
@@ -132,6 +179,31 @@ pub struct UiState {
         deserialize_with = "theme_or_system"
     )]
     pub theme: Theme,
+    /// Графічний рушій; діє з наступного запуску. Невідоме чи недоступне на цій ОС
+    /// значення — «Авто».
+    #[serde(
+        default,
+        skip_serializing_if = "Graphics::is_auto",
+        deserialize_with = "graphics_or_auto"
+    )]
+    pub graphics: Graphics,
+}
+
+fn graphics_or_auto<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Graphics, D::Error> {
+    // Файл міг прийти з іншої ОС: рушій, якого тут немає, — «Авто».
+    let value = toml::Value::deserialize(d)?;
+    let g = match value.as_str().unwrap_or_default() {
+        "vulkan" => Graphics::Vulkan,
+        "dx12" => Graphics::Dx12,
+        "metal" => Graphics::Metal,
+        "gl" => Graphics::Gl,
+        _ => Graphics::Auto,
+    };
+    Ok(if Graphics::available().contains(&g) {
+        g
+    } else {
+        Graphics::Auto
+    })
 }
 
 fn theme_or_system<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Theme, D::Error> {
@@ -310,6 +382,33 @@ mod tests {
         assert_eq!(back.view_of("D1"), DeviceView::default());
         assert_eq!(back.view_of("d3"), DeviceView::default());
         std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn graphics_round_trip_and_fallback() {
+        let mut s = UiState::default();
+        assert!(
+            !toml::to_string(&s).unwrap().contains("graphics"),
+            "«Авто» не пишеться"
+        );
+        let other = Graphics::available()[1];
+        s.graphics = other;
+        let text = toml::to_string(&s).unwrap();
+        let back: UiState = toml::from_str(&text).unwrap();
+        assert_eq!(back.graphics, other);
+        // Невідоме значення, число чи рушій іншої ОС — «Авто», решта файла читається.
+        for bad in ["graphics = \"warp\"", "graphics = 3"] {
+            let s: UiState = toml::from_str(&format!("{bad}\ntheme = \"dark\"")).unwrap();
+            assert_eq!(s.graphics, Graphics::Auto);
+            assert_eq!(s.theme, Theme::Dark);
+        }
+        let foreign = if cfg!(target_os = "macos") {
+            "gl"
+        } else {
+            "metal"
+        };
+        let s: UiState = toml::from_str(&format!("graphics = \"{foreign}\"")).unwrap();
+        assert_eq!(s.graphics, Graphics::Auto);
     }
 
     #[test]

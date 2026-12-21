@@ -203,8 +203,8 @@ pub struct Screen {
     /// Модель і канали з останньої перевірки, за ідентифікатором.
     info: HashMap<String, String>,
     next_token: u64,
-    /// Вибрана тема — для позначки в меню.
-    pub theme: hikview_core::ui_state::Theme,
+    /// Тема і графіка — для позначок у меню.
+    pub menu: crate::menu::Choice,
 }
 
 impl Screen {
@@ -233,7 +233,7 @@ impl Screen {
             opening: None,
             info: HashMap::new(),
             next_token: 0,
-            theme: Default::default(),
+            menu: Default::default(),
         }
     }
 
@@ -384,7 +384,7 @@ impl Screen {
                 ui.horizontal(|ui| {
                     ui.heading("Пристрої");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if let Some(a) = crate::menu::menu_button(ui, self.theme) {
+                        if let Some(a) = crate::menu::menu_button(ui, self.menu) {
                             actions.push(Action::Menu(a));
                         }
                         ui.weak(format!(
