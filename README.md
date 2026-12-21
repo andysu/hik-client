@@ -17,7 +17,7 @@
 
 | ОС | Файл | Вимоги |
 |---|---|---|
-| macOS (Intel і Apple Silicon) | `HikView-<версія>-universal.dmg` або `.zip` | macOS 11 і новіша |
+| macOS (Intel і Apple Silicon) | `HikView-<версія>-universal.dmg` (у релізах до 2.5.3 — ще й `.zip`) | macOS 11 і новіша |
 | Windows x64 | `HikView-<версія>-windows-x64.zip` | Windows 10 і новіша |
 | Linux x86_64 | `HikView-<версія>-linux-x86_64.tar.gz` | у релізі 2.5.1 його ще немає — див. [«Відомі обмеження»](#відомі-обмеження) |
 
@@ -397,7 +397,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
 Зміни версій — у [`CHANGELOG.md`](./CHANGELOG.md): розділ `## X.Y.Z (дата)` на кожну версію, з нього ж `scripts/release.sh` бере опис релізу на GitHub.
 
-Реліз на GitHub (Фаза 14.U.3): `./scripts/release.sh` на коміті з тегом `vX.Y.Z` (версія з `Cargo.toml`), коли робоче дерево чисте, а коміт і тег уже є на origin. Скрипт запускає `scripts/check.sh`, збирає пакет цієї ОС (macOS — universal `.zip` і `.dmg`, Linux — `.tar.gz`), перевіряє, що `hikview --version` у пакеті показує цю версію й коміт, складає `SHA256SUMS` і опис з `CHANGELOG.md`, показує все це і публікує через `gh` лише після відповіді «y». Пакет іншої ОС додається до наявного релізу: `./scripts/release.sh --add` на тій ОС або `./scripts/release.sh --add HikView-X.Y.Z-windows-x64.zip` для готового файла (його коміт перевіряє той, хто збирав); `SHA256SUMS` у релізі доповнюється. `--dry-run` — усе, крім публікації; файли релізу — у `dist/release/vX.Y.Z/`.
+Реліз на GitHub (Фаза 14.U.3): `./scripts/release.sh` на коміті з тегом `vX.Y.Z` (версія з `Cargo.toml`), коли робоче дерево чисте, а коміт і тег уже є на origin. Скрипт запускає `scripts/check.sh`, збирає пакет цієї ОС (macOS — universal `.dmg`, Linux — `.tar.gz`), перевіряє, що `hikview --version` у пакеті показує цю версію й коміт, складає `SHA256SUMS` і опис з `CHANGELOG.md`, показує все це і публікує через `gh` лише після відповіді «y». Пакет іншої ОС додається до наявного релізу: `./scripts/release.sh --add` на тій ОС або `./scripts/release.sh --add HikView-X.Y.Z-windows-x64.zip` для готового файла (його коміт перевіряє той, хто збирав); `SHA256SUMS` у релізі доповнюється. `--dry-run` — усе, крім публікації; файли релізу — у `dist/release/vX.Y.Z/`.
 
 На Windows (Фаза 14.U.7) те саме робить `powershell -ExecutionPolicy Bypass -File scripts\release.ps1` з тими самими умовами для коміту й тегу: збирає програму через `scripts\build.ps1`, запускає rustfmt, clippy і тести, як `check.sh`, звіряє `hikview.exe --version` з комітом і додає `HikView-X.Y.Z-windows-x64.zip` у реліз (релізу немає — створює його з описом з `CHANGELOG.md`); `SHA256SUMS` доповнюється. `gh` (GitHub CLI) за потреби ставиться через winget після «y», вхід — `gh auth login`. `-DryRun` — усе, крім публікації. Скрипт працює з репозиторієм у поточній теці: для тегу, старішого за `release.ps1` (до `v2.5.1`), його копіюють за межі репозиторію, переходять на тег і запускають копію (`Copy-Item scripts\release.ps1 $env:TEMP; git checkout vX.Y.Z; powershell -ExecutionPolicy Bypass -File $env:TEMP\release.ps1`).
 

@@ -3,7 +3,8 @@
 #
 # Публікується лише чистий коміт, на якому стоїть тег vX.Y.Z з версією з Cargo.toml і який
 # разом із тегом уже є на origin. Пакет цієї ОС збирається з цього коміту після
-# scripts/check.sh: macOS — universal .zip і .dmg (package-macos.sh --universal), Linux —
+# scripts/check.sh: macOS — universal .dmg (package-macos.sh --universal; zip поруч не
+# публікується — програма оновлюється з .dmg), Linux —
 # .tar.gz (package-linux.sh). Опис релізу — розділ «## X.Y.Z» з CHANGELOG.md; поруч із
 # пакетами — SHA256SUMS. Перед публікацією через gh скрипт показує, що саме піде на
 # GitHub, і чекає відповіді «y»; без термінала нічого не публікує.
@@ -134,7 +135,7 @@ else
   case "$(uname -s)-$(uname -m)" in
     Darwin-*)
       PACKAGE=("$ROOT/scripts/package-macos.sh" --universal)
-      ASSETS=("$DIST/HikView-$VERSION-universal.zip" "$DIST/HikView-$VERSION-universal.dmg")
+      ASSETS=("$DIST/HikView-$VERSION-universal.dmg")
       BIN="$DIST/HikView.app/Contents/MacOS/hikview"
       ;;
     Linux-x86_64)
