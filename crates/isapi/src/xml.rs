@@ -28,6 +28,17 @@ impl ResponseStatus {
         parse(body).ok()
     }
 
+    /// Успіх: `subStatusCode` `ok` (чи `statusString` `OK` без нього).
+    pub fn ok(&self) -> bool {
+        match &self.sub_status_code {
+            Some(c) => c.trim().eq_ignore_ascii_case("ok"),
+            None => self
+                .status_string
+                .as_deref()
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case("ok")),
+        }
+    }
+
     /// «subStatusCode (statusString)» або те, що є.
     /// Розібрати, лише якщо `ResponseStatus` — кореневий елемент (після оголошення XML
     /// і коментарів).

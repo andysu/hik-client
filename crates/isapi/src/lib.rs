@@ -1,8 +1,9 @@
 //! Клієнт Hikvision ISAPI: канали, пошук і завантаження записів, події, PTZ.
 //!
 //! Фаза 6: автентифікація (Digest MD5/SHA-256, Basic), `deviceInfo`, список каналів,
-//! пошук і завантаження записів. Фаза 9: потік подій (`alertStream`).
+//! пошук і завантаження записів. Фаза 9: потік подій (`alertStream`). Фаза 10: звук потоку.
 
+mod audio;
 pub mod auth;
 mod client;
 mod error;
@@ -10,6 +11,7 @@ mod events;
 mod records;
 mod xml;
 
+pub use audio::StreamAudio;
 pub use client::{Channels, Client, Config};
 pub use error::IsapiError;
 pub use events::{Alert, AlertParser, StreamItem};

@@ -22,6 +22,10 @@ isapi_info: пристрій і канали реєстратора через I
              [--download N --out FILE [--max-mb N] [--max-seconds N]
               [--download-range FROM TO]]
   isapi_info --host IP --user USER --events SECONDS
+  isapi_info --host IP --user USER --audio
+
+  --audio         для кожного каналу: звук основного і додаткового потоку за
+                  налаштуваннями реєстратора
 
   --events S      слухати потік подій (alertStream) S секунд і друкувати кожну подію:
                   час приходу, канал, тип, стан, час реєстратора, опис; наприкінці —
@@ -57,6 +61,7 @@ fn main() -> ExitCode {
     let mut max_mb: u64 = 20;
     let mut max_seconds: u64 = 120;
     let mut events: Option<u64> = None;
+    let mut audio = false;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = || it.next().ok_or(format!("{arg}: немає значення"));
@@ -87,6 +92,7 @@ fn main() -> ExitCode {
                 "--max-seconds" => {
                     max_seconds = value()?.parse().map_err(|_| "--max-seconds: не число")?
                 }
+                "--audio" => audio = true,
                 "--events" => events = Some(value()?.parse().map_err(|_| "--events: не число")?),
                 "-h" | "--help" => return Err(String::new()),
                 other => return Err(format!("невідома опція: {other}")),
@@ -134,6 +140,9 @@ fn main() -> ExitCode {
         }
     };
 
+    if audio {
+        return audio_report(&client);
+    }
     if let Some(secs) = events {
         return listen(&client, Duration::from_secs(secs));
     }
@@ -422,4 +431,39 @@ fn listen(client: &Client, duration: Duration) -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Звук кожного каналу (Фаза 10.2).
+fn audio_report(client: &Client) -> ExitCode {
+    let channels = match client.channels() {
+        Ok(c) => c.channels,
+        Err(e) => {
+            eprintln!("помилка: канали: {e}");
+            return ExitCode::from(2);
+        }
+    };
+    let audio = |stream: u32| match client.stream_audio(stream) {
+        Ok(Some(a)) => format!(
+            "{} {}",
+            if a.enabled {
+                "увімкнено"
+            } else {
+                "вимкнено"
+            },
+            a.codec.as_deref().unwrap_or("?")
+        ),
+        Ok(None) => "немає".into(),
+        Err(e) => format!("помилка: {e}"),
+    };
+    println!("канал  назва                 звук основного       звук додаткового");
+    for ch in channels {
+        println!(
+            "{:>5}  {:<20}  {:<19}  {}",
+            ch.id,
+            ch.label(),
+            audio(ch.id * 100 + 1),
+            audio(ch.id * 100 + 2)
+        );
+    }
+    ExitCode::SUCCESS
 }

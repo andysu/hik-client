@@ -310,6 +310,25 @@ impl Client {
         xml::parse(&text)
     }
 
+    /// `GET` з відповіддю-текстом (XML як є); `ResponseStatus` з помилкою — помилка.
+    pub(crate) fn text(&self, path: &str) -> Result<String, IsapiError> {
+        let response = self.send(Method::GET, path, None)?;
+        let text = read_text(response).map_err(|e| timed(e, self.cfg.timeout))?;
+        if let Some(rs) = ResponseStatus::from_root(&text)
+            && !rs.ok()
+        {
+            return Err(if rs.not_supported() {
+                IsapiError::NotSupported(path.split('?').next().unwrap_or(path).to_string())
+            } else {
+                IsapiError::Http {
+                    status: 200,
+                    message: rs.message(),
+                }
+            });
+        }
+        Ok(text)
+    }
+
     fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T, IsapiError> {
         self.xml_request(Method::GET, path, None)
     }
@@ -448,7 +467,7 @@ fn number(s: &str) -> Option<u32> {
     s.trim().parse().ok().filter(|&n| n > 0)
 }
 
-fn read_text(response: Response) -> Result<String, reqwest::Error> {
+pub(crate) fn read_text(response: Response) -> Result<String, reqwest::Error> {
     // Обмеження розміру: реєстратор не має віддати гігабайти замість XML.
     let mut bytes = Vec::new();
     match response.take(MAX_XML).read_to_end(&mut bytes) {
