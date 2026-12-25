@@ -12,6 +12,29 @@ The project aims to make recorders, cameras and the Hik-Connect cloud easier to 
 
 > **Language.** The interface is in English or Ukrainian. On first start HikView follows the system language: Ukrainian if the system is in Ukrainian, otherwise English. To change it: menu → "Мова / Language" → System default, Українська or English; the choice takes effect after a restart. The log and `--help` are in Ukrainian.
 
+## Screenshots
+
+*(Captured from the current `rust` branch with synthetic demo streams.)*
+
+| Devices | Live Grid (3×2) |
+|---|---|
+| ![Devices list](docs/screenshots/01-devices.png) | ![Live 6-camera grid](docs/screenshots/02-grid.png) |
+
+| Single Camera (Main Stream + Info `I`) | Archive Timeline & Recordings (`L`) |
+|---|---|
+| ![Expanded camera main stream with technical overlay](docs/screenshots/03-single-info.png) | ![Archive timeline and recordings list](docs/screenshots/04-archive.png) |
+
+## Who it is for & why not the official client
+
+HikView is built for home and small-business Hikvision NVR/DVR users—especially on **Linux and macOS**, or anyone on **Windows** who wants a fast, lightweight desktop viewer without vendor suites or browser plugins.
+
+- **Direct open protocols, no port 8000 lock-in:** Connects directly over standard **RTSP** (port 554) and **ISAPI** (HTTP/HTTPS) on LAN or VPN, without relying on Hikvision's closed `HCNetSDK` (port 8000). For recorders behind NAT without port forwarding, HikView also supports the **Hik-Connect cloud relay** (VTM/VTDU) with local AES decryption using your device verification code.
+- **Native H.265 without browser workarounds:** Renders video on the GPU via `wgpu` (Metal, Vulkan, DirectX 12, OpenGL) and decodes via FFmpeg (with optional hardware decoding for the main stream). No embedded web server, no browser transcoding, and no frame queues—only the latest frame slot per camera to avoid latency buildup.
+- **Low resource footprint:** Measured on Linux (Ryzen 3 3200G) at ~44% of a single CPU core and ~46 MB RSS for 16 software-decoded sub streams in `hikview-probe`, and ~26% of one core / ~192 MB RSS for the GUI grid.
+- **Streamlined archive workflow:** 24-hour / 1-hour zoomable timeline, click-and-drag scrubbing with time preview, jump-to-time (`HH:MM`), daily recordings list (`L`), frame-by-frame and keyframe stepping (`.` / `Shift+.`), backward stepping (`,` / `Shift+,`), 0.5x/1x playback speed, switching cameras while keeping the exact playback timestamp, and fast lossless MP4 export via ISAPI download.
+- **Unified look across all OSes:** Identical layout, light/dark/system themes, and keyboard shortcuts across Windows, Linux, and macOS.
+- **MIT licensed & roadmap:** Free and open source under the [MIT license](LICENSE). Planned next: direct device/camera configuration links (Phase 15) so you do not need the official client at all, plus PTZ and live audio.
+
 ---
 
 ## Installation and first run
